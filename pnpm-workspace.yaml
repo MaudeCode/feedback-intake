@@ -1,0 +1,7 @@
+packages:
+  - bridge
+  - intake
+
+onlyBuiltDependencies:
+  - esbuild
+  - sharp

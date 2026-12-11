@@ -1,0 +1,48 @@
+{
+  "suites": {
+    "bridge": {
+      "prePush": [
+        "pnpm run lint",
+        "pnpm run format:check",
+        "pnpm --filter @maudecode/feedback-bridge typecheck"
+      ]
+    },
+    "intake": {
+      "prePush": [
+        "pnpm run lint",
+        "pnpm run format:check",
+        "pnpm --filter @maudecode/feedback-intake typecheck"
+      ]
+    },
+    "swift": {
+      "prePush": []
+    },
+    "tooling": {
+      "prePush": [
+        "pnpm run lint",
+        "pnpm run format:check"
+      ]
+    }
+  },
+  "rules": [
+    { "paths": ["**/*.md", "docs/**"], "suites": [] },
+    { "paths": ["bridge/**"], "suites": ["bridge"] },
+    { "paths": ["intake/**"], "suites": ["intake"] },
+    { "paths": ["Package.swift", "swift/**"], "suites": ["swift"] },
+    {
+      "paths": [
+        ".github/workflows/ci.yml",
+        ".github/ci-suites.json",
+        ".github/test-rules.json",
+        ".github/test-rules-baseline.json",
+        ".github/test-durations.json",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        ".node-version"
+      ],
+      "suites": "*"
+    },
+    { "paths": [".github/**", ".githooks/**", ".gitignore"], "suites": ["tooling"] }
+  ]
+}

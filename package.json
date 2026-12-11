@@ -1,0 +1,20 @@
+{
+  "name": "feedback-intake",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "scripts": {
+    "lint": "oxlint bridge intake",
+    "format": "oxfmt --write bridge intake",
+    "format:check": "oxfmt --check bridge intake",
+    "test:rules": "maudecode-ci rules --config .github/test-rules.json"
+  },
+  "devDependencies": {
+    "@maudecode/ci": "github:MaudeCode/.github#a7e8acfb59c4c4305f9ffaa5eebd8074873031a1",
+    "@types/node": "26.6.11",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

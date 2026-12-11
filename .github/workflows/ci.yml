@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ci-${{ github.event_name == 'push' && github.run_attempt == '1' && github.ref
+    || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: false
+
+jobs:
+  supersede:
+    name: Supersede
+    if: github.event_name == 'pull_request' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel this pull request's older runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          BRANCH: ${{ github.head_ref }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          workflow="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .workflow_id)"
+          gh api --method GET --paginate "repos/$REPO/actions/workflows/$workflow/runs" \
+            -f event=pull_request -f branch="$BRANCH" -F per_page=100 \
+            --jq ".workflow_runs[] | select(.id < $RUN_ID and .status != \"completed\"
+              and any(.pull_requests[]; .number == $PR)) | .id" |
+            while read -r id; do
+              gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null && echo "Cancelled run $id"
+            done
+
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      suites: ${{ steps.suites.outputs.suites }}
+      bridge: ${{ steps.suites.outputs.bridge }}
+      intake: ${{ steps.suites.outputs.intake }}
+      swift: ${{ steps.suites.outputs.swift }}
+      tooling: ${{ steps.suites.outputs.tooling }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: suites
+        uses: MaudeCode/.github/actions/ci-suites@a7e8acfb59c4c4305f9ffaa5eebd8074873031a1
+
+  tooling:
+    name: tooling / lint
+    needs: changes
+    if: needs.changes.outputs.tooling == 'true' || needs.changes.outputs.bridge == 'true' || needs.changes.outputs.intake == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm run format:check
+      - run: pnpm run test:rules
+
+  bridge:
+    name: bridge / test
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @maudecode/feedback-bridge typecheck
+      - run: pnpm --filter @maudecode/feedback-bridge test -- --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/bridge-tests.xml"
+      - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/bridge-tests.xml"
+
+  bridge-image:
+    name: bridge / image
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/skopeo
+      - name: Build and smoke-test feedback bridge image
+        run: |
+          if [ -x bridge/build-image.sh ]; then
+            bridge/build-image.sh feedback-bridge:check "$RUNNER_TEMP/bridge"
+          fi
+
+  intake:
+    name: intake / test
+    needs: changes
+    if: needs.changes.outputs.intake == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @maudecode/feedback-intake typecheck
+      - run: pnpm --filter @maudecode/feedback-intake test -- --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/intake-tests.xml"
+      - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/intake-tests.xml"
+
+  swift:
+    name: swift / test
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run test:rules
+      - run: swift test 2>&1 | tee "$RUNNER_TEMP/swift-tests.log"
+      - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/swift-tests.log"
+
+  gate:
+    name: CI Gate
+    needs: [changes, tooling, bridge, bridge-image, intake, swift]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: MaudeCode/.github/actions/ci-gate@a7e8acfb59c4c4305f9ffaa5eebd8074873031a1
+        with:
+          needs: ${{ toJSON(needs) }}
+          selected: ${{ needs.changes.outputs.suites }}
+          jobs: '{"tooling": ["tooling", "bridge", "intake"], "bridge": ["bridge"], "bridge-image": ["bridge"], "intake": ["intake"], "swift": ["swift"]}'

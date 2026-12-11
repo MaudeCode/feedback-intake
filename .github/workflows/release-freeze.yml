@@ -1,0 +1,21 @@
+name: Release freeze
+
+# pull_request_target, so pull requests from forks and Dependabot get the status too. Safe because nothing is checked
+# out: the action reads the pull request's file list through the API and never runs its code. Keep it that way.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: MaudeCode/.github/actions/release-freeze@a7e8acfb59c4c4305f9ffaa5eebd8074873031a1
+        with:
+          mode: pull-request

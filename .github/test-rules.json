@@ -1,0 +1,8 @@
+{
+  "extends": "@maudecode/ci/rules/test-rules.base.json",
+  "root": "..",
+  "roots": ["bridge/tests", "intake/tests", "swift/Tests"],
+  "filePattern": "\\.(?:test\\.ts|swift)$",
+  "excludeFilePattern": "/node_modules/",
+  "baseline": ".github/test-rules-baseline.json"
+}

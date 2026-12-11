@@ -1,0 +1,10 @@
+node_modules/
+.build/
+.swiftpm/
+dist/
+coverage/
+*.oci.tar
+.DS_Store
+.env
+.env.local
+intake/.convex/
