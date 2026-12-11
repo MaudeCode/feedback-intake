@@ -101,7 +101,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @maudecode/feedback-bridge typecheck
-      - run: pnpm --filter @maudecode/feedback-bridge test -- --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/bridge-tests.xml"
+      - run: pnpm --filter @maudecode/feedback-bridge exec vitest run --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/bridge-tests.xml"
       - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/bridge-tests.xml"
 
   bridge-image:
@@ -138,7 +138,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @maudecode/feedback-intake typecheck
-      - run: pnpm --filter @maudecode/feedback-intake test -- --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/intake-tests.xml"
+      - run: pnpm --filter @maudecode/feedback-intake exec vitest run --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/intake-tests.xml"
       - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/intake-tests.xml"
 
   swift:
