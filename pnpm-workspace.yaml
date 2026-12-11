@@ -2,6 +2,6 @@ packages:
   - bridge
   - intake
 
-onlyBuiltDependencies:
-  - esbuild
-  - sharp
+allowBuilds:
+  esbuild: true
+  sharp: true
