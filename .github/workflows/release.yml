@@ -57,6 +57,9 @@ jobs:
   verify:
     needs: preflight
     if: needs.preflight.outputs.verified != 'true'
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/ci.yml
 
   publish-bridge:
@@ -131,8 +134,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
-          gh release create "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            $([[ "$PRERELEASE" == true ]] && echo --prerelease)
+          flags=(--verify-tag --generate-notes)
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
 
   thaw:
     needs: [freeze, release]
