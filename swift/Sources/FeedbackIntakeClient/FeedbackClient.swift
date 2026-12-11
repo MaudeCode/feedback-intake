@@ -1,0 +1,220 @@
+import Foundation
+
+/// Identifies one app's routes on the centralized feedback intake.
+public struct FeedbackEndpoint: Equatable, Sendable {
+    public let origin: URL
+    public let appId: String
+
+    public init(origin: URL, appId: String) {
+        self.origin = origin
+        self.appId = appId
+    }
+
+    /// Parses an HTTPS origin string (e.g. from Info.plist) and validates the app slug.
+    public static func parse(origin value: String?, appId: String) -> FeedbackEndpoint? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              url.scheme == "https",
+              url.host?.isEmpty == false,
+              isValidAppId(appId)
+        else {
+            return nil
+        }
+        return FeedbackEndpoint(origin: url, appId: appId)
+    }
+
+    public static func isValidAppId(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 32 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 97 && scalar.value <= 122) || // a-z
+                (scalar.value >= 48 && scalar.value <= 57) || // 0-9
+                scalar == "-" || scalar == "_"
+        }
+    }
+
+    public var challengePath: String { "/v1/apps/\(appId)/attest/challenge" }
+    public var registerPath: String { "/v1/apps/\(appId)/attest/register" }
+    public var feedbackPath: String { "/v1/apps/\(appId)/feedback" }
+
+    public func attachmentPath(reportId: String, index: Int) -> String {
+        let encoded = reportId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? reportId
+        return "/v1/apps/\(appId)/feedback/\(encoded)/attachments/\(index)"
+    }
+
+    public func url(forPath path: String) -> URL {
+        origin.appending(path: path, directoryHint: .notDirectory)
+    }
+}
+
+/// HTTP transport and retry coordinator for the centralized multi-app intake.
+public struct FeedbackClient: Sendable {
+    public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
+    public let endpoint: FeedbackEndpoint
+    public let transport: Transport
+
+    public init(
+        endpoint: FeedbackEndpoint,
+        transport: @escaping Transport = FeedbackClient.defaultTransport
+    ) {
+        self.endpoint = endpoint
+        self.transport = transport
+    }
+
+    public static let defaultTransport: Transport = { request in
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+
+    public func challenge() async throws -> String {
+        struct ChallengeResponse: Decodable { let challenge: String }
+        let (data, _) = try await sendRequest("POST", endpoint.challengePath, body: Data("{}".utf8), expecting: 200)
+        return try JSONDecoder().decode(ChallengeResponse.self, from: data).challenge
+    }
+
+    public func register(keyId: String, challenge: String, attestation: Data) async throws {
+        let payload = [
+            "keyId": keyId,
+            "challenge": challenge,
+            "attestation": attestation.base64EncodedString(),
+        ]
+        let body = try JSONEncoder().encode(payload)
+        _ = try await sendRequest("POST", endpoint.registerPath, body: body, expecting: 200)
+    }
+
+    public func submit(_ body: Data, headers: [String: String]) async throws -> FeedbackAcceptedResponse {
+        let (data, _) = try await sendRequest("POST", endpoint.feedbackPath, body: body, headers: headers, expecting: 202)
+        return try JSONDecoder().decode(FeedbackAcceptedResponse.self, from: data)
+    }
+
+    /// Uploads one admitted attachment. Returns `false` when the intake explicitly refuses the file;
+    /// throws on transport errors so the caller treats the send as unconfirmed or drops cleanly.
+    public func upload(_ fileData: Data, reportId: String, index: Int, token: String) async throws -> Bool {
+        do {
+            _ = try await sendRequest(
+                "PUT",
+                endpoint.attachmentPath(reportId: reportId, index: index),
+                body: fileData,
+                headers: [
+                    "Authorization": "Bearer \(token)",
+                    "Content-Type": "application/octet-stream",
+                ],
+                expecting: 200
+            )
+            return true
+        } catch is FeedbackRefusal {
+            return false
+        }
+    }
+
+    /// Delivers a serialized report body using App Attest headers, retrying once on unknown transport errors
+    /// with the exact same bytes and uploading every admitted attachment.
+    public func deliver(
+        body: Data,
+        attachments: [Data],
+        attestor: FeedbackAttestor,
+        previouslyUnconfirmed: Bool = false
+    ) async -> FeedbackDeliveryOutcome {
+        var unresolved = previouslyUnconfirmed
+        var lastError: Error = URLError(.unknown)
+
+        for _ in 1...2 {
+            let headers: [String: String]
+            do {
+                headers = try await attestor.headers(for: body)
+            } catch {
+                if unresolved {
+                    lastError = error
+                    break
+                }
+                return .unconfirmed(error)
+            }
+
+            do {
+                let accepted = try await submit(body, headers: headers)
+                var dropped = 0
+                for admission in accepted.attachments ?? [] where admission.status != "stored" {
+                    guard admission.status == "accepted",
+                          let token = admission.uploadToken,
+                          attachments.indices.contains(admission.index),
+                          try await upload(attachments[admission.index], reportId: accepted.reportId, index: admission.index, token: token)
+                    else {
+                        dropped += 1
+                        continue
+                    }
+                }
+                return .confirmed(FeedbackConfirmation(reportId: accepted.reportId, droppedAttachments: dropped))
+            } catch FeedbackRefusal.conflict {
+                return .conflict
+            } catch let refusal as FeedbackRefusal {
+                if refusal == .unverified {
+                    attestor.forget()
+                }
+                return .refused(refusal, unconfirmed: unresolved)
+            } catch {
+                unresolved = true
+                lastError = error
+            }
+        }
+
+        return .unconfirmed(lastError)
+    }
+
+    public static let unconfirmedGuidance = "The send could not be confirmed. Retry to check the same report."
+
+    public static func userMessage(for error: Error) -> String {
+        switch error {
+        case FeedbackRefusal.rateLimited(let seconds):
+            let wait = seconds.map {
+                Duration.seconds($0).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide, maximumUnitCount: 1))
+            }
+            return "Too many reports from this device. Try again " + (wait.map { "in " + $0 } ?? "later") + "."
+        case FeedbackRefusal.invalid:
+            return "The report service could not accept this report. Edit it and send again."
+        case FeedbackRefusal.conflict:
+            return "This report may already have arrived. Send it again to file it as a new report."
+        case FeedbackRefusal.unavailable, is URLError:
+            return "Reports are unavailable right now. Nothing was sent, and your draft is kept."
+        default:
+            return "This device could not be verified, so nothing was sent. Your draft is kept; try again."
+        }
+    }
+
+    private func sendRequest(
+        _ method: String,
+        _ path: String,
+        body: Data,
+        headers: [String: String] = [:],
+        expecting expectedStatus: Int
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: endpoint.url(forPath: path))
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let (data, response) = try await transport(request)
+        switch response.statusCode {
+        case expectedStatus:
+            return (data, response)
+        case 400, 410:
+            throw FeedbackRefusal.invalid
+        case 401:
+            throw FeedbackRefusal.unverified
+        case 404, 503:
+            throw FeedbackRefusal.unavailable
+        case 409:
+            throw FeedbackRefusal.conflict
+        case 429:
+            let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
+            throw FeedbackRefusal.rateLimited(seconds: retryAfter)
+        default:
+            throw URLError(.badServerResponse)
+        }
+    }
+}

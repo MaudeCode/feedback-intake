@@ -1,8 +1,343 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import FeedbackIntakeClient
 
-final class FeedbackIntakeClientBootstrapTests: XCTestCase {
-    func testAPIVersion() {
-        XCTAssertEqual(FeedbackIntakeModule.apiVersion, "v1")
+private final class InMemoryKeyStore: FeedbackKeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    func string(forKey key: String) -> String? {
+        lock.withLock { values[key] }
+    }
+
+    func set(_ value: String?, forKey key: String) {
+        lock.withLock {
+            if let value {
+                values[key] = value
+            } else {
+                values.removeValue(forKey: key)
+            }
+        }
+    }
+}
+
+private final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendable {
+    private let lock = NSLock()
+    let isSupported: Bool
+    var generatedKeys: [String] = []
+    var attestedHashes: [Data] = []
+    var assertedHashes: [Data] = []
+    private var nextKeyNumber = 1
+
+    init(isSupported: Bool = true) {
+        self.isSupported = isSupported
+    }
+
+    func generateKey() async throws -> String {
+        lock.withLock {
+            let key = "key-\(nextKeyNumber)"
+            nextKeyNumber += 1
+            generatedKeys.append(key)
+            return key
+        }
+    }
+
+    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        lock.withLock {
+            attestedHashes.append(clientDataHash)
+            return Data("attestation-\(keyId)".utf8)
+        }
+    }
+
+    func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        lock.withLock {
+            assertedHashes.append(clientDataHash)
+            return Data("assertion-\(keyId)".utf8)
+        }
+    }
+}
+
+private final class RecordedTransport: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [(URLRequest) throws -> (Data, Int, [String: String])]
+    var requests: [URLRequest] = []
+
+    init(_ handlers: [(URLRequest) throws -> (Data, Int, [String: String])]) {
+        self.handlers = handlers
+    }
+
+    func call(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let handler = lock.withLock { () -> ((URLRequest) throws -> (Data, Int, [String: String])) in
+            requests.append(request)
+            precondition(!handlers.isEmpty, "Unexpected request: \(request.httpMethod ?? "?") \(request.url?.path ?? "?")")
+            return handlers.removeFirst()
+        }
+        let (data, status, headers) = try handler(request)
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://intake.example.com")!,
+            statusCode: status,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        )!
+        return (data, response)
+    }
+}
+
+final class FeedbackIntakeClientTests: XCTestCase {
+    func testEndpointParsingAndPaths() {
+        XCTAssertNil(FeedbackEndpoint.parse(origin: nil, appId: "xenon"))
+        XCTAssertNil(FeedbackEndpoint.parse(origin: "", appId: "xenon"))
+        XCTAssertNil(FeedbackEndpoint.parse(origin: "http://insecure.example.com", appId: "xenon"))
+        XCTAssertNil(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "UPPER"))
+
+        let endpoint = FeedbackEndpoint.parse(origin: " https://intake.example.com ", appId: "xenon")
+        XCTAssertEqual(endpoint?.feedbackPath, "/v1/apps/xenon/feedback")
+        XCTAssertEqual(endpoint?.challengePath, "/v1/apps/xenon/attest/challenge")
+        XCTAssertEqual(endpoint?.registerPath, "/v1/apps/xenon/attest/register")
+        XCTAssertEqual(
+            endpoint?.attachmentPath(reportId: "rep-123", index: 0),
+            "/v1/apps/xenon/feedback/rep-123/attachments/0"
+        )
+    }
+
+    func testImagePreparerDownsamplesAndStripsExifMetadata() throws {
+        let width = 3_000
+        let height = 1_500
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = try XCTUnwrap(context.makeImage())
+
+        let sourceData = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(sourceData, UTType.jpeg.identifier as CFString, 1, nil))
+        let metadata: [CFString: Any] = [
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 37.3349,
+                kCGImagePropertyGPSLongitude: -122.0090,
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifUserComment: "sensitive-exif-comment",
+            ],
+        ]
+        CGImageDestinationAddImage(destination, cgImage, metadata as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let prepared = try XCTUnwrap(FeedbackImagePreparer.prepare(sourceData as Data, format: .jpeg))
+        XCTAssertEqual(prepared.image.contentType, "image/jpeg")
+        XCTAssertEqual(prepared.image.bytes, prepared.data.count)
+        XCTAssertEqual(prepared.image.sha256, prepared.data.feedbackSHA256Hex)
+
+        let preparedSource = try XCTUnwrap(CGImageSourceCreateWithData(prepared.data as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(preparedSource, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(props[kCGImagePropertyPixelWidth] as? Int, FeedbackImagePreparer.maxPixelSize)
+        XCTAssertEqual(props[kCGImagePropertyPixelHeight] as? Int, 1_280)
+        XCTAssertNil(props[kCGImagePropertyGPSDictionary])
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        XCTAssertNil(exif?[kCGImagePropertyExifUserComment])
+
+        XCTAssertNil(FeedbackImagePreparer.prepare(Data("not-an-image".utf8)))
+    }
+
+    func testDeliverRegistersKeyRetriesOnceAndUploadsAttachments() async throws {
+        let endpoint = try XCTUnwrap(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon"))
+        let device = FakeDeviceAttestation()
+        let keyStore = InMemoryKeyStore()
+        let imageBytes = Data("synthetic-image-bytes".utf8)
+        let payload = FeedbackSubmissionPayload(
+            requestId: UUID(uuidString: "11111111-1111-4111-8111-111111111111")!,
+            installId: UUID(uuidString: "22222222-2222-4222-8222-222222222222")!,
+            kind: .bug,
+            title: "Page freezes",
+            body: "Scrolling stops after opening reader mode.",
+            client: FeedbackClientMetadata(platform: "ios", appVersion: "1.0", osVersion: "iOS 18.2", deviceModel: "iPhone18,1"),
+            diagnostics: "Shields: standard",
+            attachments: [
+                FeedbackAttachmentManifest(contentType: "image/jpeg", bytes: imageBytes.count, sha256: imageBytes.feedbackSHA256Hex),
+                FeedbackAttachmentManifest(contentType: "image/png", bytes: 4, sha256: Data("1234".utf8).feedbackSHA256Hex),
+            ]
+        )
+        let body = payload.encoded()
+
+        let acceptedJSON = try JSONEncoder().encode(FeedbackAcceptedResponse(
+            reportId: "abcdef1234567890",
+            attachments: [
+                FeedbackAdmission(index: 0, status: "accepted", uploadToken: "tok-0"),
+                FeedbackAdmission(index: 1, status: "refused", reason: "budget"),
+            ]
+        ))
+
+        let transport = RecordedTransport([
+            // 1. Challenge
+            { req in
+                XCTAssertEqual(req.url?.path, "/v1/apps/xenon/attest/challenge")
+                return (Data(#"{"challenge":"chal-1"}"#.utf8), 200, [:])
+            },
+            // 2. Register
+            { req in
+                XCTAssertEqual(req.url?.path, "/v1/apps/xenon/attest/register")
+                return (Data(#"{"status":"registered"}"#.utf8), 200, [:])
+            },
+            // 3. First submit returns transient 502 (unknown outcome) -> auto-retried once
+            { req in
+                XCTAssertEqual(req.url?.path, "/v1/apps/xenon/feedback")
+                XCTAssertEqual(req.value(forHTTPHeaderField: FeedbackAttestor.keyIdHeader), "key-1")
+                XCTAssertNotNil(req.value(forHTTPHeaderField: FeedbackAttestor.assertionHeader))
+                return (Data(), 502, [:])
+            },
+            // 4. Retry succeeds with identical body and same attested key
+            { req in
+                XCTAssertEqual(req.httpBody, body)
+                XCTAssertEqual(req.value(forHTTPHeaderField: FeedbackAttestor.keyIdHeader), "key-1")
+                return (acceptedJSON, 202, [:])
+            },
+            // 5. Attachment 0 uploaded using single-use upload token
+            { req in
+                XCTAssertEqual(req.httpMethod, "PUT")
+                XCTAssertEqual(req.url?.path, "/v1/apps/xenon/feedback/abcdef1234567890/attachments/0")
+                XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer tok-0")
+                XCTAssertEqual(req.httpBody, imageBytes)
+                return (Data(#"{"status":"stored"}"#.utf8), 200, [:])
+            },
+        ])
+
+        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
+        let attestor = FeedbackAttestor(device: device, client: client, keyStore: keyStore)
+        let outcome = await client.deliver(body: body, attachments: [imageBytes, Data("1234".utf8)], attestor: attestor)
+
+        guard case .confirmed(let confirmation) = outcome else {
+            return XCTFail("Expected confirmed delivery, got \(outcome)")
+        }
+        XCTAssertEqual(confirmation.reportId, "abcdef1234567890")
+        XCTAssertEqual(confirmation.reference, "abcdef12")
+        XCTAssertEqual(confirmation.droppedAttachments, 1)
+        XCTAssertEqual(device.generatedKeys, ["key-1"])
+        XCTAssertEqual(device.attestedHashes, [Data("chal-1".utf8).feedbackSHA256])
+        let expectedClientData = "POST\n/v1/apps/xenon/feedback\n\(body.feedbackSHA256.feedbackBase64URL)"
+        XCTAssertEqual(device.assertedHashes.count, 2)
+        XCTAssertEqual(device.assertedHashes[0], Data(expectedClientData.utf8).feedbackSHA256)
+    }
+
+    func testUnverifiedForgetsKeyAndRateLimitParsesRetryAfter() async throws {
+        let endpoint = try XCTUnwrap(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon"))
+        let device = FakeDeviceAttestation()
+        let keyStore = InMemoryKeyStore()
+        keyStore.set("stale-key", forKey: "feedbackAttestKey.xenon.intake.example.com")
+
+        let transport = RecordedTransport([
+            { _ in (Data(#"{"error":"unauthorized"}"#.utf8), 401, [:]) },
+            { _ in (Data(#"{"challenge":"chal-2"}"#.utf8), 200, [:]) },
+            { _ in (Data(#"{"status":"registered"}"#.utf8), 200, [:]) },
+            { _ in (Data(#"{"error":"rate_limited"}"#.utf8), 429, ["Retry-After": "120"]) },
+        ])
+        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
+        let attestor = FeedbackAttestor(device: device, client: client, keyStore: keyStore)
+
+        let first = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
+        guard case .refused(.unverified, unconfirmed: false) = first else {
+            return XCTFail("Expected unverified refusal, got \(first)")
+        }
+        XCTAssertNil(keyStore.string(forKey: "feedbackAttestKey.xenon.intake.example.com"))
+
+        let second = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
+        guard case .refused(.rateLimited(seconds: 120), unconfirmed: false) = second else {
+            return XCTFail("Expected rateLimited(120), got \(second)")
+        }
+        XCTAssertEqual(device.generatedKeys, ["key-1"])
+    }
+
+    func testDiagnosticStoreProjectsAllowlistedFramesAndEnforcesRetention() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "FeedbackDiagnosticStoreTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let attributedUUID = "11111111-1111-4111-8111-111111111111"
+        let backgroundUUID = "22222222-2222-4222-8222-222222222222"
+        let stackJSON = """
+        {
+          "callStackTree": {
+            "callStacks": [
+              {
+                "threadAttributed": false,
+                "callStackRootFrames": [
+                  { "binaryUUID": "\(backgroundUUID)", "offsetIntoBinaryTextSegment": 64, "binaryName": "SecretName" }
+                ]
+              },
+              {
+                "threadAttributed": true,
+                "callStackRootFrames": [
+                  {
+                    "binaryUUID": "\(attributedUUID)",
+                    "offsetIntoBinaryTextSegment": 128,
+                    "subFrames": [
+                      { "binaryUUID": "\(attributedUUID)", "offsetIntoBinaryTextSegment": 256 }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let projected = FeedbackDiagnosticReport.project(
+            kind: .crash,
+            start: baseDate.addingTimeInterval(-60),
+            end: baseDate,
+            build: "1.2.3",
+            stackTree: Data(stackJSON.utf8)
+        )
+        XCTAssertEqual(projected.build, "1.2.3")
+        XCTAssertEqual(projected.frames, [
+            "\(attributedUUID) + 128",
+            "\(attributedUUID) + 256",
+            "\(backgroundUUID) + 64",
+        ])
+
+        let unsafeBuild = FeedbackDiagnosticReport.project(
+            kind: .hang,
+            start: baseDate,
+            end: baseDate,
+            build: "1.0-dirty;rm",
+            stackTree: Data("{}".utf8)
+        )
+        XCTAssertEqual(unsafeBuild.build, "unknown")
+
+        let store = FeedbackDiagnosticStore(directory: tempDir)
+        let expired = FeedbackDiagnosticReport(
+            kind: .crash,
+            start: baseDate.addingTimeInterval(-20 * 86_400).ISO8601Format(),
+            end: baseDate.addingTimeInterval(-15 * 86_400).ISO8601Format(),
+            build: "1.0",
+            frames: []
+        )
+        var batch: [FeedbackDiagnosticReport] = [expired]
+        for index in 0..<12 {
+            let end = baseDate.addingTimeInterval(TimeInterval(-index * 60))
+            batch.append(FeedbackDiagnosticReport(
+                kind: .crash,
+                start: end.addingTimeInterval(-30).ISO8601Format(),
+                end: end.ISO8601Format(),
+                build: "1.\(index)",
+                frames: ["\(attributedUUID) + \(index)"]
+            ))
+        }
+        store.record(batch, now: baseDate)
+
+        let retained = store.recent(now: baseDate)
+        XCTAssertEqual(retained.count, FeedbackDiagnosticStore.maximumCount)
+        XCTAssertEqual(retained.first?.report.build, "1.0")
+        XCTAssertEqual(retained.last?.report.build, "1.9")
     }
 }
