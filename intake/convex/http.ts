@@ -1,0 +1,566 @@
+import { httpRouter } from "convex/server";
+
+import { internal } from "./_generated/api";
+import { httpAction } from "./_generated/server";
+import { resolveApp } from "./lib/apps";
+import { verifyAssertion, verifyAttestation } from "./lib/appAttest";
+import { appAttestRoot } from "./lib/appAttestRoot";
+import { base64ToBytes, bytesToBase64Url, randomToken, sha256, sha256Hex } from "./lib/crypto";
+import {
+  matchesAttachmentType,
+  maximumDiagnosticReportBytes,
+  maximumFeedbackBytes,
+  operatorAccess,
+  parseFeedbackReport,
+  record,
+  splitFeedbackDiagnostics,
+} from "./lib/feedback";
+
+const http = httpRouter();
+type HttpActionCtx = Parameters<Parameters<typeof httpAction>[0]>[0];
+
+const corsHeaders = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "content-type, x-feedback-key-id, x-feedback-assertion",
+  "access-control-expose-headers": "retry-after",
+};
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function bearer(request: Request): string | null {
+  const value = request.headers.get("authorization") ?? "";
+  return value.startsWith("Bearer ") ? value.slice(7).trim() || null : null;
+}
+
+function pathParts(request: Request): string[] {
+  try {
+    return new URL(request.url).pathname
+      .split("/")
+      .filter(Boolean)
+      .map((part) => decodeURIComponent(part));
+  } catch {
+    return [];
+  }
+}
+
+async function readBounded(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function readExactly(
+  request: Request,
+  bytes: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const body = new Uint8Array(bytes);
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (length + value.byteLength > bytes) {
+      await reader.cancel();
+      return null;
+    }
+    body.set(value, length);
+    length += value.byteLength;
+  }
+  return length === bytes ? body : null;
+}
+
+function clientAddress(request: Request): string | null {
+  const value =
+    request.headers.get("cf-connecting-ip") ??
+    request.headers.get("x-forwarded-for")?.split(",")[0] ??
+    request.headers.get("x-real-ip");
+  return value?.trim() || null;
+}
+
+function attachmentsDisabled(): boolean {
+  return process.env.FEEDBACK_ATTACHMENTS_DISABLED?.trim() === "1";
+}
+
+function rootCertificate(): Uint8Array<ArrayBuffer> {
+  const override = process.env.APP_ATTEST_ROOT_CA_DER_BASE64?.trim();
+  if (override) {
+    const parsed = base64ToBytes(override);
+    if (parsed) return parsed;
+  }
+  return base64ToBytes(appAttestRoot)!;
+}
+
+async function feedbackGate(
+  request: Request,
+  requireOperator: boolean,
+  headers: Record<string, string> = {},
+) {
+  const access = await operatorAccess(requireOperator ? bearer(request) : null);
+  if (access === "disabled") return json(404, { error: "not_found" }, headers);
+  if (requireOperator && access !== "granted") return json(401, { error: "unauthorized" }, headers);
+  return null;
+}
+
+function uploadRefusal(status: "unauthorized" | "expired"): Response {
+  return status === "expired"
+    ? json(410, { error: "upload_expired" })
+    : json(401, { error: "unauthorized" });
+}
+
+async function authenticateAssertion(
+  ctx: HttpActionCtx,
+  appSlug: string,
+  request: Request,
+  rawBody: Uint8Array,
+): Promise<{ keyId: string; counter: number } | null | undefined> {
+  const keyId = request.headers.get("x-feedback-key-id")?.trim();
+  const assertionHeader = request.headers.get("x-feedback-assertion")?.trim();
+  if (!keyId && !assertionHeader) return undefined;
+  if (!keyId || !assertionHeader) return null;
+  const assertionBytes = base64ToBytes(assertionHeader);
+  if (!assertionBytes) return null;
+  const storedKey = await ctx.runQuery(internal.attest.key, { appSlug, keyId });
+  if (!storedKey) return null;
+  const pathname = new URL(request.url).pathname;
+  const bodyHash = bytesToBase64Url(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.from(rawBody))),
+  );
+  const clientData = `POST\n${pathname}\n${bodyHash}`;
+  const counter = await verifyAssertion({
+    assertion: assertionBytes,
+    clientData,
+    publicKey: storedKey.publicKey,
+    appId: storedKey.appleAppId,
+  });
+  return counter === null ? null : { keyId, counter };
+}
+
+// Public per-app CORS preflight: OPTIONS /v1/apps/{appId}/feedback
+http.route({
+  pathPrefix: "/v1/apps/",
+  method: "OPTIONS",
+  handler: httpAction(async (_ctx, request) => {
+    const parts = pathParts(request);
+    if (parts.length === 4 && parts[3] === "feedback") {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+    return json(404, { error: "not_found" });
+  }),
+});
+
+// Public per-app POST routes:
+// - POST /v1/apps/{appId}/attest/challenge
+// - POST /v1/apps/{appId}/attest/register
+// - POST /v1/apps/{appId}/feedback
+http.route({
+  pathPrefix: "/v1/apps/",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    const parts = pathParts(request);
+    const appSlug = parts[2];
+    const app = appSlug ? resolveApp(appSlug) : null;
+    const isFeedback = parts.length === 4 && parts[3] === "feedback";
+    const headers = isFeedback ? corsHeaders : {};
+
+    const closed = await feedbackGate(request, false, headers);
+    if (closed) return closed;
+    if (!app) return json(404, { error: "not_found" }, headers);
+
+    if (parts.length === 5 && parts[3] === "attest" && parts[4] === "challenge") {
+      if (!app.appleAppIds.length) return json(404, { error: "not_found" });
+      const challenge = randomToken(32);
+      const address = clientAddress(request);
+      const issued = await ctx.runMutation(internal.attest.issueChallenge, {
+        appSlug: app.appId,
+        challengeHash: await sha256Hex(challenge),
+        ...(address ? { addressHash: await sha256Hex(address) } : {}),
+        now: Date.now(),
+      });
+      if (issued.status === "rate_limited") {
+        return json(
+          429,
+          { error: "rate_limited" },
+          { "retry-after": String(Math.ceil(issued.retryAfterMs / 1_000)) },
+        );
+      }
+      return json(200, { challenge, expiresAt: issued.expiresAt });
+    }
+
+    if (parts.length === 5 && parts[3] === "attest" && parts[4] === "register") {
+      if (!app.appleAppIds.length) return json(404, { error: "not_found" });
+      const raw = await readBounded(request, 64 * 1024);
+      if (!raw) return json(400, { error: "body_too_large" });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        return json(400, { error: "invalid_attestation" });
+      }
+      const fields = record(parsed, ["keyId", "challenge", "attestation"]);
+      if (
+        !fields ||
+        typeof fields.keyId !== "string" ||
+        typeof fields.challenge !== "string" ||
+        typeof fields.attestation !== "string"
+      ) {
+        return json(400, { error: "invalid_attestation" });
+      }
+      const keyIdBytes = base64ToBytes(fields.keyId);
+      const attestationBytes = base64ToBytes(fields.attestation);
+      if (!keyIdBytes || !attestationBytes) return json(400, { error: "invalid_attestation" });
+
+      const now = Date.now();
+      const validChallenge = await ctx.runMutation(internal.attest.consumeChallenge, {
+        appSlug: app.appId,
+        challengeHash: await sha256Hex(fields.challenge),
+        now,
+      });
+      if (!validChallenge) return json(401, { error: "unauthorized" });
+
+      const verified = await verifyAttestation({
+        attestation: attestationBytes,
+        challenge: fields.challenge,
+        keyId: keyIdBytes,
+        appIds: app.appleAppIds,
+        root: rootCertificate(),
+        now,
+      });
+      if (!verified) return json(401, { error: "unauthorized" });
+
+      await ctx.runMutation(internal.attest.registerKey, {
+        appSlug: app.appId,
+        keyId: fields.keyId,
+        publicKey: verified.publicKey,
+        environment: verified.environment,
+        appleAppId: verified.appId,
+        now,
+      });
+      return json(200, { status: "registered" });
+    }
+
+    if (isFeedback) {
+      const raw = await readBounded(
+        request,
+        maximumFeedbackBytes + maximumDiagnosticReportBytes + 64,
+      );
+      if (!raw) return json(400, { error: "body_too_large" }, headers);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        return json(400, { error: "invalid_feedback" }, headers);
+      }
+      const split = splitFeedbackDiagnostics(parsed);
+      if (
+        !split ||
+        (split.diagnostics
+          ? new TextEncoder().encode(JSON.stringify(split.report)).byteLength
+          : raw.byteLength) > maximumFeedbackBytes
+      ) {
+        return json(400, { error: split ? "body_too_large" : "invalid_feedback" }, headers);
+      }
+      const report = parseFeedbackReport(split.report);
+      if (!report) return json(400, { error: "invalid_feedback" }, headers);
+
+      const attested = await authenticateAssertion(ctx, app.appId, request, raw);
+      if (attested === null || (split.diagnostics && !attested)) {
+        return json(401, { error: "unauthorized" }, headers);
+      }
+
+      const uploadTokens = (report.attachments ?? []).map(() => randomToken());
+      const address = clientAddress(request);
+      const result = await ctx.runMutation(internal.feedback.submit, {
+        appSlug: app.appId,
+        report,
+        diagnosticReports: split.diagnostics,
+        payloadHash: await sha256(
+          JSON.stringify(report) +
+            (split.diagnostics ? new TextDecoder().decode(split.diagnostics) : ""),
+        ),
+        installHash: await sha256(report.installId),
+        ...(address ? { addressHash: await sha256Hex(address) } : {}),
+        uploadTokenHashes: await Promise.all(uploadTokens.map((token) => sha256Hex(token))),
+        attachmentsDisabled: attachmentsDisabled(),
+        now: Date.now(),
+        ...(attested ? { attested } : {}),
+      });
+      switch (result.status) {
+        case "accepted":
+          return json(
+            202,
+            {
+              reportId: result.reportId,
+              ...(result.attachments
+                ? {
+                    attachments: result.attachments.map((admission) =>
+                      admission.status === "accepted"
+                        ? {
+                            index: admission.index,
+                            status: admission.status,
+                            uploadToken: uploadTokens[admission.index],
+                            expiresAt: admission.expiresAt,
+                          }
+                        : admission,
+                    ),
+                  }
+                : {}),
+            },
+            headers,
+          );
+        case "diagnostics_disabled":
+          return json(503, { error: "attachments_disabled" }, headers);
+        case "idempotency_conflict":
+          return json(409, { error: "idempotency_conflict" }, headers);
+        case "rate_limited":
+          return json(
+            429,
+            { error: "rate_limited" },
+            { ...headers, "retry-after": String(Math.ceil(result.retryAfterMs / 1_000)) },
+          );
+        case "unauthorized":
+          return json(401, { error: "unauthorized" }, headers);
+      }
+    }
+
+    return json(404, { error: "not_found" });
+  }),
+});
+
+// Public per-app attachment upload: PUT /v1/apps/{appId}/feedback/{reportId}/attachments/{index}
+http.route({
+  pathPrefix: "/v1/apps/",
+  method: "PUT",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, false);
+    if (closed) return closed;
+    const parts = pathParts(request);
+    if (parts.length !== 7 || parts[3] !== "feedback" || parts[5] !== "attachments") {
+      return json(404, { error: "not_found" });
+    }
+    const app = resolveApp(parts[2]!);
+    const reportId = parts[4];
+    const index = /^\d+$/u.test(parts[6] ?? "") ? Number(parts[6]) : NaN;
+    if (!app || !reportId || !Number.isSafeInteger(index)) return json(404, { error: "not_found" });
+    if (attachmentsDisabled()) return json(503, { error: "attachments_disabled" });
+    const token = bearer(request);
+    if (!token) return json(401, { error: "unauthorized" });
+    const tokenHash = await sha256Hex(token);
+    const target = { appSlug: app.appId, reportId, index };
+    const slot = await ctx.runQuery(internal.feedback.uploadSlot, {
+      ...target,
+      tokenHash,
+      now: Date.now(),
+    });
+    if (slot.status !== "ok") return uploadRefusal(slot.status);
+    if (request.headers.get("content-length")?.trim() !== String(slot.bytes)) {
+      return json(400, { error: "invalid_attachment" });
+    }
+    const body = await readExactly(request, slot.bytes);
+    if (
+      !body ||
+      (await sha256Hex(body)) !== slot.sha256 ||
+      !matchesAttachmentType(body, slot.contentType)
+    ) {
+      return json(400, { error: "invalid_attachment" });
+    }
+    const storageId = await ctx.storage.store(
+      new Blob([body], { type: "application/octet-stream" }),
+    );
+    const recorded = await ctx
+      .runMutation(internal.feedback.recordUpload, {
+        ...target,
+        tokenHash,
+        storageId,
+        now: Date.now(),
+      })
+      .catch(async (error: unknown) => {
+        const committed = await ctx
+          .runQuery(internal.feedback.storedAttachment, { reportId, index })
+          .catch(() => storageId);
+        if (committed !== storageId) await ctx.storage.delete(storageId);
+        throw error;
+      });
+    if (recorded.status !== "stored") {
+      await ctx.storage.delete(storageId);
+      return uploadRefusal(recorded.status);
+    }
+    return json(200, { reportId, index, status: "stored" });
+  }),
+});
+
+// Operator routes (matching Talaria Relay v1 contract, with optional `?appId=` filter):
+http.route({
+  path: "/v1/feedback/pending",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, true);
+    if (closed) return closed;
+    const params = new URL(request.url).searchParams;
+    const rawLimit = params.get("limit");
+    const limit = rawLimit === null ? 50 : Number(rawLimit);
+    if (!/^\d+$/u.test(rawLimit ?? "50") || limit < 1 || limit > 50) {
+      return json(400, { error: "invalid_limit" });
+    }
+    const appSlug = params.get("appId") ?? undefined;
+    return json(200, {
+      reports: await ctx.runQuery(internal.feedback.listPending, { limit, appSlug }),
+    });
+  }),
+});
+
+http.route({
+  path: "/v1/feedback/queue-status",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, true);
+    if (closed) return closed;
+    const appSlug = new URL(request.url).searchParams.get("appId") ?? undefined;
+    return json(200, await ctx.runQuery(internal.feedback.queueStatus, { appSlug }));
+  }),
+});
+
+http.route({
+  pathPrefix: "/v1/feedback/",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, true);
+    if (closed) return closed;
+    const parts = pathParts(request);
+    const reportId = parts[2];
+    if (parts.length === 4 && parts[3] === "diagnostic-reports" && reportId) {
+      const chunks = await ctx.runQuery(internal.feedback.getDiagnosticReports, { reportId });
+      return chunks.length
+        ? new Response(new Blob(chunks), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-content-type-options": "nosniff" },
+          })
+        : json(404, { error: "not_found" });
+    }
+    if (
+      parts.length === 5 &&
+      parts[3] === "attachments" &&
+      reportId &&
+      /^\d+$/u.test(parts[4] ?? "")
+    ) {
+      const storageId = await ctx.runQuery(internal.feedback.storedAttachment, {
+        reportId,
+        index: Number(parts[4]),
+      });
+      const blob = storageId && (await ctx.storage.get(storageId));
+      if (!blob) return json(404, { error: "not_found" });
+      return new Response(blob, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+    return json(404, { error: "not_found" });
+  }),
+});
+
+const ticketKeyPattern = /^[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,9}$/u;
+const failureStages = new Set([
+  "sanitization",
+  "ticket_creation",
+  "attachment_transfer",
+  "acknowledgement",
+]);
+
+http.route({
+  pathPrefix: "/v1/feedback/",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, true);
+    if (closed) return closed;
+    const parts = pathParts(request);
+    const reportId = parts[2];
+    if (parts.length !== 4 || !reportId) return json(404, { error: "not_found" });
+
+    if (parts[3] === "defer") {
+      const raw = await readBounded(request, 4_096);
+      let failureStage:
+        | "sanitization"
+        | "ticket_creation"
+        | "attachment_transfer"
+        | "acknowledgement"
+        | undefined;
+      if (raw && raw.byteLength > 0) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(raw)) as { failureStage?: unknown };
+          if (typeof parsed.failureStage === "string" && failureStages.has(parsed.failureStage)) {
+            failureStage = parsed.failureStage as typeof failureStage;
+          }
+        } catch {
+          return json(400, { error: "invalid_request" });
+        }
+      }
+      const found = await ctx.runMutation(internal.feedback.deferDelivery, {
+        reportId,
+        failureStage,
+        now: Date.now(),
+      });
+      return found ? new Response(null, { status: 204 }) : json(404, { error: "not_found" });
+    }
+
+    if (parts[3] === "ack") {
+      const raw = await readBounded(request, 4_096);
+      let body: unknown;
+      try {
+        body = JSON.parse(raw ? new TextDecoder().decode(raw) : "");
+      } catch {
+        // Answered below as invalid_ticket_key.
+      }
+      const ticketKey = record(body, ["ticketKey"])?.ticketKey;
+      if (typeof ticketKey !== "string" || !ticketKeyPattern.test(ticketKey)) {
+        return json(400, { error: "invalid_ticket_key" });
+      }
+      const result = await ctx.runMutation(internal.feedback.acknowledge, {
+        reportId,
+        ticketKey,
+        now: Date.now(),
+      });
+      switch (result.status) {
+        case "delivered":
+          return json(200, { reportId, ticketKey, status: "delivered" });
+        case "not_found":
+          return json(404, { error: "not_found" });
+        case "ticket_key_conflict":
+          return json(409, { error: "ticket_key_conflict" });
+      }
+    }
+
+    return json(404, { error: "not_found" });
+  }),
+});
+
+export default http;

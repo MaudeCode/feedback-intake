@@ -1,0 +1,661 @@
+import { ConvexError, v, type Infer } from "convex/values";
+
+import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+import {
+  internalMutation,
+  internalQuery,
+  query,
+  type MutationCtx,
+  type QueryCtx,
+} from "./_generated/server";
+import releaseInfo from "./releaseInfo.json";
+import { consumeBudget, type Budget } from "./lib/budget";
+import { timingSafeEqual } from "./lib/crypto";
+import {
+  attachmentRefusalValidator,
+  attachmentTypeValidator,
+  deliveryFailureStageValidator,
+  operatorAccess,
+  payloadValidator,
+  reportValidator,
+  tierValidator,
+} from "./lib/feedback";
+
+const hour = 60 * 60 * 1_000;
+const day = 24 * hour;
+const megabyte = 1_000_000;
+const uploadWindowMs = 30 * 60 * 1_000;
+const deliveryRetryMs = 120_000;
+const storedBytesCeiling = 2_000 * megabyte;
+
+const admissionValidator = v.union(
+  v.object({ index: v.number(), status: v.literal("accepted"), expiresAt: v.number() }),
+  v.object({ index: v.number(), status: v.literal("refused"), reason: attachmentRefusalValidator }),
+  v.object({ index: v.number(), status: v.union(v.literal("stored"), v.literal("missing")) }),
+);
+type Admission = Infer<typeof admissionValidator>;
+
+const uploadRefusalValidator = v.union(
+  v.object({ status: v.literal("unauthorized") }),
+  v.object({ status: v.literal("expired") }),
+);
+
+async function attachmentsOf(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
+  return await ctx.db
+    .query("feedbackAttachments")
+    .withIndex("by_report_id_and_index", (query) => query.eq("reportId", reportId))
+    .collect();
+}
+
+async function attachmentAt(ctx: { db: QueryCtx["db"] }, reportId: string, index: number) {
+  const id = ctx.db.normalizeId("feedbackReports", reportId);
+  return (
+    id &&
+    (await ctx.db
+      .query("feedbackAttachments")
+      .withIndex("by_report_id_and_index", (query) => query.eq("reportId", id).eq("index", index))
+      .unique())
+  );
+}
+
+async function storedBytes(ctx: { db: QueryCtx["db"] }) {
+  return (await ctx.db.query("feedbackAttachmentUsage").first())?.storedBytes ?? 0;
+}
+
+async function addStoredBytes(ctx: MutationCtx, delta: number) {
+  const usage = await ctx.db.query("feedbackAttachmentUsage").first();
+  if (usage) await ctx.db.patch(usage._id, { storedBytes: Math.max(0, usage.storedBytes + delta) });
+  else await ctx.db.insert("feedbackAttachmentUsage", { storedBytes: Math.max(0, delta) });
+}
+
+export async function deleteBlob(ctx: MutationCtx, attachment: Doc<"feedbackAttachments">) {
+  if (!attachment.storageId) return;
+  await ctx.storage.delete(attachment.storageId);
+  await addStoredBytes(ctx, -attachment.bytes);
+}
+
+export async function deleteAttachments(ctx: MutationCtx, reportId: Id<"feedbackReports">) {
+  for (const attachment of await attachmentsOf(ctx, reportId)) {
+    await deleteBlob(ctx, attachment);
+    await ctx.db.delete(attachment._id);
+  }
+}
+
+function diagnosticChunks(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
+  return ctx.db
+    .query("feedbackDiagnosticChunks")
+    .withIndex("by_report_and_index", (q) => q.eq("reportId", reportId))
+    .collect();
+}
+
+export async function deleteDiagnosticReports(ctx: MutationCtx, reportId: Id<"feedbackReports">) {
+  const chunks = await diagnosticChunks(ctx, reportId);
+  for (const chunk of chunks) await ctx.db.delete(chunk._id);
+  if (chunks.length) {
+    await addStoredBytes(ctx, -chunks.reduce((bytes, chunk) => bytes + chunk.bytes.byteLength, 0));
+  }
+}
+
+async function replayAdmissions(
+  ctx: MutationCtx,
+  report: Doc<"feedbackReports">,
+  tokenHashes: readonly string[],
+  now: number,
+): Promise<Admission[]> {
+  const admissions: Admission[] = [];
+  for (const attachment of await attachmentsOf(ctx, report._id)) {
+    const { index, status, uploadExpiresAt } = attachment;
+    if (status === "refused") {
+      admissions.push({ index, status, reason: attachment.reason ?? "quota" });
+    } else if (status === "awaiting" && uploadExpiresAt !== undefined && uploadExpiresAt > now) {
+      await ctx.db.patch(attachment._id, { tokenHash: tokenHashes[index] });
+      admissions.push({ index, status: "accepted", expiresAt: uploadExpiresAt });
+    } else {
+      admissions.push({ index, status: status === "stored" ? "stored" : "missing" });
+    }
+  }
+  return admissions;
+}
+
+export const getDiagnosticReports = internalQuery({
+  args: { reportId: v.string() },
+  returns: v.array(v.bytes()),
+  handler: async (ctx, { reportId }) => {
+    const id = ctx.db.normalizeId("feedbackReports", reportId);
+    const report = id ? await ctx.db.get(id) : null;
+    if (report?.status !== "pending" || !report.hasDiagnosticReports) return [];
+    return (await diagnosticChunks(ctx, report._id)).map((chunk) => chunk.bytes);
+  },
+});
+
+export const submit = internalMutation({
+  args: {
+    appSlug: v.string(),
+    report: reportValidator,
+    diagnosticReports: v.optional(v.bytes()),
+    payloadHash: v.string(),
+    installHash: v.string(),
+    addressHash: v.optional(v.string()),
+    uploadTokenHashes: v.array(v.string()),
+    attachmentsDisabled: v.boolean(),
+    now: v.number(),
+    attested: v.optional(v.object({ keyId: v.string(), counter: v.number() })),
+  },
+  returns: v.union(
+    v.object({
+      status: v.literal("accepted"),
+      reportId: v.id("feedbackReports"),
+      attachments: v.optional(v.array(admissionValidator)),
+    }),
+    v.object({ status: v.literal("idempotency_conflict") }),
+    v.object({ status: v.literal("rate_limited"), retryAfterMs: v.number() }),
+    v.object({ status: v.literal("unauthorized") }),
+    v.object({ status: v.literal("diagnostics_disabled") }),
+  ),
+  handler: async (ctx, args) => {
+    const { appSlug } = args;
+    if (args.attested) {
+      const key = await ctx.db
+        .query("attestKeys")
+        .withIndex("by_app_and_key_id", (query) =>
+          query.eq("appSlug", appSlug).eq("keyId", args.attested!.keyId),
+        )
+        .unique();
+      if (!key || args.attested.counter <= key.counter) return { status: "unauthorized" as const };
+      await ctx.db.patch(key._id, { counter: args.attested.counter });
+    }
+    if (args.diagnosticReports && !args.attested) return { status: "unauthorized" as const };
+
+    const manifest = args.report.attachments;
+    const existing = await ctx.db
+      .query("feedbackReports")
+      .withIndex("by_app_and_request_id", (query) =>
+        query.eq("appSlug", appSlug).eq("requestId", args.report.requestId),
+      )
+      .unique();
+    if (existing) {
+      if (existing.payloadHash !== args.payloadHash)
+        return { status: "idempotency_conflict" as const };
+      return {
+        status: "accepted" as const,
+        reportId: existing._id,
+        ...(manifest
+          ? { attachments: await replayAdmissions(ctx, existing, args.uploadTokenHashes, args.now) }
+          : {}),
+      };
+    }
+
+    const tier = args.attested ? ("verified" as const) : ("unverified" as const);
+    const perAppGlobal: Budget = { key: `feedback:${appSlug}:global`, windowMs: day, limit: 500 };
+    const globalAll: Budget = { key: "feedback:all:global", windowMs: day, limit: 2_000 };
+    const budget = await consumeBudget(
+      ctx,
+      args.now,
+      args.attested
+        ? [
+            { key: `feedback:${appSlug}:key:${args.attested.keyId}`, windowMs: hour, limit: 10 },
+            perAppGlobal,
+            globalAll,
+          ]
+        : [
+            { key: `feedback:${appSlug}:install:${args.installHash}`, windowMs: hour, limit: 3 },
+            ...(args.addressHash
+              ? [
+                  {
+                    key: `feedback:${appSlug}:address:${args.addressHash}`,
+                    windowMs: hour,
+                    limit: 5,
+                  },
+                ]
+              : []),
+            { key: `feedback:${appSlug}:unverified`, windowMs: day, limit: 100 },
+            perAppGlobal,
+            globalAll,
+          ],
+    );
+    if (!budget.ok) return { status: "rate_limited" as const, retryAfterMs: budget.retryAfterMs };
+
+    const byteBudgets: Budget[] = [
+      ...(args.attested
+        ? [
+            {
+              key: `feedback-bytes:${appSlug}:key:${args.attested.keyId}`,
+              windowMs: day,
+              limit: 50 * megabyte,
+            },
+          ]
+        : []),
+      { key: `feedback-bytes:${appSlug}:global`, windowMs: day, limit: 200 * megabyte },
+      { key: "feedback-bytes:all:global", windowMs: day, limit: 600 * megabyte },
+    ];
+
+    let committed = await storedBytes(ctx);
+    const diagnosticBytes = args.diagnosticReports?.byteLength ?? 0;
+    if (diagnosticBytes) {
+      if (args.attachmentsDisabled) return { status: "diagnostics_disabled" as const };
+      if (committed + diagnosticBytes > storedBytesCeiling) {
+        return { status: "rate_limited" as const, retryAfterMs: hour };
+      }
+      const diagBudget = await consumeBudget(
+        ctx,
+        args.now,
+        byteBudgets.map((b) => ({ ...b, cost: diagnosticBytes })),
+      );
+      if (!diagBudget.ok)
+        return { status: "rate_limited" as const, retryAfterMs: diagBudget.retryAfterMs };
+      committed += diagnosticBytes;
+      await addStoredBytes(ctx, diagnosticBytes);
+    }
+
+    const admissions: Admission[] = [];
+    for (const [index, entry] of (manifest ?? []).entries()) {
+      const reason = args.attachmentsDisabled
+        ? ("disabled" as const)
+        : tier !== "verified"
+          ? ("tier" as const)
+          : committed + entry.bytes > storedBytesCeiling ||
+              !(
+                await consumeBudget(
+                  ctx,
+                  args.now,
+                  byteBudgets.map((b) => ({ ...b, cost: entry.bytes })),
+                )
+              ).ok
+            ? ("quota" as const)
+            : null;
+      if (reason) {
+        admissions.push({ index, status: "refused", reason });
+      } else {
+        committed += entry.bytes;
+        admissions.push({ index, status: "accepted", expiresAt: args.now + uploadWindowMs });
+      }
+    }
+
+    const uploading = admissions.some((admission) => admission.status === "accepted");
+    const reportId = await ctx.db.insert("feedbackReports", {
+      appSlug,
+      requestId: args.report.requestId,
+      payloadHash: args.payloadHash,
+      tier,
+      ...(args.attested ? { keyId: args.attested.keyId } : {}),
+      installHash: args.installHash,
+      payload: { ...args.report, server: { webVersion: releaseInfo.version } },
+      ...(args.diagnosticReports ? { hasDiagnosticReports: true } : {}),
+      status: uploading ? "uploading" : "pending",
+      createdAt: args.now,
+      queuedAt: args.now,
+    });
+
+    if (args.diagnosticReports) {
+      const chunkSize = 512 * 1024;
+      for (let offset = 0; offset < args.diagnosticReports.byteLength; offset += chunkSize) {
+        await ctx.db.insert("feedbackDiagnosticChunks", {
+          reportId,
+          index: offset / chunkSize,
+          bytes: args.diagnosticReports.slice(offset, offset + chunkSize),
+          createdAt: args.now,
+        });
+      }
+    }
+
+    for (const [index, entry] of (manifest ?? []).entries()) {
+      const admission = admissions[index]!;
+      await ctx.db.insert("feedbackAttachments", {
+        appSlug,
+        reportId,
+        index,
+        ...entry,
+        createdAt: args.now,
+        ...(admission.status === "accepted"
+          ? {
+              status: "awaiting" as const,
+              tokenHash: args.uploadTokenHashes[index],
+              uploadExpiresAt: admission.expiresAt,
+            }
+          : {
+              status: "refused" as const,
+              reason: admission.status === "refused" ? admission.reason : undefined,
+            }),
+      });
+    }
+
+    if (uploading) {
+      await ctx.scheduler.runAt(args.now + uploadWindowMs, internal.feedback.closeUploads, {
+        reportId,
+      });
+    }
+    return {
+      status: "accepted" as const,
+      reportId,
+      ...(manifest ? { attachments: admissions } : {}),
+    };
+  },
+});
+
+const uploadTargetArgs = {
+  appSlug: v.string(),
+  reportId: v.string(),
+  index: v.number(),
+  tokenHash: v.string(),
+  now: v.number(),
+};
+
+async function uploadTarget(
+  ctx: { db: QueryCtx["db"] },
+  args: { appSlug: string; reportId: string; index: number; tokenHash: string; now: number },
+): Promise<Doc<"feedbackAttachments"> | "unauthorized" | "expired"> {
+  const attachment = await attachmentAt(ctx, args.reportId, args.index);
+  if (
+    !attachment ||
+    attachment.appSlug !== args.appSlug ||
+    attachment.status !== "awaiting" ||
+    !attachment.tokenHash ||
+    !timingSafeEqual(attachment.tokenHash, args.tokenHash)
+  ) {
+    return "unauthorized";
+  }
+  return (attachment.uploadExpiresAt ?? 0) > args.now ? attachment : "expired";
+}
+
+export const uploadSlot = internalQuery({
+  args: uploadTargetArgs,
+  returns: v.union(
+    v.object({
+      status: v.literal("ok"),
+      contentType: attachmentTypeValidator,
+      bytes: v.number(),
+      sha256: v.string(),
+    }),
+    uploadRefusalValidator,
+  ),
+  handler: async (ctx, args) => {
+    const target = await uploadTarget(ctx, args);
+    if (typeof target === "string") return { status: target };
+    return {
+      status: "ok" as const,
+      contentType: target.contentType,
+      bytes: target.bytes,
+      sha256: target.sha256,
+    };
+  },
+});
+
+export const recordUpload = internalMutation({
+  args: { ...uploadTargetArgs, storageId: v.id("_storage") },
+  returns: v.union(v.object({ status: v.literal("stored") }), uploadRefusalValidator),
+  handler: async (ctx, args) => {
+    const target = await uploadTarget(ctx, args);
+    if (typeof target === "string") return { status: target };
+    await ctx.db.patch(target._id, {
+      status: "stored",
+      storageId: args.storageId,
+      tokenHash: undefined,
+    });
+    await addStoredBytes(ctx, target.bytes);
+    const awaiting = (await attachmentsOf(ctx, target.reportId)).some(
+      (item) => item.status === "awaiting",
+    );
+    const report = await ctx.db.get(target.reportId);
+    if (!awaiting && report?.status === "uploading")
+      await ctx.db.patch(report._id, { status: "pending" });
+    return { status: "stored" as const };
+  },
+});
+
+export const closeUploads = internalMutation({
+  args: { reportId: v.id("feedbackReports") },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const report = await ctx.db.get(args.reportId);
+    if (report?.status !== "uploading") return null;
+    for (const attachment of await attachmentsOf(ctx, report._id)) {
+      if (attachment.status === "awaiting") {
+        await ctx.db.patch(attachment._id, { status: "missing", tokenHash: undefined });
+      }
+    }
+    await ctx.db.patch(report._id, { status: "pending" });
+    return null;
+  },
+});
+
+function readyReports(ctx: QueryCtx, limit: number, appSlug?: string) {
+  if (appSlug !== undefined) {
+    return ctx.db
+      .query("feedbackReports")
+      .withIndex("by_app_and_status_and_retry_at_and_queued_at_and_created_at", (query) =>
+        query.eq("appSlug", appSlug).eq("status", "pending").eq("retryAt", undefined),
+      )
+      .take(limit);
+  }
+  return ctx.db
+    .query("feedbackReports")
+    .withIndex("by_status_and_retry_at_and_queued_at_and_created_at", (query) =>
+      query.eq("status", "pending").eq("retryAt", undefined),
+    )
+    .take(limit);
+}
+
+export const listPending = internalQuery({
+  args: { limit: v.number(), appSlug: v.optional(v.string()) },
+  returns: v.array(
+    v.object({
+      reportId: v.id("feedbackReports"),
+      appId: v.string(),
+      tier: tierValidator,
+      createdAt: v.number(),
+      payload: payloadValidator,
+      hasDiagnosticReports: v.optional(v.boolean()),
+      attachments: v.array(
+        v.object({
+          index: v.number(),
+          contentType: attachmentTypeValidator,
+          bytes: v.number(),
+          sha256: v.string(),
+          status: v.union(v.literal("stored"), v.literal("missing"), v.literal("refused")),
+          reason: v.optional(attachmentRefusalValidator),
+        }),
+      ),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const reports = await readyReports(ctx, args.limit, args.appSlug);
+    return await Promise.all(
+      reports.map(async (report) => ({
+        reportId: report._id,
+        appId: report.appSlug,
+        tier: report.tier,
+        createdAt: report.createdAt,
+        payload: report.payload,
+        hasDiagnosticReports: report.hasDiagnosticReports,
+        attachments: (await attachmentsOf(ctx, report._id)).map(
+          ({ index, contentType, bytes, sha256, status, reason }) => ({
+            index,
+            contentType,
+            bytes,
+            sha256,
+            status: status === "awaiting" ? ("missing" as const) : status,
+            reason,
+          }),
+        ),
+      })),
+    );
+  },
+});
+
+export const queueStatus = internalQuery({
+  args: { appSlug: v.optional(v.string()) },
+  returns: v.object({
+    oldestPendingCreatedAt: v.union(v.number(), v.null()),
+    lastSuccessfulDeliveryAt: v.union(v.number(), v.null()),
+    failureStage: v.union(deliveryFailureStageValidator, v.null()),
+  }),
+  handler: async (ctx, { appSlug }) => {
+    const [oldest, deliveryStates, latestDelivery, failed] = await Promise.all([
+      appSlug !== undefined
+        ? ctx.db
+            .query("feedbackReports")
+            .withIndex("by_app_and_status_and_created_at", (q) =>
+              q.eq("appSlug", appSlug).eq("status", "pending"),
+            )
+            .first()
+        : ctx.db
+            .query("feedbackReports")
+            .withIndex("by_status_and_created_at", (q) => q.eq("status", "pending"))
+            .first(),
+      appSlug !== undefined
+        ? ctx.db
+            .query("feedbackDeliveryState")
+            .withIndex("by_app_slug", (q) => q.eq("appSlug", appSlug))
+            .collect()
+        : ctx.db.query("feedbackDeliveryState").collect(),
+      appSlug !== undefined
+        ? ctx.db
+            .query("feedbackReports")
+            .withIndex("by_app_and_status_and_delivered_at", (q) =>
+              q.eq("appSlug", appSlug).eq("status", "delivered").gt("deliveredAt", undefined),
+            )
+            .order("desc")
+            .first()
+        : ctx.db
+            .query("feedbackReports")
+            .withIndex("by_status_and_delivered_at", (q) =>
+              q.eq("status", "delivered").gt("deliveredAt", undefined),
+            )
+            .order("desc")
+            .first(),
+      appSlug !== undefined
+        ? ctx.db
+            .query("feedbackReports")
+            .withIndex("by_app_and_status_and_delivery_failure_stage", (q) =>
+              q
+                .eq("appSlug", appSlug)
+                .eq("status", "pending")
+                .gt("deliveryFailureStage", undefined),
+            )
+            .first()
+        : ctx.db
+            .query("feedbackReports")
+            .withIndex("by_status_and_delivery_failure_stage", (q) =>
+              q.eq("status", "pending").gt("deliveryFailureStage", undefined),
+            )
+            .first(),
+    ]);
+    const stateMax = deliveryStates.reduce(
+      (max, row) => Math.max(max, row.lastSuccessfulDeliveryAt),
+      0,
+    );
+    const latest = latestDelivery?.deliveredAt ?? 0;
+    const combined = Math.max(stateMax, latest);
+    return {
+      oldestPendingCreatedAt: oldest?.createdAt ?? null,
+      lastSuccessfulDeliveryAt: combined > 0 ? combined : null,
+      failureStage: failed?.deliveryFailureStage ?? null,
+    };
+  },
+});
+
+export const pendingSignal = query({
+  args: { token: v.string(), appId: v.optional(v.string()) },
+  returns: v.array(v.id("feedbackReports")),
+  handler: async (ctx, args) => {
+    if ((await operatorAccess(args.token)) !== "granted") throw new ConvexError("unauthorized");
+    const reports = await readyReports(ctx, 50, args.appId);
+    return reports.map((report) => report._id);
+  },
+});
+
+export const deferDelivery = internalMutation({
+  args: {
+    reportId: v.string(),
+    failureStage: v.optional(deliveryFailureStageValidator),
+    now: v.number(),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, { reportId, failureStage, now }) => {
+    const id = ctx.db.normalizeId("feedbackReports", reportId);
+    const report = id ? await ctx.db.get(id) : null;
+    if (!report) return false;
+    if (report.status !== "pending") return true;
+    if (report.retryAt === undefined) {
+      const retryAt = now + deliveryRetryMs;
+      await ctx.db.patch(report._id, {
+        retryAt,
+        queuedAt: retryAt,
+        deliveryFailureStage: failureStage ?? report.deliveryFailureStage,
+      });
+      await ctx.scheduler.runAt(retryAt, internal.feedback.resumeDelivery, {
+        reportId: report._id,
+        retryAt,
+      });
+    } else if (failureStage !== undefined && failureStage !== report.deliveryFailureStage) {
+      await ctx.db.patch(report._id, { deliveryFailureStage: failureStage });
+    }
+    return true;
+  },
+});
+
+export const resumeDelivery = internalMutation({
+  args: { reportId: v.id("feedbackReports"), retryAt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { reportId, retryAt }) => {
+    const report = await ctx.db.get(reportId);
+    if (report?.status === "pending" && report.retryAt === retryAt) {
+      await ctx.db.patch(reportId, { retryAt: undefined });
+    }
+    return null;
+  },
+});
+
+export const storedAttachment = internalQuery({
+  args: { reportId: v.string(), index: v.number() },
+  returns: v.union(v.null(), v.id("_storage")),
+  handler: async (ctx, args) => {
+    return (await attachmentAt(ctx, args.reportId, args.index))?.storageId ?? null;
+  },
+});
+
+async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliveredAt: number) {
+  const existing = await ctx.db
+    .query("feedbackDeliveryState")
+    .withIndex("by_app_slug", (q) => q.eq("appSlug", appSlug))
+    .unique();
+  if (!existing)
+    await ctx.db.insert("feedbackDeliveryState", {
+      appSlug,
+      lastSuccessfulDeliveryAt: deliveredAt,
+    });
+  else if (deliveredAt > existing.lastSuccessfulDeliveryAt) {
+    await ctx.db.patch(existing._id, { lastSuccessfulDeliveryAt: deliveredAt });
+  }
+}
+
+export const acknowledge = internalMutation({
+  args: { reportId: v.string(), ticketKey: v.string(), now: v.number() },
+  returns: v.union(
+    v.object({ status: v.literal("delivered") }),
+    v.object({ status: v.literal("not_found") }),
+    v.object({ status: v.literal("ticket_key_conflict") }),
+  ),
+  handler: async (ctx, args) => {
+    const id = ctx.db.normalizeId("feedbackReports", args.reportId);
+    const report = id ? await ctx.db.get(id) : null;
+    if (!report) return { status: "not_found" as const };
+    if (report.status === "delivered") {
+      return report.ticketKey === args.ticketKey
+        ? { status: "delivered" as const }
+        : { status: "ticket_key_conflict" as const };
+    }
+    await ctx.db.patch(report._id, {
+      status: "delivered",
+      ticketKey: args.ticketKey,
+      deliveredAt: args.now,
+      deliveryFailureStage: undefined,
+      retryAt: undefined,
+    });
+    await recordFeedbackDelivery(ctx, report.appSlug, args.now);
+    await deleteAttachments(ctx, report._id);
+    if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
+    return { status: "delivered" as const };
+  },
+});

@@ -1,0 +1,70 @@
+const encoder = new TextEncoder();
+
+export function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+/** Accepts either base64 alphabet, padded or not; `null` for anything else. */
+export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> | null {
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/u.test(value)) return null;
+  const normalized = value.replace(/=+$/u, "").replaceAll("-", "+").replaceAll("_", "/");
+  try {
+    return Uint8Array.from(
+      atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=")),
+      (character) => character.charCodeAt(0),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function randomToken(byteCount = 32): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
+}
+
+export async function sha256Bytes(value: string | Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = typeof value === "string" ? encoder.encode(value) : Uint8Array.from(value);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+export async function sha256(value: string | Uint8Array): Promise<string> {
+  return bytesToBase64Url(await sha256Bytes(value));
+}
+
+/** Lowercase hex, the form `shasum -a 256` prints for operator-provisioned secrets. */
+export async function sha256Hex(value: string | Uint8Array): Promise<string> {
+  return Array.from(await sha256Bytes(value), (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+export function timingSafeEqual(left: string, right: string): boolean {
+  const length = Math.max(left.length, right.length);
+  let difference = left.length ^ right.length;
+  for (let index = 0; index < length; index += 1) {
+    difference |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
+  }
+  return difference === 0;
+}
+
+export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  let difference = left.length ^ right.length;
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    difference |= (left[index] ?? 0) ^ (right[index] ?? 0);
+  }
+  return difference === 0;
+}
+
+export function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
