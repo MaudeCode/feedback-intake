@@ -20,7 +20,9 @@ import {
   payloadValidator,
   reportValidator,
   tierValidator,
+  withoutInstallId,
 } from "./lib/feedback";
+import { isAnonymousReport, resolveApp } from "./lib/apps";
 
 const hour = 60 * 60 * 1_000;
 const day = 24 * hour;
@@ -133,9 +135,11 @@ export const submit = internalMutation({
   args: {
     appSlug: v.string(),
     report: reportValidator,
+    anonymous: v.boolean(),
     diagnosticReports: v.optional(v.bytes()),
     payloadHash: v.string(),
-    installHash: v.string(),
+    legacyPayloadHash: v.optional(v.string()),
+    installHash: v.optional(v.string()),
     addressHash: v.optional(v.string()),
     uploadTokenHashes: v.array(v.string()),
     attachmentsDisabled: v.boolean(),
@@ -166,6 +170,8 @@ export const submit = internalMutation({
       await ctx.db.patch(key._id, { counter: args.attested.counter });
     }
     if (args.diagnosticReports && !args.attested) return { status: "unauthorized" as const };
+    const { installHash } = args;
+    if (!args.attested && !installHash) return { status: "unauthorized" as const };
 
     const manifest = args.report.attachments;
     const existing = await ctx.db
@@ -175,7 +181,10 @@ export const submit = internalMutation({
       )
       .unique();
     if (existing) {
-      if (existing.payloadHash !== args.payloadHash)
+      if (
+        existing.payloadHash !== args.payloadHash &&
+        existing.payloadHash !== args.legacyPayloadHash
+      )
         return { status: "idempotency_conflict" as const };
       return {
         status: "accepted" as const,
@@ -199,7 +208,7 @@ export const submit = internalMutation({
             globalAll,
           ]
         : [
-            { key: `feedback:${appSlug}:install:${args.installHash}`, windowMs: hour, limit: 3 },
+            { key: `feedback:${appSlug}:install:${installHash}`, windowMs: hour, limit: 3 },
             ...(args.addressHash
               ? [
                   {
@@ -278,8 +287,8 @@ export const submit = internalMutation({
       requestId: args.report.requestId,
       payloadHash: args.payloadHash,
       tier,
-      ...(args.attested ? { keyId: args.attested.keyId } : {}),
-      installHash: args.installHash,
+      ...(args.attested && !args.anonymous ? { keyId: args.attested.keyId } : {}),
+      ...(installHash ? { installHash } : {}),
       payload: { ...args.report, server: { webVersion: releaseInfo.version } },
       ...(args.diagnosticReports ? { hasDiagnosticReports: true } : {}),
       status: uploading ? "uploading" : "pending",
@@ -466,7 +475,13 @@ export const listPending = internalQuery({
         appId: report.appSlug,
         tier: report.tier,
         createdAt: report.createdAt,
-        payload: report.payload,
+        payload: isAnonymousReport(
+          resolveApp(report.appSlug),
+          report.tier,
+          report.payload.client.platform,
+        )
+          ? withoutInstallId(report.payload)
+          : report.payload,
         hasDiagnosticReports: report.hasDiagnosticReports,
         attachments: (await attachmentsOf(ctx, report._id)).map(
           ({ index, contentType, bytes, sha256, status, reason }) => ({

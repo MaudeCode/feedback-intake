@@ -42,7 +42,7 @@ export default defineSchema({
     payloadHash: v.string(),
     tier: tierValidator,
     keyId: v.optional(v.string()),
-    installHash: v.string(),
+    installHash: v.optional(v.string()),
     payload: payloadValidator,
     hasDiagnosticReports: v.optional(v.boolean()),
     status: v.union(v.literal("uploading"), v.literal("pending"), v.literal("delivered")),

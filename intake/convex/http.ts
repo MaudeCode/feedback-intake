@@ -2,7 +2,7 @@ import { httpRouter } from "convex/server";
 
 import { internal } from "./_generated/api";
 import { httpAction } from "./_generated/server";
-import { resolveApp } from "./lib/apps";
+import { isAnonymousReport, resolveApp } from "./lib/apps";
 import { verifyAssertion, verifyAttestation } from "./lib/appAttest";
 import { appAttestRoot } from "./lib/appAttestRoot";
 import { base64ToBytes, bytesToBase64Url, randomToken, sha256, sha256Hex } from "./lib/crypto";
@@ -14,6 +14,7 @@ import {
   parseFeedbackReport,
   record,
   splitFeedbackDiagnostics,
+  withoutInstallId,
 } from "./lib/feedback";
 
 const http = httpRouter();
@@ -295,17 +296,30 @@ http.route({
         return json(401, { error: "unauthorized" }, headers);
       }
 
+      const anonymous = isAnonymousReport(
+        app,
+        attested ? "verified" : "unverified",
+        report.client.platform,
+      );
+      if (!anonymous && !report.installId) {
+        return json(400, { error: "invalid_feedback" }, headers);
+      }
+      // Anonymous reports drop installId before storage and fingerprinting; the legacy fingerprint
+      // still matches retries of reports stored with it.
+      const stored = anonymous ? withoutInstallId(report) : report;
+      const diagnosticsText = split.diagnostics ? new TextDecoder().decode(split.diagnostics) : "";
       const uploadTokens = (report.attachments ?? []).map(() => randomToken());
       const address = clientAddress(request);
       const result = await ctx.runMutation(internal.feedback.submit, {
         appSlug: app.appId,
-        report,
+        report: stored,
+        anonymous,
         diagnosticReports: split.diagnostics,
-        payloadHash: await sha256(
-          JSON.stringify(report) +
-            (split.diagnostics ? new TextDecoder().decode(split.diagnostics) : ""),
-        ),
-        installHash: await sha256(report.installId),
+        payloadHash: await sha256(JSON.stringify(stored) + diagnosticsText),
+        ...(anonymous && report.installId
+          ? { legacyPayloadHash: await sha256(JSON.stringify(report) + diagnosticsText) }
+          : {}),
+        ...(anonymous ? {} : { installHash: await sha256(report.installId!) }),
         ...(address ? { addressHash: await sha256Hex(address) } : {}),
         uploadTokenHashes: await Promise.all(uploadTokens.map((token) => sha256Hex(token))),
         attachmentsDisabled: attachmentsDisabled(),

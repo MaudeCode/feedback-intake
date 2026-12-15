@@ -22,7 +22,7 @@ export const deliveryFailureStageValidator = v.union(
 
 const reportFields = {
   requestId: v.string(),
-  installId: v.string(),
+  installId: v.optional(v.string()),
   kind: v.union(v.literal("bug"), v.literal("feature"), v.literal("other")),
   title: v.string(),
   body: v.string(),
@@ -48,6 +48,14 @@ export const payloadValidator = v.object({
 type Report = Infer<typeof reportValidator>;
 type AttachmentType = Infer<typeof attachmentTypeValidator>;
 type Attachment = NonNullable<Report["attachments"]>[number];
+
+/** The report without its installation identifier, for anonymous storage, fingerprints and exports. */
+export function withoutInstallId<T extends { installId?: string }>(
+  report: T,
+): Omit<T, "installId"> {
+  const { installId: _installId, ...rest } = report;
+  return rest;
+}
 
 export const attachmentLimits = {
   maxAttachments: 3,
@@ -138,6 +146,7 @@ export function splitFeedbackDiagnostics(
   return { report: { ...(value as Fields), client: metadata }, diagnostics: bytes.buffer };
 }
 
+/** Validates a report; `installId` is optional here and required by the caller outside `isAnonymousReport`. */
 export function parseFeedbackReport(value: unknown): Report | null {
   const report = record(value, [
     "requestId",
@@ -153,7 +162,7 @@ export function parseFeedbackReport(value: unknown): Report | null {
     report && record(report.client, ["platform", "appVersion", "osVersion", "deviceModel"]);
   if (!report || !client) return null;
   const requestId = text(report, "requestId", 36);
-  const installId = text(report, "installId", 36);
+  const installId = text(report, "installId", 36, true);
   const kind = oneOf(report.kind, ["bug", "feature", "other"] as const);
   const title = text(report, "title", 120);
   const body = text(report, "body", 8_000);
@@ -166,8 +175,8 @@ export function parseFeedbackReport(value: unknown): Report | null {
   if (
     !requestId ||
     !uuidPattern.test(requestId) ||
-    !installId ||
-    !uuidPattern.test(installId) ||
+    installId === null ||
+    (installId !== undefined && !uuidPattern.test(installId)) ||
     !kind ||
     !title ||
     !body ||
@@ -182,7 +191,7 @@ export function parseFeedbackReport(value: unknown): Report | null {
   }
   return {
     requestId,
-    installId,
+    ...(installId === undefined ? {} : { installId }),
     kind,
     title,
     body,

@@ -103,6 +103,35 @@ final class FeedbackIntakeClientTests: XCTestCase {
         )
     }
 
+    func testPayloadEncodesInstallIdOnlyWhenSupplied() throws {
+        let requestId = try XCTUnwrap(UUID(uuidString: "11111111-1111-4111-8111-111111111111"))
+        let client = FeedbackClientMetadata(platform: "ios", appVersion: "1.0")
+        let legacy = FeedbackSubmissionPayload(
+            requestId: requestId,
+            installId: try XCTUnwrap(UUID(uuidString: "22222222-2222-4222-8222-222222222222")),
+            kind: .bug,
+            title: "Title",
+            body: "Body",
+            client: client
+        )
+        XCTAssertEqual(
+            String(decoding: legacy.encoded(), as: UTF8.self),
+            #"{"body":"Body","client":{"appVersion":"1.0","platform":"ios"},"installId":"22222222-2222-4222-8222-222222222222","kind":"bug","requestId":"11111111-1111-4111-8111-111111111111","title":"Title"}"#
+        )
+
+        let anonymous = FeedbackSubmissionPayload(
+            requestId: requestId,
+            kind: .bug,
+            title: "Title",
+            body: "Body",
+            client: client
+        )
+        XCTAssertEqual(
+            String(decoding: anonymous.encoded(), as: UTF8.self),
+            #"{"body":"Body","client":{"appVersion":"1.0","platform":"ios"},"kind":"bug","requestId":"11111111-1111-4111-8111-111111111111","title":"Title"}"#
+        )
+    }
+
     func testImagePreparerDownsamplesAndStripsExifMetadata() throws {
         let width = 3_000
         let height = 1_500

@@ -84,9 +84,13 @@ public struct FeedbackAttachmentManifest: Codable, Equatable, Sendable {
 }
 
 /// Wire payload for `POST /v1/apps/{appId}/feedback`.
+///
+/// Omit `installId` only for an app whose intake config sets `anonymousVerifiedReports`, and only after
+/// that intake is deployed: the intake accepts reports without it for App Attest verified iOS
+/// submissions to such an app and still requires it everywhere else.
 public struct FeedbackSubmissionPayload: Codable, Equatable, Sendable {
     public let requestId: String
-    public let installId: String
+    public let installId: String?
     public let kind: FeedbackKind
     public let title: String
     public let body: String
@@ -96,7 +100,7 @@ public struct FeedbackSubmissionPayload: Codable, Equatable, Sendable {
 
     public init(
         requestId: UUID,
-        installId: UUID,
+        installId: UUID? = nil,
         kind: FeedbackKind,
         title: String,
         body: String,
@@ -105,7 +109,7 @@ public struct FeedbackSubmissionPayload: Codable, Equatable, Sendable {
         attachments: [FeedbackAttachmentManifest]? = nil
     ) {
         self.requestId = requestId.uuidString.lowercased()
-        self.installId = installId.uuidString.lowercased()
+        self.installId = installId?.uuidString.lowercased()
         self.kind = kind
         self.title = title
         self.body = body

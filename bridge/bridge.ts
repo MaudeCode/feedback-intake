@@ -34,7 +34,8 @@ type FeedbackReport = {
   createdAt: number;
   payload: {
     requestId: string;
-    installId: string;
+    /** Absent for anonymous reports, such as verified Xenon iOS reports. */
+    installId?: string;
     kind: "bug" | "feature" | "other";
     title: string;
     body: string;
@@ -136,10 +137,11 @@ function description(report: FeedbackReport, outcomes: Outcome[], appId?: string
     ["Report ID", report.reportId],
     ...(appId ? ([["App", appId]] as Array<[string, string | undefined]>) : []),
     ["Tier", tierLabel(report.tier)],
-    [
-      report.publisherId ? "Publisher ID" : "Install SHA-256",
-      report.publisherId ?? createHash("sha256").update(payload.installId).digest("hex"),
-    ],
+    ...((report.publisherId
+      ? [["Publisher ID", report.publisherId]]
+      : payload.installId
+        ? [["Install SHA-256", createHash("sha256").update(payload.installId).digest("hex")]]
+        : []) as Array<[string, string | undefined]>),
     ["Client platform", payload.client.platform],
     ["App version", payload.client.appVersion],
     ["OS version", payload.client.osVersion],
