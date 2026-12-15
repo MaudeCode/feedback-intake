@@ -3,10 +3,13 @@ const appIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export type AppDefinition = {
   appId: string;
   appleAppIds: string[];
+  /** Verified iOS reports keep no installation or App Attest identifier; see `isAnonymousReport`. */
+  anonymousVerifiedReports: boolean;
 };
 
 /**
- * Parses `INTAKE_APPS_JSON`: a JSON array of `{ "appId": "xenon", "appleAppIds": ["TEAM.dev.kil.xenon"] }`.
+ * Parses `INTAKE_APPS_JSON`: a JSON array of
+ * `{ "appId": "xenon", "appleAppIds": ["TEAM.dev.kil.xenon"], "anonymousVerifiedReports": true }`.
  * Returns an empty map when unset or malformed so unconfigured deployments refuse requests cleanly.
  */
 export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, AppDefinition> {
@@ -32,7 +35,11 @@ export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, 
           .map((value) => value.trim())
           .filter((value) => value.length > 0)
       : [];
-    apps.set(appId, { appId, appleAppIds });
+    apps.set(appId, {
+      appId,
+      appleAppIds,
+      anonymousVerifiedReports: entry.anonymousVerifiedReports === true,
+    });
   }
   return apps;
 }
@@ -43,4 +50,17 @@ export function resolveApp(
 ): AppDefinition | null {
   if (!appIdPattern.test(appId)) return null;
   return configuredApps(raw).get(appId) ?? null;
+}
+
+/**
+ * Whether a report belongs to the anonymous contract: an App Attest verified iOS report for an app
+ * with `anonymousVerifiedReports`. Its installId is optional, never stored or exported, and the
+ * report keeps no attestation key; App Attest and rate-limit state stay in their own tables.
+ */
+export function isAnonymousReport(
+  app: AppDefinition | null,
+  tier: "verified" | "unverified",
+  platform: "web" | "ios",
+): boolean {
+  return app?.anonymousVerifiedReports === true && tier === "verified" && platform === "ios";
 }

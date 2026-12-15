@@ -154,7 +154,15 @@ it("keeps every native decoder and media process out of the credential-bearing b
 });
 
 it("delivers reports across multiple configured sources to separate Kanvil projects through one shared sanitizer", async () => {
-  const xenonReport = { ...report("bug", "ios"), hasDiagnosticReports: true };
+  // The intake exports verified Xenon iOS reports without installId, new and legacy alike.
+  const { installId: _omitted, ...anonymousPayload } = report("bug", "ios").payload;
+  const xenonReport = {
+    ...report("bug", "ios"),
+    payload: anonymousPayload,
+    hasDiagnosticReports: true,
+  };
+  const xenonWebReport = { ...report("other", "web"), tier: "unverified" as const };
+  const leonidaReport = report("bug", "ios");
   const png = await image(32, 24).png().toBuffer();
   xenonReport.attachments = [
     {
@@ -168,7 +176,11 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
   const diagBytes = Buffer.from(
     JSON.stringify([{ kind: "crash", build: "10", frames: ["uuid + 1"] }]),
   );
-  const talariaReport = report("feature", "web");
+  const talariaReport = { ...report("feature", "web"), publisherId: "publisher-7" };
+  const sharedReports: Record<string, Array<{ reportId: string }>> = {
+    xenon: [xenonReport, xenonWebReport],
+    leonida: [leonidaReport],
+  };
 
   const seenPendingQueries: string[] = [];
   const acked: Array<{ source: string; reportId: string; ticketKey: string }> = [];
@@ -180,10 +192,10 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
     const url = new URL(request.url!, "http://intake");
     if (request.method === "GET" && url.pathname === "/v1/feedback/pending") {
       seenPendingQueries.push(url.search);
-      const appId = url.searchParams.get("appId");
+      const appId = url.searchParams.get("appId") ?? "";
       response
         .writeHead(200, { "content-type": "application/json" })
-        .end(JSON.stringify({ reports: appId === "xenon" ? [xenonReport] : [] }));
+        .end(JSON.stringify({ reports: sharedReports[appId] ?? [] }));
       return;
     }
     if (
@@ -200,9 +212,13 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       response.writeHead(200, { "content-type": "application/json" }).end(diagBytes);
       return;
     }
-    if (request.method === "POST" && url.pathname === `/v1/feedback/${xenonReport.reportId}/ack`) {
+    const ackMatch = /^\/v1\/feedback\/([^/]+)\/ack$/.exec(url.pathname);
+    const ackSource = Object.entries(sharedReports).find(([, reports]) =>
+      reports.some((item) => item.reportId === ackMatch?.[1]),
+    )?.[0];
+    if (request.method === "POST" && ackMatch && ackSource) {
       const input = (await body(request)) as { ticketKey: string };
-      acked.push({ source: "xenon", reportId: xenonReport.reportId, ticketKey: input.ticketKey });
+      acked.push({ source: ackSource, reportId: ackMatch[1]!, ticketKey: input.ticketKey });
       response
         .writeHead(200, { "content-type": "application/json" })
         .end(JSON.stringify({ status: "delivered" }));
@@ -245,13 +261,13 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
     if (createMatch && request.method === "POST") {
       const project = createMatch[1]!;
       expect(request.headers.authorization).toBe(
-        `Bearer ${project === "xenon-inbox" ? intakeKey : intakeKeyTwo}`,
+        `Bearer ${project === "talaria-inbox" ? intakeKeyTwo : intakeKey}`,
       );
       const input = (await body(request)) as Record<string, unknown>;
       const list = createdByProject.get(project) ?? [];
       list.push(input);
       createdByProject.set(project, list);
-      const prefix = project === "xenon-inbox" ? "XENIN" : "TALIN";
+      const prefix = { "xenon-inbox": "XENIN", "leonida-inbox": "LEOIN" }[project] ?? "TALIN";
       response
         .writeHead(200, { "content-type": "application/json" })
         .end(JSON.stringify({ id: `${project}-id-1`, key: `${prefix}-${list.length}` }));
@@ -296,6 +312,14 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
           kanvilIntakeKey: intakeKey,
         },
         {
+          name: "leonida",
+          relayUrl: sharedIntake,
+          appId: "leonida",
+          operatorToken,
+          kanvilProjectId: "leonida-inbox",
+          kanvilIntakeKey: intakeKey,
+        },
+        {
           name: "talaria",
           relayUrl: talariaRelay,
           operatorToken: operatorTokenTwo,
@@ -311,12 +335,26 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       BRIDGE_SOURCES_FILE: sourcesFile,
     });
     expect(result.code).toBe(0);
-    expect(seenPendingQueries).toEqual(["?limit=50&appId=xenon", "?limit=50"]);
-    expect(createdByProject.get("xenon-inbox")).toHaveLength(1);
-    expect(createdByProject.get("xenon-inbox")![0]!.description as string).toContain(
-      "| App | xenon |",
+    expect(seenPendingQueries).toEqual([
+      "?limit=50&appId=xenon",
+      "?limit=50&appId=leonida",
+      "?limit=50",
+    ]);
+    const installRow = (installId: string) =>
+      `| Install SHA-256 | ${createHash("sha256").update(installId).digest("hex")} |`;
+    const [xenonTicket, xenonWebTicket] = createdByProject
+      .get("xenon-inbox")!
+      .map((ticket) => ticket.description as string);
+    expect(xenonTicket).toContain(`| Report ID | ${xenonReport.reportId} |`);
+    expect(xenonTicket).toContain("| App | xenon |");
+    expect(xenonTicket).not.toContain("Install SHA-256");
+    expect(xenonWebTicket).toContain(installRow(xenonWebReport.payload.installId));
+    expect(createdByProject.get("leonida-inbox")![0]!.description).toContain(
+      installRow(leonidaReport.payload.installId),
     );
-    expect(createdByProject.get("talaria-inbox")).toHaveLength(1);
+    const talariaTicket = createdByProject.get("talaria-inbox")![0]!.description as string;
+    expect(talariaTicket).toContain("| Publisher ID | publisher-7 |");
+    expect(talariaTicket).not.toContain("Install SHA-256");
     expect(
       uploads.map(({ project, name, contentType }) => ({ project, name, contentType })),
     ).toEqual([
@@ -329,6 +367,8 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
     ]);
     expect(acked).toEqual([
       { source: "xenon", reportId: xenonReport.reportId, ticketKey: "XENIN-1" },
+      { source: "xenon", reportId: xenonWebReport.reportId, ticketKey: "XENIN-2" },
+      { source: "leonida", reportId: leonidaReport.reportId, ticketKey: "LEOIN-1" },
       { source: "talaria", reportId: talariaReport.reportId, ticketKey: "TALIN-1" },
     ]);
   } finally {
