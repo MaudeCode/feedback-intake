@@ -58,8 +58,45 @@ beforeEach(async () => {
 const image = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#369" } });
 
+const crashWithoutLog = () => ({
+  reportId: randomUUID(),
+  tier: "unverified" as const,
+  createdAt: 1_800_000_002_000,
+  payload: {
+    requestId: randomUUID(),
+    kind: "bug" as const,
+    title: "TestFlight crash: Launch crash",
+    body: "(No tester comment provided)",
+    client: {
+      platform: "ios" as const,
+      appVersion: "2.4.0",
+      osVersion: "18.4",
+      deviceModel: "iPhone17,1",
+    },
+    server: { webVersion: "0.1.0" },
+    testflight: {
+      submissionType: "crash" as const,
+      submissionId: "crash-2",
+      buildVersion: "108",
+      crashLogStatus: "absent" as const,
+    },
+  },
+  attachments: [],
+});
+
+function receipt({ id, key, description }: { id: string; key: string; description: string }) {
+  return {
+    id,
+    key,
+    projectId: "xenon-inbox",
+    descriptionSha256: createHash("sha256").update(description).digest("hex"),
+  };
+}
+
+const receiptPath = /^\/api\/v1\/projects\/xenon-inbox\/tickets\/([^/]+)\/intake-receipt$/;
+
 describe("TestFlight bridge delivery and Kanvil verification", () => {
-  it("reads back Kanvil ticket and attachments before verified /ack for TestFlight screenshots and crashes", async () => {
+  it("verifies the Kanvil receipt and attachments before verified /ack for TestFlight screenshots and crashes", async () => {
     const png = await image(32, 24).png().toBuffer();
     const crashLog = Buffer.from("Exception Type: EXC_CRASH\n0 App 0x1000\n", "utf8");
     const shotReport = {
@@ -123,31 +160,7 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
       crashLogBytes: crashLog.length,
       crashLogSha256: createHash("sha256").update(crashLog).digest("hex"),
     };
-    const crashWithoutLogReport = {
-      reportId: randomUUID(),
-      tier: "unverified" as const,
-      createdAt: 1_800_000_002_000,
-      payload: {
-        requestId: randomUUID(),
-        kind: "bug" as const,
-        title: "TestFlight crash: Launch crash",
-        body: "(No tester comment provided)",
-        client: {
-          platform: "ios" as const,
-          appVersion: "2.4.0",
-          osVersion: "18.4",
-          deviceModel: "iPhone17,1",
-        },
-        server: { webVersion: "0.1.0" },
-        testflight: {
-          submissionType: "crash" as const,
-          submissionId: "crash-2",
-          buildVersion: "108",
-          crashLogStatus: "absent" as const,
-        },
-      },
-      attachments: [],
-    };
+    const crashWithoutLogReport = crashWithoutLog();
 
     const acked: Array<{ reportId: string; body: Record<string, unknown> }> = [];
     const deferred: Array<{ reportId: string; failureStage?: unknown }> = [];
@@ -166,7 +179,6 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
       string,
       Array<{ name: string; contentType: string; size: number; sha256: string }>
     >();
-    let ticketReadBacks = 0;
 
     const intake = await server(async (request, response) => {
       const url = new URL(request.url!, "http://intake");
@@ -237,15 +249,16 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
           .end(JSON.stringify({ id: created.id, key: created.key }));
         return;
       }
-      const getTicket = /^\/api\/v1\/projects\/xenon-inbox\/tickets\/([^/]+)$/.exec(url.pathname);
-      if (request.method === "GET" && getTicket) {
-        ticketReadBacks += 1;
-        const found = tickets.get(getTicket[1]!);
+      const match = receiptPath.exec(url.pathname);
+      if (request.method === "GET" && match) {
+        const found = tickets.get(match[1]!);
         if (!found) {
           response.writeHead(404).end();
           return;
         }
-        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(found));
+        response
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(receipt(found)));
         return;
       }
       const attachMatch = /^\/api\/v1\/projects\/xenon-inbox\/tickets\/([^/]+)\/attachments$/.exec(
@@ -295,7 +308,6 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
 
     expect(code).toBe(0);
     expect(deferred).toEqual([]);
-    expect(ticketReadBacks).toBe(3);
     expect(acked).toHaveLength(3);
 
     // Screenshot ticket: explicit TestFlight provenance, no signed-in/App Attest, verified attachment in /ack.
@@ -348,6 +360,75 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
       },
     });
   });
+
+  it.each([
+    ["old server", 403, {}],
+    ["missing", 404, {}],
+    ["incomplete", 200, { descriptionSha256: undefined }],
+    ["edited", 200, { descriptionSha256: "0".repeat(64) }],
+    ["wrong project", 200, { projectId: "other" }],
+    ["wrong ticket", 200, { id: "other" }],
+    ["wrong key", 200, { key: "XENIN-99" }],
+  ] as const)(
+    "withholds acknowledgement until a matching receipt arrives (%s)",
+    async (_, status, changes) => {
+      const report = crashWithoutLog();
+      const ticket = { id: randomUUID(), key: "XENIN-1" };
+      const deferred: unknown[] = [];
+      const acked: unknown[] = [];
+      let stored: string | undefined;
+      let corrected = false;
+      const url = await server(async (request, response) => {
+        const path = new URL(request.url!, "http://bridge-test").pathname;
+        const send = (code: number, body: unknown) => {
+          response
+            .writeHead(code, { "content-type": "application/json" })
+            .end(JSON.stringify(body));
+        };
+        if (path === "/v1/feedback/pending") return send(200, { reports: [report] });
+        if (path === "/v1/feedback/" + report.reportId + "/ack") {
+          acked.push(await readJson(request));
+          return send(200, { status: "delivered" });
+        }
+        if (path === "/v1/feedback/" + report.reportId + "/defer") {
+          deferred.push(await readJson(request));
+          return send(200, {});
+        }
+        const tickets = "/api/v1/projects/xenon-inbox/tickets";
+        if (path === tickets && request.method === "POST") {
+          const input = await readJson(request);
+          stored ??= String(input.description);
+          return send(201, ticket);
+        }
+        if (path === tickets + "/" + ticket.id + "/intake-receipt" && stored) {
+          const proof = receipt({ ...ticket, description: stored });
+          return corrected
+            ? send(200, proof)
+            : send(status, status === 200 ? { ...proof, ...changes } : {});
+        }
+        if (path === tickets + "/" + ticket.id + "/attachments") return send(200, []);
+        response.writeHead(403).end();
+      });
+      const deliver = () =>
+        deliverSource(
+          { kanvilUrl: url, sanitizerUrl: sanitizer.url, sanitizerToken },
+          {
+            name: "xenon",
+            relayUrl: url,
+            appId: "xenon",
+            operatorToken,
+            kanvilProjectId: "xenon-inbox",
+            kanvilIntakeKey: intakeKey,
+          },
+        );
+      expect(await deliver()).toBe(1);
+      expect(deferred).toEqual([{ failureStage: "verification" }]);
+      expect(acked).toEqual([]);
+      corrected = true;
+      expect(await deliver()).toBe(0);
+      expect(acked).toEqual([expect.objectContaining({ ticketKey: ticket.key })]);
+    },
+  );
 
   it("defers without acknowledging when TestFlight evidence is dropped or missing on Kanvil read-back", async () => {
     const png = await image(32, 24).png().toBuffer();
@@ -461,12 +542,12 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
         response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(ticket));
         return;
       }
-      const getTicket = /^\/api\/v1\/projects\/xenon-inbox\/tickets\/([^/]+)$/.exec(url.pathname);
-      if (request.method === "GET" && getTicket) {
-        const found = createdTickets.get(getTicket[1]!);
+      const match = receiptPath.exec(url.pathname);
+      if (request.method === "GET" && match) {
+        const found = createdTickets.get(match[1]!);
         response
           .writeHead(found ? 200 : 404, { "content-type": "application/json" })
-          .end(JSON.stringify(found ?? {}));
+          .end(JSON.stringify(found && receipt(found)));
         return;
       }
       const attachMatch = /^\/api\/v1\/projects\/xenon-inbox\/tickets\/([^/]+)\/attachments$/.exec(
@@ -613,12 +694,11 @@ describe("TestFlight bridge delivery and Kanvil verification", () => {
         response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(ticket));
         return;
       }
-      if (
-        request.method === "GET" &&
-        url.pathname === "/api/v1/projects/xenon-inbox/tickets/tid-partial"
-      ) {
+      if (request.method === "GET" && receiptPath.exec(url.pathname)?.[1] === "tid-partial") {
         const ticket = [...createdByRequestId.values()][0]!;
-        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(ticket));
+        response
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(receipt(ticket)));
         return;
       }
       if (url.pathname === "/api/v1/projects/xenon-inbox/tickets/tid-partial/attachments") {
