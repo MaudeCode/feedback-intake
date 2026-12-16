@@ -573,53 +573,23 @@ type UploadFile = {
 async function verifyKanvilTestFlightDelivery(
   project: string,
   source: SourceConfig,
-  ticket: { id: string; key: string },
-  report: FeedbackReport,
+  ticket: { id: string; key: string; description: string },
+  tf: TestFlightMetadata,
   expectedFiles: UploadFile[],
 ) {
-  const tf = report.payload.testflight!;
-  const ticketResponse = await request(
-    `${project}/tickets/${encodeURIComponent(ticket.id)}`,
-    source.kanvilIntakeKey,
-  );
-  const rawTicket = (await ticketResponse.json()) as Record<string, unknown>;
-  const readTicket =
-    typeof rawTicket.ticket === "object" &&
-    rawTicket.ticket !== null &&
-    !Array.isArray(rawTicket.ticket)
-      ? (rawTicket.ticket as Record<string, unknown>)
-      : rawTicket;
+  const ticketUrl = `${project}/tickets/${encodeURIComponent(ticket.id)}`;
+  const response = await request(`${ticketUrl}/intake-receipt`, source.kanvilIntakeKey);
+  const receipt = (await response.json()) as Record<string, unknown>;
   if (
-    readTicket.id !== ticket.id ||
-    readTicket.key !== ticket.key ||
-    readTicket.archived === true ||
-    readTicket.deleted === true
+    receipt.id !== ticket.id ||
+    receipt.key !== ticket.key ||
+    receipt.projectId !== source.kanvilProjectId ||
+    receipt.descriptionSha256 !== createHash("sha256").update(ticket.description).digest("hex")
   ) {
-    throw new Error("Kanvil ticket read-back mismatch");
-  }
-  if (typeof readTicket.projectId === "string" && readTicket.projectId !== source.kanvilProjectId) {
-    throw new Error("Kanvil ticket project mismatch");
-  }
-  if (typeof readTicket.description === "string") {
-    if (
-      !readTicket.description.includes(report.reportId) ||
-      !readTicket.description.includes(tf.submissionId)
-    ) {
-      throw new Error("Kanvil ticket provenance mismatch");
-    }
-    if (
-      tf.submissionType === "crash" &&
-      tf.crashLogStatus === "absent" &&
-      !readTicket.description.includes("Confirmed absent by Apple")
-    ) {
-      throw new Error("Kanvil ticket missing crash log absence confirmation");
-    }
+    throw new Error("Kanvil intake receipt mismatch");
   }
 
-  const attachmentsResponse = await request(
-    `${project}/tickets/${encodeURIComponent(ticket.id)}/attachments`,
-    source.kanvilIntakeKey,
-  );
+  const attachmentsResponse = await request(`${ticketUrl}/attachments`, source.kanvilIntakeKey);
   const stored = (await attachmentsResponse.json()) as Array<Record<string, unknown>>;
   if (!Array.isArray(stored)) throw new Error("Kanvil attachments read-back invalid");
 
@@ -738,11 +708,12 @@ export async function deliverSource(
       const labels = tf
         ? ["user-report", "unverified", `from-${payload.client.platform}`, "from-testflight"]
         : ["user-report", tierLabel(report.tier), `from-${payload.client.platform}`];
+      const ticketDescription = description(report, outcomes, source.appId);
       const response = await request(`${project}/tickets`, source.kanvilIntakeKey, {
         requestId: payload.requestId,
         title: ticketTitle(payload.title),
         kind: payload.kind === "other" ? "research" : payload.kind,
-        description: description(report, outcomes, source.appId),
+        description: ticketDescription,
         priority: "none",
         labels,
       });
@@ -788,8 +759,8 @@ export async function deliverSource(
         verification = await verifyKanvilTestFlightDelivery(
           project,
           source,
-          { id: ticket.id, key: ticket.key },
-          report,
+          { id: ticket.id, key: ticket.key, description: ticketDescription },
+          tf,
           kept,
         );
       }
