@@ -13,6 +13,7 @@ import releaseInfo from "./releaseInfo.json";
 import { consumeBudget, type Budget } from "./lib/budget";
 import { timingSafeEqual } from "./lib/crypto";
 import {
+  ackVerificationValidator,
   attachmentRefusalValidator,
   attachmentTypeValidator,
   deliveryFailureStageValidator,
@@ -23,6 +24,7 @@ import {
   withoutInstallId,
 } from "./lib/feedback";
 import { isAnonymousReport, resolveApp } from "./lib/apps";
+import { collectActiveTestFlightSubmissions } from "./testflight";
 
 const hour = 60 * 60 * 1_000;
 const day = 24 * hour;
@@ -97,6 +99,12 @@ export async function deleteDiagnosticReports(ctx: MutationCtx, reportId: Id<"fe
   if (chunks.length) {
     await addStoredBytes(ctx, -chunks.reduce((bytes, chunk) => bytes + chunk.bytes.byteLength, 0));
   }
+}
+
+export async function deleteCrashLog(ctx: MutationCtx, report: Doc<"feedbackReports">) {
+  if (!report.crashLogStorageId) return;
+  await ctx.storage.delete(report.crashLogStorageId);
+  if (report.crashLogBytes) await addStoredBytes(ctx, -report.crashLogBytes);
 }
 
 async function replayAdmissions(
@@ -455,6 +463,9 @@ export const listPending = internalQuery({
       createdAt: v.number(),
       payload: payloadValidator,
       hasDiagnosticReports: v.optional(v.boolean()),
+      hasCrashLog: v.optional(v.boolean()),
+      crashLogBytes: v.optional(v.number()),
+      crashLogSha256: v.optional(v.string()),
       attachments: v.array(
         v.object({
           index: v.number(),
@@ -483,6 +494,13 @@ export const listPending = internalQuery({
           ? withoutInstallId(report.payload)
           : report.payload,
         hasDiagnosticReports: report.hasDiagnosticReports,
+        ...(report.crashLogStorageId
+          ? {
+              hasCrashLog: true,
+              crashLogBytes: report.crashLogBytes,
+              crashLogSha256: report.crashLogSha256,
+            }
+          : {}),
         attachments: (await attachmentsOf(ctx, report._id)).map(
           ({ index, contentType, bytes, sha256, status, reason }) => ({
             index,
@@ -504,9 +522,17 @@ export const queueStatus = internalQuery({
     oldestPendingCreatedAt: v.union(v.number(), v.null()),
     lastSuccessfulDeliveryAt: v.union(v.number(), v.null()),
     failureStage: v.union(deliveryFailureStageValidator, v.null()),
+    testflight: v.optional(
+      v.object({
+        pendingFetch: v.number(),
+        failedFetch: v.number(),
+        pendingCleanup: v.number(),
+        failedCleanup: v.number(),
+      }),
+    ),
   }),
   handler: async (ctx, { appSlug }) => {
-    const [oldest, deliveryStates, latestDelivery, failed] = await Promise.all([
+    const [oldest, deliveryStates, latestDelivery, failed, tfSummary] = await Promise.all([
       appSlug !== undefined
         ? ctx.db
             .query("feedbackReports")
@@ -555,17 +581,29 @@ export const queueStatus = internalQuery({
               q.eq("status", "pending").gt("deliveryFailureStage", undefined),
             )
             .first(),
+      collectActiveTestFlightSubmissions(ctx, appSlug),
     ]);
+    const { pendingFetch, failedFetch, pendingCleanup, failedCleanup, oldestPendingAt } = tfSummary;
     const stateMax = deliveryStates.reduce(
       (max, row) => Math.max(max, row.lastSuccessfulDeliveryAt),
       0,
     );
     const latest = latestDelivery?.deliveredAt ?? 0;
     const combined = Math.max(stateMax, latest);
+    const pendingCandidates = [oldest?.createdAt, oldestPendingAt].filter(
+      (value): value is number => value !== null && value !== undefined,
+    );
+    const oldestPendingCreatedAt = pendingCandidates.length ? Math.min(...pendingCandidates) : null;
+    const failureStage =
+      failed?.deliveryFailureStage ??
+      (failedFetch > 0 ? "apple_fetch" : failedCleanup > 0 ? "apple_cleanup" : null);
     return {
-      oldestPendingCreatedAt: oldest?.createdAt ?? null,
+      oldestPendingCreatedAt,
       lastSuccessfulDeliveryAt: combined > 0 ? combined : null,
-      failureStage: failed?.deliveryFailureStage ?? null,
+      failureStage,
+      ...(pendingFetch > 0 || pendingCleanup > 0
+        ? { testflight: { pendingFetch, failedFetch, pendingCleanup, failedCleanup } }
+        : {}),
     };
   },
 });
@@ -630,6 +668,17 @@ export const storedAttachment = internalQuery({
   },
 });
 
+export const storedCrashLog = internalQuery({
+  args: { reportId: v.string() },
+  returns: v.union(v.null(), v.id("_storage")),
+  handler: async (ctx, { reportId }) => {
+    const id = ctx.db.normalizeId("feedbackReports", reportId);
+    const report = id ? await ctx.db.get(id) : null;
+    if (report?.status !== "pending" || !report.crashLogStorageId) return null;
+    return report.crashLogStorageId;
+  },
+});
+
 async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliveredAt: number) {
   const existing = await ctx.db
     .query("feedbackDeliveryState")
@@ -645,12 +694,82 @@ async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliver
   }
 }
 
+const sha256HexPattern = /^[0-9a-f]{64}$/u;
+
+function isValidTestFlightVerification(
+  report: Doc<"feedbackReports">,
+  attachments: Doc<"feedbackAttachments">[],
+  verification: Infer<typeof ackVerificationValidator> | undefined,
+): boolean {
+  const tf = report.payload.testflight;
+  if (!tf) return true;
+  if (!verification) return false;
+  if (
+    !verification.ticketId.trim() ||
+    !verification.kanvilProjectId.trim() ||
+    !Number.isSafeInteger(verification.verifiedAt) ||
+    verification.verifiedAt <= 0
+  ) {
+    return false;
+  }
+  const byName = new Map(verification.attachments.map((item) => [item.name, item]));
+  if (byName.size !== verification.attachments.length) return false;
+
+  let expectedCount = 0;
+  for (const attachment of attachments) {
+    if (attachment.status !== "stored") return false;
+    const isPng = attachment.contentType === "image/png";
+    const expectedName = isPng
+      ? `attachment-${attachment.index}.png`
+      : `attachment-${attachment.index}.jpg`;
+    const expectedType = isPng ? "image/png" : "image/jpeg";
+    const verified = byName.get(expectedName);
+    if (
+      !verified ||
+      verified.contentType !== expectedType ||
+      !Number.isSafeInteger(verified.bytes) ||
+      verified.bytes < 1 ||
+      verified.bytes > 10_000_000 ||
+      !sha256HexPattern.test(verified.sha256)
+    ) {
+      return false;
+    }
+    expectedCount += 1;
+  }
+
+  if (tf.submissionType === "screenshot") {
+    if (verification.crashLogStatus !== "not_applicable") return false;
+  } else if (tf.crashLogStatus === "attached") {
+    if (verification.crashLogStatus !== "attached" || !report.crashLogStorageId) return false;
+    const verifiedLog = byName.get("testflight-crash-log.txt");
+    if (
+      !verifiedLog ||
+      verifiedLog.contentType !== "text/plain" ||
+      verifiedLog.bytes !== report.crashLogBytes ||
+      verifiedLog.sha256 !== report.crashLogSha256
+    ) {
+      return false;
+    }
+    expectedCount += 1;
+  } else {
+    if (verification.crashLogStatus !== "absent") return false;
+  }
+
+  return verification.attachments.length === expectedCount;
+}
+
 export const acknowledge = internalMutation({
-  args: { reportId: v.string(), ticketKey: v.string(), now: v.number() },
+  args: {
+    reportId: v.string(),
+    ticketKey: v.string(),
+    verification: v.optional(ackVerificationValidator),
+    now: v.number(),
+  },
   returns: v.union(
     v.object({ status: v.literal("delivered") }),
     v.object({ status: v.literal("not_found") }),
     v.object({ status: v.literal("ticket_key_conflict") }),
+    v.object({ status: v.literal("verification_required") }),
   ),
   handler: async (ctx, args) => {
     const id = ctx.db.normalizeId("feedbackReports", args.reportId);
@@ -661,16 +780,44 @@ export const acknowledge = internalMutation({
         ? { status: "delivered" as const }
         : { status: "ticket_key_conflict" as const };
     }
+    const attachments = await attachmentsOf(ctx, report._id);
+    if (!isValidTestFlightVerification(report, attachments, args.verification)) {
+      return { status: "verification_required" as const };
+    }
+
     await ctx.db.patch(report._id, {
       status: "delivered",
       ticketKey: args.ticketKey,
       deliveredAt: args.now,
       deliveryFailureStage: undefined,
       retryAt: undefined,
+      crashLogStorageId: undefined,
+      crashLogBytes: undefined,
+      crashLogSha256: undefined,
     });
     await recordFeedbackDelivery(ctx, report.appSlug, args.now);
     await deleteAttachments(ctx, report._id);
     if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
+    if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+
+    if (report.payload.testflight && report.testflightSubmissionId && args.verification) {
+      const submission = await ctx.db.get(report.testflightSubmissionId);
+      if (submission && submission.status === "ready") {
+        await ctx.db.patch(submission._id, {
+          status: "cleanup_pending",
+          ticketKey: args.ticketKey,
+          ticketId: args.verification.ticketId.trim(),
+          kanvilProjectId: args.verification.kanvilProjectId.trim(),
+          verifiedAt: args.now,
+          cleanupAttempts: 0,
+          nextAttemptAt: args.now,
+          lastError: undefined,
+        });
+        await ctx.scheduler.runAfter(0, internal.testflightActions.cleanupSubmission, {
+          testflightId: submission._id,
+        });
+      }
+    }
     return { status: "delivered" as const };
   },
 });

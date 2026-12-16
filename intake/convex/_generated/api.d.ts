@@ -15,10 +15,15 @@ import type * as feedback from "../feedback.js";
 import type * as http from "../http.js";
 import type * as lib_appAttest from "../lib/appAttest.js";
 import type * as lib_appAttestRoot from "../lib/appAttestRoot.js";
+import type * as lib_appleApi from "../lib/appleApi.js";
+import type * as lib_apps from "../lib/apps.js";
 import type * as lib_budget from "../lib/budget.js";
 import type * as lib_crypto from "../lib/crypto.js";
 import type * as lib_der from "../lib/der.js";
 import type * as lib_feedback from "../lib/feedback.js";
+import type * as lib_testflight from "../lib/testflight.js";
+import type * as testflight from "../testflight.js";
+import type * as testflightActions from "../testflightActions.js";
 
 import type { ApiFromModules, FilterApi, FunctionReference } from "convex/server";
 
@@ -30,10 +35,15 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   "lib/appAttest": typeof lib_appAttest;
   "lib/appAttestRoot": typeof lib_appAttestRoot;
+  "lib/appleApi": typeof lib_appleApi;
+  "lib/apps": typeof lib_apps;
   "lib/budget": typeof lib_budget;
   "lib/crypto": typeof lib_crypto;
   "lib/der": typeof lib_der;
   "lib/feedback": typeof lib_feedback;
+  "lib/testflight": typeof lib_testflight;
+  testflight: typeof testflight;
+  testflightActions: typeof testflightActions;
 }>;
 
 /**

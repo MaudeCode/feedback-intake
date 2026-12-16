@@ -17,8 +17,42 @@ export const deliveryFailureStageValidator = v.union(
   v.literal("sanitization"),
   v.literal("ticket_creation"),
   v.literal("attachment_transfer"),
+  v.literal("verification"),
   v.literal("acknowledgement"),
+  v.literal("apple_fetch"),
+  v.literal("apple_cleanup"),
 );
+
+export const testflightSubmissionTypeValidator = v.union(
+  v.literal("screenshot"),
+  v.literal("crash"),
+);
+export const testflightCrashLogStatusValidator = v.union(
+  v.literal("attached"),
+  v.literal("absent"),
+);
+export const testflightPayloadValidator = v.object({
+  submissionType: testflightSubmissionTypeValidator,
+  submissionId: v.string(),
+  buildVersion: v.optional(v.string()),
+  submittedAt: v.optional(v.string()),
+  crashLogStatus: v.optional(testflightCrashLogStatusValidator),
+});
+
+export const ackVerificationValidator = v.object({
+  ticketId: v.string(),
+  kanvilProjectId: v.string(),
+  verifiedAt: v.number(),
+  attachments: v.array(
+    v.object({
+      name: v.string(),
+      contentType: v.string(),
+      bytes: v.number(),
+      sha256: v.string(),
+    }),
+  ),
+  crashLogStatus: v.union(v.literal("attached"), v.literal("absent"), v.literal("not_applicable")),
+});
 
 const reportFields = {
   requestId: v.string(),
@@ -43,6 +77,7 @@ export const reportValidator = v.object(reportFields);
 export const payloadValidator = v.object({
   ...reportFields,
   server: v.object({ webVersion: v.string() }),
+  testflight: v.optional(testflightPayloadValidator),
 });
 
 type Report = Infer<typeof reportValidator>;
@@ -253,4 +288,11 @@ export function matchesAttachmentType(bytes: Uint8Array, contentType: Attachment
         heicBrands.includes(String.fromCharCode(...bytes.subarray(8, 12)))
       );
   }
+}
+
+export function detectAttachmentType(bytes: Uint8Array): AttachmentType | null {
+  for (const type of ["image/png", "image/jpeg", "image/heic"] as const) {
+    if (matchesAttachmentType(bytes, type)) return type;
+  }
+  return null;
 }

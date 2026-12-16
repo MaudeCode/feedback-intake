@@ -3,7 +3,10 @@ export const reportFailureStages = [
   "sanitization",
   "ticket_creation",
   "attachment_transfer",
+  "verification",
   "acknowledgement",
+  "apple_fetch",
+  "apple_cleanup",
 ] as const;
 export type ReportFailureStage = (typeof reportFailureStages)[number];
 

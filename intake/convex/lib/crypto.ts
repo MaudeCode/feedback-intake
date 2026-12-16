@@ -42,6 +42,19 @@ export async function sha256Hex(value: string | Uint8Array): Promise<string> {
   );
 }
 
+/** Lowercase hex HMAC-SHA256 using Web Crypto. */
+export async function hmacSha256Hex(secret: string, data: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, Uint8Array.from(data)));
+  return Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function timingSafeEqual(left: string, right: string): boolean {
   const length = Math.max(left.length, right.length);
   let difference = left.length ^ right.length;

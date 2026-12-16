@@ -2,7 +2,7 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
-import { deleteAttachments, deleteBlob, deleteDiagnosticReports } from "./feedback";
+import { deleteAttachments, deleteBlob, deleteCrashLog, deleteDiagnosticReports } from "./feedback";
 import { longestBudgetWindowMs } from "./lib/budget";
 
 const batchSize = 100;
@@ -20,6 +20,8 @@ export const prune = internalMutation({
       staleAttachments,
       staleDiagChunks,
       rateLimits,
+      cleanedTestFlight,
+      rejectedTestFlight,
     ] = await Promise.all([
       ctx.db
         .query("attestChallenges")
@@ -53,6 +55,18 @@ export const prune = internalMutation({
           query.lt("windowStartedAt", now - longestBudgetWindowMs),
         )
         .take(batchSize),
+      ctx.db
+        .query("testflightSubmissions")
+        .withIndex("by_status_and_received_at", (query) =>
+          query.eq("status", "cleaned").lt("receivedAt", now - 30 * day),
+        )
+        .take(batchSize),
+      ctx.db
+        .query("testflightSubmissions")
+        .withIndex("by_status_and_received_at", (query) =>
+          query.eq("status", "rejected").lt("receivedAt", now - 30 * day),
+        )
+        .take(batchSize),
     ]);
 
     for (const attachment of staleAttachments) {
@@ -67,10 +81,18 @@ export const prune = internalMutation({
         await ctx.db.patch(reportId, { hasDiagnosticReports: undefined });
     }
 
-    const documents = [...challenges, ...deliveredReports, ...pendingReports, ...rateLimits];
+    const documents = [
+      ...challenges,
+      ...deliveredReports,
+      ...pendingReports,
+      ...rateLimits,
+      ...cleanedTestFlight,
+      ...rejectedTestFlight,
+    ];
     for (const report of [...deliveredReports, ...pendingReports]) {
       await deleteAttachments(ctx, report._id);
       if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
+      if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
     }
     for (const document of documents) await ctx.db.delete(document._id);
 
@@ -82,6 +104,8 @@ export const prune = internalMutation({
         staleAttachments,
         staleDiagChunks,
         rateLimits,
+        cleanedTestFlight,
+        rejectedTestFlight,
       ].some((rows) => rows.length === batchSize)
     ) {
       await ctx.scheduler.runAfter(0, internal.cleanup.prune, {});

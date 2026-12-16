@@ -54,19 +54,22 @@ async function dropped(data: Buffer, type: string) {
 const image = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#c33" } });
 
-it.each(forbidden)("refuses to start with %s, naming it without its value", async (name) => {
-  const child = spawnSanitizer({
-    SANITIZER_TOKEN: sanitizerToken,
-    SANITIZER_PORT: "0",
-    PATH: stubs.path,
-    [name]: "synthetic-forbidden-value",
-  });
-  const started = await child.started;
-  await child.stop();
-  expect(started).toEqual({ code: 2 });
-  expect(child.output()).toContain(name);
-  expect(child.output()).not.toContain("synthetic-forbidden-value");
-});
+it.each([...forbidden, "TESTFLIGHT_WEBHOOK_SECRET_XENON"])(
+  "refuses to start with %s, naming it without its value",
+  async (name) => {
+    const child = spawnSanitizer({
+      SANITIZER_TOKEN: sanitizerToken,
+      SANITIZER_PORT: "0",
+      PATH: stubs.path,
+      [name]: "synthetic-forbidden-value",
+    });
+    const started = await child.started;
+    await child.stop();
+    expect(started).toEqual({ code: 2 });
+    expect(child.output()).toContain(name);
+    expect(child.output()).not.toContain("synthetic-forbidden-value");
+  },
+);
 
 it("refuses to start without SANITIZER_TOKEN", async () => {
   const child = spawnSanitizer({ SANITIZER_PORT: "0", PATH: stubs.path });
