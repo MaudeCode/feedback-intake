@@ -118,10 +118,10 @@ const jwtPattern = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}
 const signedUrlPattern =
   /https?:\/\/[^\s"'<>]+\?[^\s"'<>]*(?:token|sig|signature|x-amz|credential|auth|expires|key|access_token)[^\s"'<>]*/giu;
 const jsonSensitiveIdPattern =
-  /("(?:incident_id|incident|udid|device_id|deviceId|install_id|installId|vendor_id|vendorId|identifierForVendor|serialNumber|ecid|appleId|userId|accountId|testerId|tester_id|owner)"\s*:\s*")[^"]*(")/giu;
+  /("(?:incident_id|incident|betaIdentifier|beta_identifier|deviceIdentifierForVendor|device_identifier_for_vendor|crashReporterKey|crash_reporter_key|anonymousUUID|anonymous_uuid|udid|device_id|deviceId|install_id|installId|vendor_id|vendorId|identifierForVendor|serialNumber|ecid|appleId|userId|accountId|testerId|tester_id|owner)"\s*:\s*")[^"]*(")/giu;
 const jsonSensitiveEmailPattern = /("(?:email|testerEmail|tester_email)"\s*:\s*")[^"]*(")/giu;
 const headerSensitiveIdPattern =
-  /^((?:Incident Identifier|Device ID|UDID|Install ID|Vendor ID|Serial Number|ECID|Apple ID|User ID|Account ID)\s*:\s*).+$/gimu;
+  /^(\s*(?:Incident Identifier|Beta Identifier|CrashReporter Key|Anonymous UUID|Device Identifier for Vendor|Device ID|UDID|Install ID|Vendor ID|Serial Number|ECID|Apple ID|User ID|Account ID)\s*:\s*).+$/gimu;
 const userHomePathPattern = /(\/Users\/)[^/\s"'<>]+/gu;
 const containerUuidPattern =
   /(\/Containers\/(?:Data\/Application|Shared\/AppGroup|Bundle\/Application)\/)[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/gu;

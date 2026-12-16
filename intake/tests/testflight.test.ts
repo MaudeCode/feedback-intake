@@ -364,7 +364,11 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
         osVersion: "18.3",
         createdDate: "2026-12-16T11:58:00Z",
         crashLogText: [
-          '{"incident_id":"11111111-AAAA-BBBB-CCCC-222222222222","udid":"deadbeef123456"}',
+          '{"incident_id":"11111111-AAAA-BBBB-CCCC-222222222222","deviceIdentifierForVendor":"33333333-DDDD-EEEE-FFFF-444444444444","crashReporterKey":"5555555566666666777777778888888899999999","betaIdentifier":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","anonymousUUID":"99999999-8888-7777-6666-555555555555","udid":"deadbeef123456"}',
+          "Incident Identifier: 11111111-AAAA-BBBB-CCCC-222222222222",
+          "Beta Identifier:     FEDCBA98-7654-3210-FEDC-BA9876543210",
+          "CrashReporter Key:   0123456789abcdef0123456789abcdef01234567",
+          "Anonymous UUID:      12345678-90AB-CDEF-1234-567890ABCDEF",
           "Exception Type: EXC_BAD_ACCESS",
           "Contact: tester-leonida@example.test",
           "Path: /Users/privateuser/Library/Application Support/app",
@@ -569,6 +573,13 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     expect(crashLogText).toContain("EXC_BAD_ACCESS");
     expect(crashLogText).not.toContain("tester-leonida@example.test");
     expect(crashLogText).not.toContain("11111111-AAAA-BBBB-CCCC-222222222222");
+    expect(crashLogText).not.toContain("33333333-DDDD-EEEE-FFFF-444444444444");
+    expect(crashLogText).not.toContain("5555555566666666777777778888888899999999");
+    expect(crashLogText).not.toContain("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE");
+    expect(crashLogText).not.toContain("99999999-8888-7777-6666-555555555555");
+    expect(crashLogText).not.toContain("FEDCBA98-7654-3210-FEDC-BA9876543210");
+    expect(crashLogText).not.toContain("0123456789abcdef0123456789abcdef01234567");
+    expect(crashLogText).not.toContain("12345678-90AB-CDEF-1234-567890ABCDEF");
     expect(crashLogText).not.toContain("deadbeef123456");
     expect(crashLogText).not.toContain("privateuser");
     expect(crashLogText).not.toContain("signaturevalue");
