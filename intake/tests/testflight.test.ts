@@ -1020,4 +1020,124 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
       await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
     ).toEqual([]);
   });
+
+  it("recovers ready TestFlight submissions when retention pruning expires queued evidence or reports", async () => {
+    const apple = createFakeAppleApi([
+      {
+        type: "screenshot",
+        id: "shot-expire-7d",
+        appStoreConnectAppId: xenonAscAppId,
+        bundleId: xenonBundleId,
+        buildId: "build-xenon-exp",
+        appVersion: "2.6.0",
+        buildVersion: "120",
+        comment: "Bridge offline for a week",
+        email: "offline@example.test",
+        deviceModel: "iPhone17,1",
+        osVersion: "18.4",
+        createdDate: "2026-12-16T12:30:00Z",
+        screenshotUrl: "https://apple-cdn.example/signed/expire-7d.png?sig=secret",
+      },
+      {
+        type: "crash",
+        id: "crash-expire-30d",
+        appStoreConnectAppId: xenonAscAppId,
+        bundleId: xenonBundleId,
+        buildId: "build-xenon-exp",
+        appVersion: "2.6.0",
+        buildVersion: "120",
+        comment: "Bridge offline for a month",
+        email: "offline@example.test",
+        deviceModel: "iPhone17,1",
+        osVersion: "18.4",
+        createdDate: "2026-12-16T12:31:00Z",
+        crashLogText: null,
+      },
+    ]);
+    vi.stubGlobal("fetch", apple.fetchMock);
+    const backend = convexTest(schema, modules);
+
+    const shotEvent = webhookEvent("betaFeedbackScreenshotSubmissionCreated", "shot-expire-7d");
+    const crashEvent = webhookEvent("betaFeedbackCrashSubmissionCreated", "crash-expire-30d");
+    expect(
+      (
+        await backend.fetch("/v1/apps/xenon/testflight", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-apple-signature": signAppleWebhook(shotEvent, xenonWebhookSecret),
+          },
+          body: shotEvent,
+        })
+      ).status,
+    ).toBe(202);
+    expect(
+      (
+        await backend.fetch("/v1/apps/xenon/testflight", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-apple-signature": signAppleWebhook(crashEvent, xenonWebhookSecret),
+          },
+          body: crashEvent,
+        })
+      ).status,
+    ).toBe(202);
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+
+    // Bridge stays offline for 8 days: prune expires stored screenshot blobs, resets the screenshot
+    // submission for re-fetch instead of stranding it as missing, and keeps the crash report intact.
+    const dayMs = 24 * 60 * 60 * 1_000;
+    vi.setSystemTime(now + 8 * dayMs);
+    await backend.mutation(internal.cleanup.prune, {});
+
+    const statusAfter7dRes = await backend.fetch("/v1/testflight/status?appId=xenon", {
+      headers: { authorization: `Bearer ${operatorToken}` },
+    });
+    const statusAfter7d = (await statusAfter7dRes.json()) as {
+      failedFetch: number;
+      items: Array<{ submissionId: string; status: string; lastError?: string }>;
+    };
+    expect(statusAfter7d.failedFetch).toBe(1);
+    expect(statusAfter7d.items).toEqual([
+      expect.objectContaining({
+        submissionId: "shot-expire-7d",
+        status: "fetch_failed",
+        lastError: "queued_evidence_expired",
+      }),
+    ]);
+
+    // Scheduled re-fetch restores fresh stored screenshot bytes on the queue.
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    const pendingAfter7dRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
+      headers: { authorization: `Bearer ${operatorToken}` },
+    });
+    const pendingAfter7d = (await pendingAfter7dRes.json()) as {
+      reports: Array<{
+        payload: { testflight?: { submissionId: string } };
+        attachments: Array<{ status: string }>;
+      }>;
+    };
+    const refreshedShot = pendingAfter7d.reports.find(
+      (r) => r.payload.testflight?.submissionId === "shot-expire-7d",
+    );
+    expect(refreshedShot?.attachments).toEqual([expect.objectContaining({ status: "stored" })]);
+
+    // Advance past 30 days from original receipt: pruning expires the 30-day-old pending crash report
+    // and resets its submission to fetch_failed so it also recovers automatically instead of being lost.
+    vi.setSystemTime(now + 31 * dayMs);
+    await backend.mutation(internal.cleanup.prune, {});
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+
+    const pendingAfter30dRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
+      headers: { authorization: `Bearer ${operatorToken}` },
+    });
+    const pendingAfter30d = (await pendingAfter30dRes.json()) as {
+      reports: Array<{ payload: { testflight?: { submissionId: string } } }>;
+    };
+    expect(pendingAfter30d.reports.map((r) => r.payload.testflight?.submissionId).sort()).toEqual([
+      "crash-expire-30d",
+      "shot-expire-7d",
+    ]);
+  });
 });

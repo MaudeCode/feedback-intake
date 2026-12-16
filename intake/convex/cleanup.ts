@@ -1,12 +1,35 @@
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
-import { internalMutation } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+import { internalMutation, type MutationCtx } from "./_generated/server";
 import { deleteAttachments, deleteBlob, deleteCrashLog, deleteDiagnosticReports } from "./feedback";
 import { longestBudgetWindowMs } from "./lib/budget";
+import { retryDelayMs } from "./lib/testflight";
 
 const batchSize = 100;
 const day = 24 * 60 * 60 * 1_000;
+
+async function resetTestFlightSubmissionForRefetch(
+  ctx: MutationCtx,
+  submissionId: Id<"testflightSubmissions">,
+  errorCode: string,
+  now: number,
+) {
+  const submission = await ctx.db.get(submissionId);
+  if (!submission || submission.status !== "ready") return;
+  const nextAttemptAt = now + retryDelayMs(submission.attempts);
+  await ctx.db.patch(submission._id, {
+    status: "fetch_failed",
+    reportId: undefined,
+    lastError: errorCode,
+    leaseUntil: undefined,
+    nextAttemptAt,
+  });
+  await ctx.scheduler.runAt(nextAttemptAt, internal.testflightActions.fetchSubmission, {
+    testflightId: submission._id,
+  });
+}
 
 export const prune = internalMutation({
   args: {},
@@ -69,7 +92,26 @@ export const prune = internalMutation({
         .take(batchSize),
     ]);
 
+    const requeuedReportIds = new Set<Id<"feedbackReports">>();
+    let deletedCount = 0;
+
     for (const attachment of staleAttachments) {
+      if (requeuedReportIds.has(attachment.reportId)) continue;
+      const report = await ctx.db.get(attachment.reportId);
+      if (report?.status === "pending" && report.testflightSubmissionId) {
+        requeuedReportIds.add(report._id);
+        await deleteAttachments(ctx, report._id);
+        if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+        await ctx.db.delete(report._id);
+        deletedCount += 1;
+        await resetTestFlightSubmissionForRefetch(
+          ctx,
+          report.testflightSubmissionId,
+          "queued_evidence_expired",
+          now,
+        );
+        continue;
+      }
       await deleteBlob(ctx, attachment);
       await ctx.db.patch(attachment._id, { status: "missing", storageId: undefined });
     }
@@ -81,20 +123,32 @@ export const prune = internalMutation({
         await ctx.db.patch(reportId, { hasDiagnosticReports: undefined });
     }
 
+    const activePendingReports = pendingReports.filter(
+      (report) => !requeuedReportIds.has(report._id),
+    );
     const documents = [
       ...challenges,
       ...deliveredReports,
-      ...pendingReports,
+      ...activePendingReports,
       ...rateLimits,
       ...cleanedTestFlight,
       ...rejectedTestFlight,
     ];
-    for (const report of [...deliveredReports, ...pendingReports]) {
+    for (const report of [...deliveredReports, ...activePendingReports]) {
       await deleteAttachments(ctx, report._id);
       if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
       if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+      if (report.status === "pending" && report.testflightSubmissionId) {
+        await resetTestFlightSubmissionForRefetch(
+          ctx,
+          report.testflightSubmissionId,
+          "queued_report_expired",
+          now,
+        );
+      }
     }
     for (const document of documents) await ctx.db.delete(document._id);
+    deletedCount += documents.length;
 
     if (
       [
@@ -110,6 +164,6 @@ export const prune = internalMutation({
     ) {
       await ctx.scheduler.runAfter(0, internal.cleanup.prune, {});
     }
-    return { deleted: documents.length };
+    return { deleted: deletedCount };
   },
 });
