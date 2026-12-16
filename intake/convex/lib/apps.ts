@@ -1,15 +1,65 @@
 const appIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ascAppIdPattern = /^[0-9]{1,32}$/;
+const bundleIdPattern = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
+const envNamePattern = /^[A-Z][A-Z0-9_]{0,127}$/;
+
+export type TestFlightAppConfig = {
+  enabled: boolean;
+  appStoreConnectAppId: string;
+  bundleId: string;
+  webhookSecretEnv?: string;
+  webhookSecret?: string;
+};
+
+export type ResolvedTestFlightConfig = {
+  appSlug: string;
+  appStoreConnectAppId: string;
+  bundleId: string;
+  webhookSecret: string;
+};
 
 export type AppDefinition = {
   appId: string;
   appleAppIds: string[];
   /** Verified iOS reports keep no installation or App Attest identifier; see `isAnonymousReport`. */
   anonymousVerifiedReports: boolean;
+  /** Optional App Store Connect TestFlight webhook configuration for this app. */
+  testflight?: TestFlightAppConfig;
 };
 
+function parseTestFlightConfig(raw: unknown): TestFlightAppConfig | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const entry = raw as Record<string, unknown>;
+  const appStoreConnectAppId =
+    typeof entry.appStoreConnectAppId === "string" ? entry.appStoreConnectAppId.trim() : "";
+  const bundleId = typeof entry.bundleId === "string" ? entry.bundleId.trim() : "";
+  if (
+    !ascAppIdPattern.test(appStoreConnectAppId) ||
+    !bundleIdPattern.test(bundleId) ||
+    !bundleId.includes(".")
+  ) {
+    return undefined;
+  }
+  const webhookSecretEnv =
+    typeof entry.webhookSecretEnv === "string" && envNamePattern.test(entry.webhookSecretEnv.trim())
+      ? entry.webhookSecretEnv.trim()
+      : undefined;
+  const webhookSecret =
+    typeof entry.webhookSecret === "string" && entry.webhookSecret.trim().length > 0
+      ? entry.webhookSecret.trim()
+      : undefined;
+  return {
+    enabled: entry.enabled === true,
+    appStoreConnectAppId,
+    bundleId,
+    ...(webhookSecretEnv ? { webhookSecretEnv } : {}),
+    ...(webhookSecret ? { webhookSecret } : {}),
+  };
+}
+
 /**
- * Parses `INTAKE_APPS_JSON`: a JSON array of
- * `{ "appId": "xenon", "appleAppIds": ["TEAM.dev.kil.xenon"], "anonymousVerifiedReports": true }`.
+ * Parses `INTAKE_APPS_JSON`: a JSON array of app definitions such as
+ * `{ "appId": "xenon", "appleAppIds": ["TEAM.dev.kil.xenon"], "anonymousVerifiedReports": true, "testflight": { ... } }`.
  * Returns an empty map when unset or malformed so unconfigured deployments refuse requests cleanly.
  */
 export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, AppDefinition> {
@@ -35,10 +85,12 @@ export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, 
           .map((value) => value.trim())
           .filter((value) => value.length > 0)
       : [];
+    const testflight = parseTestFlightConfig(entry.testflight);
     apps.set(appId, {
       appId,
       appleAppIds,
       anonymousVerifiedReports: entry.anonymousVerifiedReports === true,
+      ...(testflight ? { testflight } : {}),
     });
   }
   return apps;
@@ -50,6 +102,34 @@ export function resolveApp(
 ): AppDefinition | null {
   if (!appIdPattern.test(appId)) return null;
   return configuredApps(raw).get(appId) ?? null;
+}
+
+export function isTestFlightGloballyDisabled(
+  env: Record<string, string | undefined> = process.env,
+) {
+  return env.TESTFLIGHT_INTAKE_DISABLED?.trim() === "1";
+}
+
+export function resolveTestFlightConfig(
+  app: AppDefinition | null,
+  env: Record<string, string | undefined> = process.env,
+): ResolvedTestFlightConfig | null {
+  if (!app?.testflight?.enabled) return null;
+  const { appStoreConnectAppId, bundleId, webhookSecretEnv, webhookSecret } = app.testflight;
+  const defaultEnvName = `TESTFLIGHT_WEBHOOK_SECRET_${app.appId
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "_")}`;
+  const resolvedSecret =
+    (webhookSecretEnv ? env[webhookSecretEnv]?.trim() : undefined) ||
+    webhookSecret ||
+    env[defaultEnvName]?.trim();
+  if (!resolvedSecret) return null;
+  return {
+    appSlug: app.appId,
+    appStoreConnectAppId,
+    bundleId,
+    webhookSecret: resolvedSecret,
+  };
 }
 
 /**

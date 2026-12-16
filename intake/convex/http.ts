@@ -2,7 +2,12 @@ import { httpRouter } from "convex/server";
 
 import { internal } from "./_generated/api";
 import { httpAction } from "./_generated/server";
-import { isAnonymousReport, resolveApp } from "./lib/apps";
+import {
+  isAnonymousReport,
+  isTestFlightGloballyDisabled,
+  resolveApp,
+  resolveTestFlightConfig,
+} from "./lib/apps";
 import { verifyAssertion, verifyAttestation } from "./lib/appAttest";
 import { appAttestRoot } from "./lib/appAttestRoot";
 import { base64ToBytes, bytesToBase64Url, randomToken, sha256, sha256Hex } from "./lib/crypto";
@@ -16,6 +21,13 @@ import {
   splitFeedbackDiagnostics,
   withoutInstallId,
 } from "./lib/feedback";
+
+import {
+  deterministicRequestId,
+  maximumTestFlightWebhookBytes,
+  parseAppleWebhookEvent,
+  verifyAppleWebhookSignature,
+} from "./lib/testflight";
 
 const http = httpRouter();
 type HttpActionCtx = Parameters<Parameters<typeof httpAction>[0]>[0];
@@ -181,6 +193,7 @@ http.route({
 // - POST /v1/apps/{appId}/attest/challenge
 // - POST /v1/apps/{appId}/attest/register
 // - POST /v1/apps/{appId}/feedback
+// - POST /v1/apps/{appId}/testflight
 http.route({
   pathPrefix: "/v1/apps/",
   method: "POST",
@@ -364,6 +377,52 @@ http.route({
       }
     }
 
+    if (parts.length === 4 && parts[3] === "testflight") {
+      if (isTestFlightGloballyDisabled()) {
+        return json(503, { error: "testflight_disabled" });
+      }
+      const tfConfig = resolveTestFlightConfig(app);
+      if (!tfConfig) return json(404, { error: "not_found" });
+      const raw = await readBounded(request, maximumTestFlightWebhookBytes);
+      if (!raw) return json(400, { error: "body_too_large" });
+      const signatureValid = await verifyAppleWebhookSignature(
+        raw,
+        request.headers.get("x-apple-signature"),
+        tfConfig.webhookSecret,
+      );
+      if (!signatureValid) return json(401, { error: "unauthorized" });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        return json(400, { error: "invalid_webhook" });
+      }
+      const event = parseAppleWebhookEvent(parsed);
+      if (event.kind === "invalid") return json(400, { error: "invalid_webhook" });
+      if (event.kind === "unsupported") return json(400, { error: "unsupported_event" });
+      if (event.kind === "ping") {
+        return json(200, { status: "ok", eventType: "webhookPingCreated" });
+      }
+      const requestId = await deterministicRequestId(
+        app.appId,
+        event.submissionType,
+        event.submissionId,
+      );
+      const received = await ctx.runMutation(internal.testflight.receiveWebhook, {
+        appSlug: app.appId,
+        submissionType: event.submissionType,
+        submissionId: event.submissionId,
+        requestId,
+        eventId: event.eventId,
+        now: Date.now(),
+      });
+      return json(202, {
+        status: received.status,
+        submissionType: event.submissionType,
+        submissionId: event.submissionId,
+      });
+    }
+
     return json(404, { error: "not_found" });
   }),
 });
@@ -462,6 +521,17 @@ http.route({
 });
 
 http.route({
+  path: "/v1/testflight/status",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    const closed = await feedbackGate(request, true);
+    if (closed) return closed;
+    const appSlug = new URL(request.url).searchParams.get("appId") ?? undefined;
+    return json(200, await ctx.runQuery(internal.testflight.status, { appSlug }));
+  }),
+});
+
+http.route({
   pathPrefix: "/v1/feedback/",
   method: "GET",
   handler: httpAction(async (ctx, request) => {
@@ -477,6 +547,18 @@ http.route({
             headers: { "content-type": "application/json", "x-content-type-options": "nosniff" },
           })
         : json(404, { error: "not_found" });
+    }
+    if (parts.length === 4 && parts[3] === "crash-log" && reportId) {
+      const storageId = await ctx.runQuery(internal.feedback.storedCrashLog, { reportId });
+      const blob = storageId && (await ctx.storage.get(storageId));
+      if (!blob) return json(404, { error: "not_found" });
+      return new Response(blob, {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "x-content-type-options": "nosniff",
+        },
+      });
     }
     if (
       parts.length === 5 &&
@@ -507,8 +589,81 @@ const failureStages = new Set([
   "sanitization",
   "ticket_creation",
   "attachment_transfer",
+  "verification",
   "acknowledgement",
+  "apple_fetch",
+  "apple_cleanup",
 ]);
+
+type AckVerification = {
+  ticketId: string;
+  kanvilProjectId: string;
+  verifiedAt: number;
+  attachments: Array<{
+    name: string;
+    contentType: string;
+    bytes: number;
+    sha256: string;
+  }>;
+  crashLogStatus: "attached" | "absent" | "not_applicable";
+};
+
+function parseAckVerification(value: unknown): AckVerification | null | undefined {
+  if (value === undefined) return undefined;
+  const fields = record(value, [
+    "ticketId",
+    "kanvilProjectId",
+    "verifiedAt",
+    "attachments",
+    "crashLogStatus",
+  ]);
+  if (!fields) return null;
+  const crashLogStatus = fields.crashLogStatus;
+  if (
+    typeof fields.ticketId !== "string" ||
+    typeof fields.kanvilProjectId !== "string" ||
+    typeof fields.verifiedAt !== "number" ||
+    !Number.isSafeInteger(fields.verifiedAt) ||
+    !Array.isArray(fields.attachments) ||
+    (crashLogStatus !== "attached" &&
+      crashLogStatus !== "absent" &&
+      crashLogStatus !== "not_applicable")
+  ) {
+    return null;
+  }
+  const attachments: Array<{
+    name: string;
+    contentType: string;
+    bytes: number;
+    sha256: string;
+  }> = [];
+  for (const item of fields.attachments) {
+    const entry = record(item, ["name", "contentType", "bytes", "sha256"]);
+    if (
+      !entry ||
+      typeof entry.name !== "string" ||
+      typeof entry.contentType !== "string" ||
+      typeof entry.bytes !== "number" ||
+      !Number.isSafeInteger(entry.bytes) ||
+      typeof entry.sha256 !== "string"
+    ) {
+      return null;
+    }
+    attachments.push({
+      name: entry.name,
+      contentType: entry.contentType,
+      bytes: entry.bytes,
+      sha256: entry.sha256,
+    });
+  }
+  return {
+    ticketId: fields.ticketId,
+    kanvilProjectId: fields.kanvilProjectId,
+    verifiedAt: fields.verifiedAt,
+    attachments,
+    crashLogStatus,
+  };
+}
 
 http.route({
   pathPrefix: "/v1/feedback/",
@@ -526,7 +681,10 @@ http.route({
         | "sanitization"
         | "ticket_creation"
         | "attachment_transfer"
+        | "verification"
         | "acknowledgement"
+        | "apple_fetch"
+        | "apple_cleanup"
         | undefined;
       if (raw && raw.byteLength > 0) {
         try {
@@ -547,20 +705,26 @@ http.route({
     }
 
     if (parts[3] === "ack") {
-      const raw = await readBounded(request, 4_096);
+      const raw = await readBounded(request, 16_384);
       let body: unknown;
       try {
         body = JSON.parse(raw ? new TextDecoder().decode(raw) : "");
       } catch {
         // Answered below as invalid_ticket_key.
       }
-      const ticketKey = record(body, ["ticketKey"])?.ticketKey;
+      const fields = record(body, ["ticketKey", "verification"]);
+      const ticketKey = fields?.ticketKey;
       if (typeof ticketKey !== "string" || !ticketKeyPattern.test(ticketKey)) {
         return json(400, { error: "invalid_ticket_key" });
+      }
+      const verification = parseAckVerification(fields?.verification);
+      if (verification === null) {
+        return json(400, { error: "verification_required" });
       }
       const result = await ctx.runMutation(internal.feedback.acknowledge, {
         reportId,
         ticketKey,
+        ...(verification ? { verification } : {}),
         now: Date.now(),
       });
       switch (result.status) {
@@ -570,6 +734,8 @@ http.route({
           return json(404, { error: "not_found" });
         case "ticket_key_conflict":
           return json(409, { error: "ticket_key_conflict" });
+        case "verification_required":
+          return json(400, { error: "verification_required" });
       }
     }
 

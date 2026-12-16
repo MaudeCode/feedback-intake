@@ -6,6 +6,7 @@ import {
   attachmentTypeValidator,
   deliveryFailureStageValidator,
   payloadValidator,
+  testflightSubmissionTypeValidator,
   tierValidator,
 } from "./lib/feedback";
 
@@ -36,6 +37,44 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_app_and_key_id", ["appSlug", "keyId"]),
 
+  testflightSubmissions: defineTable({
+    appSlug: v.string(),
+    submissionType: testflightSubmissionTypeValidator,
+    submissionId: v.string(),
+    requestId: v.string(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("fetching"),
+      v.literal("fetch_failed"),
+      v.literal("ready"),
+      v.literal("cleanup_pending"),
+      v.literal("cleanup_running"),
+      v.literal("cleanup_verifying"),
+      v.literal("cleanup_failed"),
+      v.literal("cleaned"),
+      v.literal("rejected"),
+    ),
+    lastEventId: v.string(),
+    reportId: v.optional(v.id("feedbackReports")),
+    verifiedAppStoreConnectAppId: v.optional(v.string()),
+    ticketKey: v.optional(v.string()),
+    ticketId: v.optional(v.string()),
+    kanvilProjectId: v.optional(v.string()),
+    receivedAt: v.number(),
+    verifiedAt: v.optional(v.number()),
+    cleanedAt: v.optional(v.number()),
+    attempts: v.number(),
+    cleanupAttempts: v.number(),
+    leaseUntil: v.optional(v.number()),
+    nextAttemptAt: v.optional(v.number()),
+    lastError: v.optional(v.string()),
+    rejectionReason: v.optional(v.string()),
+  })
+    .index("by_app_type_submission", ["appSlug", "submissionType", "submissionId"])
+    .index("by_status_and_next_attempt", ["status", "nextAttemptAt"])
+    .index("by_app_and_status", ["appSlug", "status"])
+    .index("by_status_and_received_at", ["status", "receivedAt"]),
+
   feedbackReports: defineTable({
     appSlug: v.string(),
     requestId: v.string(),
@@ -45,6 +84,10 @@ export default defineSchema({
     installHash: v.optional(v.string()),
     payload: payloadValidator,
     hasDiagnosticReports: v.optional(v.boolean()),
+    crashLogStorageId: v.optional(v.id("_storage")),
+    crashLogBytes: v.optional(v.number()),
+    crashLogSha256: v.optional(v.string()),
+    testflightSubmissionId: v.optional(v.id("testflightSubmissions")),
     status: v.union(v.literal("uploading"), v.literal("pending"), v.literal("delivered")),
     ticketKey: v.optional(v.string()),
     createdAt: v.number(),

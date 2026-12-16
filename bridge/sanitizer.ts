@@ -293,7 +293,7 @@ export function serveSanitizer(token: string, port: number): Promise<Server> {
   });
 }
 
-// The bridge's Relay, Intake, and Kanvil configuration. A decoder compromise here must not reach any of it.
+// The bridge's Relay, Intake, Kanvil, and Apple configuration. A decoder compromise here must not reach any of it.
 export const forbidden = [
   "RELAY_URL",
   "RELAY_SYNC_URL",
@@ -304,13 +304,20 @@ export const forbidden = [
   "BRIDGE_SOURCES",
   "BRIDGE_SOURCES_FILE",
   "DELIVERYZ_TOKEN",
+  "APP_STORE_CONNECT_ISSUER_ID",
+  "APP_STORE_CONNECT_KEY_ID",
+  "APP_STORE_CONNECT_PRIVATE_KEY",
+  "APP_STORE_CONNECT_API_BASE_URL",
+  "TESTFLIGHT_WEBHOOK_SECRET",
 ];
 
+const forbiddenPrefixes = ["APP_STORE_CONNECT_", "TESTFLIGHT_WEBHOOK_SECRET_"];
+
 async function main(): Promise<number> {
-  for (const name of forbidden) {
-    if (name in process.env) {
+  for (const name of Object.keys(process.env)) {
+    if (forbidden.includes(name) || forbiddenPrefixes.some((prefix) => name.startsWith(prefix))) {
       console.error(
-        `Feedback sanitizer: refusing to start with ${name}; it belongs only to the bridge`,
+        `Feedback sanitizer: refusing to start with ${name}; it belongs only to the bridge or intake`,
       );
       return 2;
     }

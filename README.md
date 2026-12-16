@@ -22,3 +22,7 @@ An app entry in `INTAKE_APPS_JSON` can set `"anonymousVerifiedReports": true`. F
 - Unverified (web) reports and every other app still require `installId`.
 
 Roll out in this order: deploy the intake with the flag set and the bridge, then ship an app build whose `FeedbackSubmissionPayload` omits `installId`.
+
+## TestFlight feedback intake
+
+Enrolled apps can route App Store Connect TestFlight screenshot and crash feedback through `/v1/apps/<appSlug>/testflight` into their mapped Kanvil Inbox and clear verified Apple submissions automatically. See [docs/testflight.md](docs/testflight.md) for per-app onboarding, secret references, smoke checks, delivery health, and rollback.
