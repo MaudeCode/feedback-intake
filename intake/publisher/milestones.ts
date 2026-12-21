@@ -130,9 +130,11 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
     history.revision = outcome.revision;
   }
   const current = milestone(outcome, e);
-  if (JSON.stringify(history.events.at(-1)) !== JSON.stringify(current))
-    history.events.push(current);
+  const reached = JSON.stringify(history.events.at(-1)) !== JSON.stringify(current);
+  if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
-  return { state: JSON.stringify(history), events: history.events };
+  // Xenon alerts on these stages only; others reach devices on their next refresh.
+  const alert = reached && !["accepted", "closedWithoutFix"].includes(current.stage);
+  return { state: JSON.stringify(history), events: history.events, alert };
 }

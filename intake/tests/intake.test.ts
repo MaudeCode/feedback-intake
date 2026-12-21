@@ -917,6 +917,31 @@ describe("private receipt", () => {
     expect(signals).toEqual(Array(2).fill({ app: "app.example", generation: 1 }));
   });
 
+  it("wakes devices only when a report gains a milestone the app alerts on", async () => {
+    const { run, backend, outcomes, signals, control } = await publisherSetup();
+    const [outcome] = outcomes.values();
+    const set = (next: Partial<Outcome>) =>
+      Object.assign(outcome, { targetId: undefined, progress: undefined, ...next }).revision++;
+    await run();
+    outcome.revision++;
+    await run();
+    await run();
+    set({ disposition: "closed", reason: "no_action" });
+    await run();
+    control.failure = 403;
+    await run();
+    control.failure = 0;
+    set({ disposition: "promoted", targetId: randomUUID(), progress: "in_progress" });
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    control.relay = 202;
+    outcome.revision++;
+    await run();
+    await run();
+    expect((await backend.query(internal.feed.scan, { appSlug: "xenon" })).generation).toBe(6);
+    expect(signals).toEqual([1, 5, 6].map((generation) => ({ app: "app.example", generation })));
+  });
+
   it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
     const { run, devices, control, page, revoke, build, backend } = await publisherSetup(2);
     await run();

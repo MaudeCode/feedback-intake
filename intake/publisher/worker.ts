@@ -124,6 +124,7 @@ export async function publish(
   const generation = scan.generation + 1;
   const entries = [];
   let changes = false,
+    alert = false,
     renew = false;
   for (const receipt of scan.receipts) {
     const { inbox, publicKey, expiresAt } = receipt;
@@ -141,10 +142,11 @@ export async function publish(
       await res.body?.cancel();
       if (![401, 403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
     }
-    const { state, events } = reconcile(receipt.state, outcome, evidence);
+    const { state, events, alert: alerts } = reconcile(receipt.state, outcome, evidence);
     // Entries stay valid until the receipt expires or a newer generation replaces them.
     const validUntil = expiresAt;
     changes ||= state !== receipt.state;
+    alert ||= alerts;
     renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;
     entries.push({ inbox, publicKey, expiresAt, state, validUntil, events });
   }
@@ -175,7 +177,8 @@ export async function publish(
     if (!envelope) throw new Error("Receipt retired");
     sealed.push({ ...entry, envelope });
   }
-  await intake("commit", { generation, observedAt, changes, entries: sealed });
-  if (changes || scan.pending) await wake(generation);
+  // `changes` marks the generation pending a wake; a failed earlier wake stays pending.
+  await intake("commit", { generation, observedAt, changes: alert, entries: sealed });
+  if (alert || scan.pending) await wake(generation);
   return { awaiting: scan.awaiting };
 }
