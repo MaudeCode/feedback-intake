@@ -159,6 +159,7 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
   const xenonReport = {
     ...report("bug", "ios"),
     payload: anonymousPayload,
+    requiresInboxIdentity: true,
     hasDiagnosticReports: true,
   };
   const xenonWebReport = { ...report("other", "web"), tier: "unverified" as const };
@@ -218,7 +219,7 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
     )?.[0];
     if (request.method === "POST" && ackMatch && ackSource) {
       const input = (await body(request)) as { ticketKey: string };
-      acked.push({ source: ackSource, reportId: ackMatch[1]!, ticketKey: input.ticketKey });
+      acked.push({ source: ackSource, reportId: ackMatch[1]!, ...input });
       response
         .writeHead(200, { "content-type": "application/json" })
         .end(JSON.stringify({ status: "delivered" }));
@@ -366,7 +367,12 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       },
     ]);
     expect(acked).toEqual([
-      { source: "xenon", reportId: xenonReport.reportId, ticketKey: "XENIN-1" },
+      {
+        source: "xenon",
+        reportId: xenonReport.reportId,
+        ticketKey: "XENIN-1",
+        inbox: { kanvilProjectId: "xenon-inbox", ticketId: "xenon-inbox-id-1" },
+      },
       { source: "xenon", reportId: xenonWebReport.reportId, ticketKey: "XENIN-2" },
       { source: "leonida", reportId: leonidaReport.reportId, ticketKey: "LEOIN-1" },
       { source: "talaria", reportId: talariaReport.reportId, ticketKey: "TALIN-1" },

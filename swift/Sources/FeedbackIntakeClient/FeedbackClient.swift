@@ -47,6 +47,16 @@ public struct FeedbackEndpoint: Equatable, Sendable {
     }
 }
 
+private final class FeedbackRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        // Never forward signed report bodies, upload credentials or revocation secrets.
+        completionHandler(nil)
+    }
+}
+
 /// HTTP transport and retry coordinator for the centralized multi-app intake.
 public struct FeedbackClient: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
@@ -63,7 +73,7 @@ public struct FeedbackClient: Sendable {
     }
 
     public static let defaultTransport: Transport = { request in
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: FeedbackRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -119,6 +129,14 @@ public struct FeedbackClient: Sendable {
         attestor: FeedbackAttestor,
         previouslyUnconfirmed: Bool = false
     ) async -> FeedbackDeliveryOutcome {
+        await deliver(body: body, attachments: attachments, attestor: attestor,
+                      previouslyUnconfirmed: previouslyUnconfirmed, following: nil)
+    }
+
+    func deliver(
+        body: Data, attachments: [Data], attestor: FeedbackAttestor,
+        previouslyUnconfirmed: Bool, following: Bool?
+    ) async -> FeedbackDeliveryOutcome {
         var unresolved = previouslyUnconfirmed
         var lastError: Error = URLError(.unknown)
 
@@ -147,7 +165,13 @@ public struct FeedbackClient: Sendable {
                         continue
                     }
                 }
-                return .confirmed(FeedbackConfirmation(reportId: accepted.reportId, droppedAttachments: dropped))
+                let status: FeedbackFollowStatus
+                switch following {
+                case nil: status = .withoutFollow
+                case false: status = .unsupported
+                case true: status = accepted.follow ?? .unsupported
+                }
+                return .confirmed(FeedbackConfirmation(reportId: accepted.reportId, droppedAttachments: dropped, follow: status))
             } catch FeedbackRefusal.conflict {
                 return .conflict
             } catch let refusal as FeedbackRefusal {
@@ -184,7 +208,7 @@ public struct FeedbackClient: Sendable {
         }
     }
 
-    private func sendRequest(
+    func sendRequest(
         _ method: String,
         _ path: String,
         body: Data,

@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -87,6 +88,13 @@ private final class RecordedTransport: @unchecked Sendable {
 }
 
 final class FeedbackIntakeClientTests: XCTestCase {
+    func testAcceptancePreservesFollowDecision() throws {
+        let wire = Data(#"{"reportId":"abcdefgh1234","follow":"accepted"}"#.utf8)
+        let response = try JSONDecoder().decode(FeedbackAcceptedResponse.self, from: wire)
+        let forwarded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(response)) as? [String: String]
+        XCTAssertEqual(forwarded?["follow"], "accepted")
+    }
+
     func testEndpointParsingAndPaths() {
         XCTAssertNil(FeedbackEndpoint.parse(origin: nil, appId: "xenon"))
         XCTAssertNil(FeedbackEndpoint.parse(origin: "", appId: "xenon"))
@@ -368,5 +376,148 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(retained.count, FeedbackDiagnosticStore.maximumCount)
         XCTAssertEqual(retained.first?.report.build, "1.0")
         XCTAssertEqual(retained.last?.report.build, "1.9")
+    }
+}
+
+private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+    func read(_ key: String) -> Data? { lock.withLock { values[key] } }
+    func insertIfAbsent(_ data: Data, for key: String) {
+        lock.withLock { if values[key] == nil { values[key] = data } }
+    }
+    func remove(_ key: String) { lock.withLock { values[key] = nil } }
+}
+
+extension FeedbackIntakeClientTests {
+    private func followClient(_ transport: RecordedTransport) -> (FeedbackClient, FeedbackAttestor) {
+        let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon")!
+        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
+        let keys = InMemoryKeyStore()
+        keys.set("attested", forKey: "feedbackAttestKey.xenon.intake.example.com")
+        return (client, FeedbackAttestor(device: FakeDeviceAttestation(), client: client, keyStore: keys))
+    }
+
+    func testReceiptSurvivesLostResponsePartialUploadAndRelaunch() async throws {
+        let store = ReceiptVault()
+        let image = Data("photo".utf8)
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "First", body: "Detail", client: .init(),
+            attachments: [.init(contentType: "image/jpeg", bytes: image.count, sha256: image.feedbackSHA256Hex)])
+        let first = RecordedTransport([
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in throw URLError(.timedOut) },
+            { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted","attachments":[{"index":0,"status":"accepted","uploadToken":"token"}]}"#.utf8), 202, [:]) },
+            { _ in throw URLError(.networkConnectionLost) },
+        ])
+        let (client, attestor) = followClient(first)
+        guard case .unconfirmed = await client.deliverFollowing(payload, attachments: [image], attestor: attestor, store: store)
+        else { return XCTFail("An interrupted upload must be retryable") }
+        let body = try XCTUnwrap(first.requests[1].httpBody)
+        XCTAssertEqual(first.requests[2].httpBody, body)
+        let retry = RecordedTransport([
+            { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted","attachments":[{"index":0,"status":"stored"}]}"#.utf8), 202, [:]) },
+        ])
+        let (relaunched, newAttestor) = followClient(retry)
+        guard case .confirmed(let result) = await relaunched.deliverFollowing(payload, attachments: [image], attestor: newAttestor, previouslyUnconfirmed: true, store: store)
+        else { return XCTFail("Retry failed") }
+        XCTAssertEqual(result.follow, .accepted)
+        XCTAssertEqual(result.reference, "abcdefgh")
+        XCTAssertEqual(retry.requests[0].httpBody, body)
+    }
+
+    func testEditedDraftAndIndependentRevocation() async throws {
+        let store = ReceiptVault()
+        let retry = RecordedTransport([
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted"}"#.utf8), 202, [:]) },
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in (Data(#"{"reportId":"abcdefgh456","follow":"accepted"}"#.utf8), 202, [:]) },
+            { _ in (Data(#"{"status":"unknown"}"#.utf8), 200, [:]) },
+            { _ in (Data(#"{"status":"revoked"}"#.utf8), 200, [:]) },
+        ])
+        let (relaunched, newAttestor) = followClient(retry)
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "First", body: "Detail", client: .init())
+        guard case .confirmed = await relaunched.deliverFollowing(payload, attachments: [], attestor: newAttestor, store: store)
+        else { return XCTFail("First submission failed") }
+        let body = try XCTUnwrap(retry.requests[1].httpBody)
+        let edit = FeedbackSubmissionPayload(requestId: UUID(uuidString: payload.requestId)!, kind: .bug, title: "Edit", body: "Detail", client: .init())
+        guard case .conflict = await relaunched.deliverFollowing(edit, attachments: [], attestor: newAttestor, store: store)
+        else { return XCTFail("Edited draft reused an old receipt") }
+        let second = FeedbackSubmissionPayload(kind: .bug, title: "Edit", body: "Detail", client: .init())
+        guard case .confirmed = await relaunched.deliverFollowing(second, attachments: [], attestor: newAttestor, store: store)
+        else { return XCTFail("Independent submission failed") }
+        func follow(_ data: Data) throws -> [String: Any] {
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let fields = try XCTUnwrap(wire["follow"] as? [String: Any])
+            XCTAssertEqual(Set(fields.keys), ["publicKey", "verifier", "issuedAt", "version"])
+            return fields
+        }
+        let a = try follow(body), b = try follow(XCTUnwrap(retry.requests[3].httpBody))
+        for field in ["publicKey", "verifier"] {
+            XCTAssertNotEqual(try XCTUnwrap(a[field] as? String), try XCTUnwrap(b[field] as? String))
+        }
+        do {
+            try await relaunched.revokeFollow(requestId: payload.requestId, store: store)
+            return XCTFail("Unacknowledged revocation discarded the receipt")
+        } catch {
+            XCTAssertNoThrow(try relaunched.updateReader(requestId: payload.requestId, after: 0, store: store))
+        }
+        try await relaunched.revokeFollow(requestId: payload.requestId, store: store)
+        XCTAssertThrowsError(try relaunched.updateReader(requestId: payload.requestId, after: 0, store: store))
+        XCTAssertNoThrow(try relaunched.updateReader(requestId: second.requestId, after: 0, store: store))
+        let revoke = retry.requests[5]
+        XCTAssertEqual(revoke.url?.absoluteString, "https://intake.example.com/v1/apps/xenon/follow/revoke")
+        let secret = try XCTUnwrap(JSONDecoder().decode([String: String].self, from: XCTUnwrap(revoke.httpBody))["secret"])
+        XCTAssertEqual(Data(secret.utf8).feedbackSHA256.feedbackBase64URL, a["verifier"] as? String)
+    }
+
+    func testUnsupportedIntakeReceivesLegacyBody() async throws {
+        let transport = RecordedTransport([
+            { _ in (Data(), 204, [:]) },
+            { _ in (Data(#"{"reportId":"legacy"}"#.utf8), 202, [:]) },
+        ])
+        let (client, attestor) = followClient(transport)
+        let payload = FeedbackSubmissionPayload(kind: .other, title: "Old", body: "Report", client: .init())
+        guard case .confirmed(let result) = await client.deliverFollowing(payload, attachments: [], attestor: attestor, store: ReceiptVault())
+        else { return XCTFail("Legacy intake failed") }
+        XCTAssertEqual(transport.requests[1].httpBody, payload.encoded())
+        XCTAssertEqual(result.follow, .unsupported)
+    }
+}
+
+extension FeedbackIntakeClientTests {
+    func testAuthenticatedServerVectorAndRotation() throws {
+        struct Vector: Decodable {
+            let publisher: Data
+            let recipientPrivate: Data
+        }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let fixture = try Data(contentsOf: root.appending(path: "intake/tests/update-v1.json"))
+        let vector = try JSONDecoder().decode(Vector.self, from: fixture)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? [String: Any])
+        let envelope = try XCTUnwrap(fields["envelope"] as? [String: Any])
+        let data = try JSONSerialization.data(withJSONObject: envelope)
+        let other = P256.KeyAgreement.PrivateKey()
+        let pins = ["old": other.publicKey.x963Representation, "next": vector.publisher]
+        var wrongDevice = try FeedbackUpdateReader(privateKey: other.rawRepresentation, appId: "xenon", after: 0)
+        XCTAssertThrowsError(try wrongDevice.open(data, publishers: pins))
+        var wrongApp = try FeedbackUpdateReader(privateKey: vector.recipientPrivate, appId: "other", after: 0)
+        XCTAssertThrowsError(try wrongApp.open(data, publishers: pins))
+        var reader = try FeedbackUpdateReader(privateKey: vector.recipientPrivate, appId: "xenon", after: 6)
+        XCTAssertThrowsError(try reader.open(data, publishers: ["next": other.publicKey.x963Representation]))
+        XCTAssertThrowsError(try reader.open(data, publishers: ["old": vector.publisher]))
+        var changed = envelope
+        changed["version"] = 2
+        XCTAssertThrowsError(try reader.open(JSONSerialization.data(withJSONObject: changed), publishers: pins))
+        changed = envelope
+        var ciphertext = try XCTUnwrap(Data(base64Encoded: XCTUnwrap(envelope["ciphertext"] as? String)))
+        ciphertext[0] ^= 1
+        changed["ciphertext"] = ciphertext.base64EncodedString()
+        XCTAssertThrowsError(try reader.open(JSONSerialization.data(withJSONObject: changed), publishers: pins))
+        XCTAssertEqual(reader.revision, 6)
+        XCTAssertEqual(try reader.open(data, publishers: pins), Data("ok".utf8))
+        XCTAssertEqual(reader.revision, 7)
+        XCTAssertThrowsError(try reader.open(data, publishers: pins))
     }
 }

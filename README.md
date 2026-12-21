@@ -26,3 +26,58 @@ Roll out in this order: deploy the intake with the flag set and the bridge, then
 ## TestFlight feedback intake
 
 Enrolled apps can route App Store Connect TestFlight screenshot and crash feedback through `/v1/apps/<appSlug>/testflight` into their mapped Kanvil Inbox and clear verified Apple submissions automatically. See [docs/testflight.md](docs/testflight.md) for per-app onboarding, secret references, smoke checks, delivery health, and rollback.
+
+## Private native receipts
+
+Following is off by default. Roll out the intake and bridge together before enabling
+`"allowFollowing": true` for an app with Apple identities in `INTAKE_APPS_JSON`.
+Only an explicit `FeedbackClient.deliverFollowing` call for an attested iOS report
+requests a receipt. The ordinary delivery API, web and TestFlight flows stay separate.
+The eight-character reference is for display only.
+
+Persist the original typed draft and request UUID until confirmation. Retry that same
+draft after a lost response or partial upload. Use the default fresh UUID when editing.
+The client rejects a changed draft under a pending UUID. It checks the feedback
+OPTIONS response for `X-Feedback-Follow: 1` and pins that decision before POST.
+A legacy server receives the original format and confirmation says `unsupported`.
+An explicit decline yields `withoutFollow`. Only `accepted` enables updates.
+Keep the request UUID for later reading and revocation. The default store uses
+non-migrating, unlocked-device Keychain items. Custom stores must provide the same
+protection and atomic insertion. Custom transports must enforce HTTPS and reject redirects.
+
+Each signed body includes a v1 follow request with a fresh uncompressed P-256 point,
+issue time in Unix milliseconds and SHA-256 of an independent random 32-byte secret's
+unpadded base64url text. The point and digest also use unpadded base64url. First
+admission allows a day of delay and five minutes of clock skew. A matching receipt
+can recover an earlier acceptance even after the delivered report is gone.
+The receipt stores the app, request and report IDs, submission digest, public point,
+revocation verifier and expiry. The operator acknowledgement adds the exact Inbox
+project and ticket IDs. The bridge sees only a request for that identity.
+Report, file and diagnostic retention stays unchanged. Undelivered receipts are
+discarded with abandoned reports. All receipts expire 90 days from admission,
+even if active. Expiry stops sealing immediately and the regular sweep purges rows.
+
+Call `revokeFollow(requestId:)` to send the secret only in the HTTPS JSON body at
+`POST /v1/apps/{appId}/follow/revoke`. Intake hashes it before the database mutation,
+deletes the matching row and gives the same acknowledgement on repeat.
+Retry an unconfirmed revocation before dropping the local key. Do not log request
+bodies, receipts or keys.
+
+### Update envelope v1
+
+Use RFC 9180 Auth mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM.
+Use a fresh encapsulation per envelope, empty AAD and UTF-8 info
+`feedback-update/v1\n{appId}\n{keyId}` with LF separators. The envelope contains
+`version`, `keyId`, `enc` and `ciphertext`. The encrypted JSON contains a positive
+UInt32 `revision` and a `payload` of at most 4096 bytes. Binary envelope and payload
+fields use padded standard base64. Readers bound the entire envelope to 8192 bytes.
+Provision trusted uncompressed publisher points independently. Distribute the next pin
+before switching the sender key, then retire the old pin after the overlap.
+Use `updateReader(requestId:after:)` with the last applied revision. Persist the
+advanced revision with the accepted payload across launches and key rotations.
+Publishers must reread the live receipt and compare the previous revision atomically
+at publication. Discard work on deletion, expiry or a concurrent revision change.
+
+[The synthetic v1 vector](intake/tests/update-v1.json) is reproduced by the server
+test and opened by the Swift test. Its deterministic test keys must never be used
+for real reports.

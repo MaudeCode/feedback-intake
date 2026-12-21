@@ -23,6 +23,7 @@ export type AppDefinition = {
   appleAppIds: string[];
   /** Verified iOS reports keep no installation or App Attest identifier; see `isAnonymousReport`. */
   anonymousVerifiedReports: boolean;
+  allowFollowing?: boolean;
   /** Optional App Store Connect TestFlight webhook configuration for this app. */
   testflight?: TestFlightAppConfig;
 };
@@ -89,6 +90,7 @@ export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, 
     apps.set(appId, {
       appId,
       appleAppIds,
+      allowFollowing: entry.allowFollowing === true,
       anonymousVerifiedReports: entry.anonymousVerifiedReports === true,
       ...(testflight ? { testflight } : {}),
     });

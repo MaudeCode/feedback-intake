@@ -1,6 +1,6 @@
 import { v, type Infer } from "convex/values";
 
-import { sha256Hex, timingSafeEqual } from "./crypto";
+import { base64ToBytes, bytesToBase64Url, sha256Hex, timingSafeEqual } from "./crypto";
 
 export const attachmentTypeValidator = v.union(
   v.literal("image/png"),
@@ -38,6 +38,44 @@ export const testflightPayloadValidator = v.object({
   submittedAt: v.optional(v.string()),
   crashLogStatus: v.optional(testflightCrashLogStatusValidator),
 });
+
+export const inboxValidator = v.object({ ticketId: v.string(), kanvilProjectId: v.string() });
+export const followValidator = v.object({
+  version: v.literal(1),
+  issuedAt: v.number(),
+  publicKey: v.string(),
+  verifier: v.string(),
+});
+
+export async function parseFollow(value: unknown): Promise<Infer<typeof followValidator> | null> {
+  const fields = record(value, ["version", "issuedAt", "publicKey", "verifier"]);
+  if (
+    !fields ||
+    fields.version !== 1 ||
+    typeof fields.issuedAt !== "number" ||
+    !Number.isSafeInteger(fields.issuedAt) ||
+    typeof fields.publicKey !== "string" ||
+    typeof fields.verifier !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(fields.verifier)
+  )
+    return null;
+  const key = base64ToBytes(fields.publicKey);
+  if (!key || key.length !== 65 || key[0] !== 4 || bytesToBase64Url(key) !== fields.publicKey)
+    return null;
+  try {
+    await crypto.subtle.importKey("raw", key, { name: "ECDSA", namedCurve: "P-256" }, false, [
+      "verify",
+    ]);
+  } catch {
+    return null;
+  }
+  return {
+    version: 1,
+    issuedAt: fields.issuedAt,
+    publicKey: fields.publicKey,
+    verifier: fields.verifier,
+  };
+}
 
 export const ackVerificationValidator = v.object({
   ticketId: v.string(),
