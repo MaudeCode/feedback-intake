@@ -810,8 +810,16 @@ describe("private receipt", () => {
       revoke,
       pin,
       backend,
+      submit: sendReport,
     };
   }
+
+  it("counts follows still waiting for the bridge's inbox acknowledgement", async () => {
+    const { run, submit } = await publisherSetup();
+    expect(await run()).toEqual({ awaiting: 0 });
+    await submit(makeReport({ follow: followRequest().follow }));
+    expect(await run()).toEqual({ awaiting: 1 });
+  });
 
   it("publishes the same private history to two devices after a missed beta rebuild", async () => {
     const { run, page, signals, evidence, build, devices, pin } = await publisherSetup(2);

@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { authorize, coalesce } from "./service.ts";
 import { boundedJSON, publish, type Config } from "./worker.ts";
 import type { Evidence } from "./milestones.ts";
@@ -34,6 +34,13 @@ const stats = { success: 0, failure: 0, failures: 0 };
 let retry: NodeJS.Timeout | undefined;
 let attempt = 0;
 
+// GitHub never redelivers on its own, so the service schedules its own reruns.
+const later = () => {
+  retry = setTimeout(
+    () => void reconcile().catch(() => {}),
+    Math.min(60_000 * 2 ** attempt++, 3_600_000),
+  );
+};
 const reconcile = coalesce(async () => {
   clearTimeout(retry);
   try {
@@ -46,17 +53,18 @@ const reconcile = coalesce(async () => {
       await response.body?.cancel();
       throw new Error("Evidence unavailable");
     }
-    await publish(config, await boundedJSON<Evidence>(response, 8 * 1024 * 1024));
+    const { awaiting } = await publish(
+      config,
+      await boundedJSON<Evidence>(response, 8 * 1024 * 1024),
+    );
     stats.success = Date.now();
-    attempt = 0;
+    // A new follow waits for the bridge's inbox acknowledgement, which sends no trigger.
+    if (awaiting) later();
+    else attempt = 0;
   } catch (error) {
     stats.failure = Date.now();
     stats.failures++;
-    // GitHub never redelivers on its own, so a failed run schedules its own retry.
-    retry = setTimeout(
-      () => void reconcile().catch(() => {}),
-      Math.min(60_000 * 2 ** attempt++, 3_600_000),
-    );
+    later();
     console.error("Feedback reconciliation failed");
     throw error;
   }
@@ -75,7 +83,7 @@ const metrics = () =>
 
 // GitHub allows a delivery up to 25 MiB.
 const limit = 25 * 1024 * 1024;
-createServer(async (req, res) => {
+async function handle(req: IncomingMessage, res: ServerResponse) {
   if (req.method === "GET" && (req.url === "/healthz" || req.url === "/metrics"))
     return res
       .writeHead(200, { "content-type": "text/plain" })
@@ -94,6 +102,13 @@ createServer(async (req, res) => {
   // Accept before the run: GitHub abandons a delivery after ten seconds.
   if (decision === "run") void reconcile().catch(() => {});
   res.writeHead(202).end();
+}
+createServer((req, res) => {
+  // An interrupted delivery fails only its own request.
+  handle(req, res).catch(() => {
+    if (!res.headersSent) res.writeHead(400);
+    res.end();
+  });
 }).listen(Number(process.env.PORT ?? 8080));
 
 void reconcile().catch(() => {});

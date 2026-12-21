@@ -15,6 +15,8 @@ const snapshot = v.object({
   generation: v.number(),
   pending: v.boolean(),
   observedAt: v.number(),
+  // Follows the bridge has not yet mapped to an inbox; the publisher re-runs until they are.
+  awaiting: v.number(),
   receipts: v.array(
     v.object({
       ...identity,
@@ -35,6 +37,7 @@ export const scan = internalQuery({
       generation: head?.generation ?? 0,
       pending: head?.pending ?? false,
       observedAt: head?.observedAt ?? 0,
+      awaiting: rows.filter((r) => !r.inbox).length,
       receipts: rows.flatMap(({ publicKey, inbox, expiresAt, publication: p }) =>
         inbox
           ? [

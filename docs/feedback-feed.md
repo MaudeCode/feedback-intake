@@ -18,7 +18,9 @@ after ten seconds and never redelivers on its own. A bad signature answers 401.
 Payloads are never read: every run rebuilds all inputs, so a replayed or
 reordered event cannot move the feed backwards. Runs never overlap. Triggers
 during a run share one queued rerun. A failed run logs a fixed diagnostic and
-retries itself with backoff from one minute to one hour. `GET /metrics`
+retries itself with backoff from one minute to one hour. A run that finds
+follows still waiting for the bridge's inbox acknowledgement reruns on the
+same backoff until they are mapped. `GET /metrics`
 exposes only the last success and failure times and a failure count.
 No registration API or persistent volume is needed.
 
