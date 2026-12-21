@@ -5,6 +5,7 @@ import {
   attachmentRefusalValidator,
   attachmentTypeValidator,
   deliveryFailureStageValidator,
+  inboxValidator,
   payloadValidator,
   testflightSubmissionTypeValidator,
   tierValidator,
@@ -74,6 +75,21 @@ export default defineSchema({
     .index("by_status_and_next_attempt", ["status", "nextAttemptAt"])
     .index("by_app_and_status", ["appSlug", "status"])
     .index("by_status_and_received_at", ["status", "receivedAt"]),
+
+  feedbackFollows: defineTable({
+    appSlug: v.string(),
+    requestId: v.string(),
+    reportId: v.id("feedbackReports"),
+    payloadHash: v.string(),
+    publicKey: v.string(),
+    verifier: v.string(),
+    expiresAt: v.number(),
+    inbox: v.optional(inboxValidator),
+  })
+    .index("by_request", ["appSlug", "requestId"])
+    .index("by_verifier", ["appSlug", "verifier"])
+    .index("by_key", ["publicKey"])
+    .index("by_expires_at", ["expiresAt"]),
 
   feedbackReports: defineTable({
     appSlug: v.string(),

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createECDH, createHash, randomBytes, randomUUID } from "node:crypto";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -631,5 +631,143 @@ describe("anonymous verified Xenon iOS reports", () => {
     expect((await exportedPending(backend, "xenon")).reports[0]!.payload).toMatchObject({
       installId: webReport.installId,
     });
+  });
+});
+
+function followRequest() {
+  const pair = createECDH("prime256v1");
+  const secret = randomBytes(32).toString("base64url");
+  return {
+    secret,
+    follow: {
+      version: 1,
+      issuedAt: now,
+      publicKey: pair.generateKeys().toString("base64url"),
+      verifier: createHash("sha256").update(secret).digest("base64url"),
+    },
+  };
+}
+
+describe("private receipt", () => {
+  const root = "/v1/apps/xenon";
+  const day = 86_400_000;
+  const inbox = { ticketId: "ticket-1", kanvilProjectId: "project-1" };
+
+  async function setup(enabled = true) {
+    vi.stubEnv(
+      "INTAKE_APPS_JSON",
+      JSON.stringify([
+        {
+          appId: "xenon",
+          appleAppIds: [xenonAppleId],
+          anonymousVerifiedReports: true,
+          allowFollowing: enabled,
+        },
+      ]),
+    );
+    const backend = convexTest(schema, modules);
+    const { submit } = await registerDevice(backend, "xenon", xenonAppleId);
+    const rows = () => backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+    const ack = (id: string, identity?: typeof inbox) =>
+      backend.fetch(`/v1/feedback/${id}/ack`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${operatorToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ ticketKey: "IN-1", inbox: identity }),
+      });
+    const revoke = (secret: string) =>
+      backend.fetch(root + "/follow/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret }),
+      });
+    return { backend, submit, rows, ack, revoke };
+  }
+
+  it("binds the receipt to the attested report and exact inbox across cleanup", async () => {
+    const { backend, submit, rows, ack } = await setup();
+    const { follow, secret } = followRequest();
+    const report = makeReport({ follow, installId: undefined });
+    const first = await submit(report);
+    expect(first.status).toBe(202);
+    const accepted = await first.json();
+    expect(accepted).toMatchObject({ follow: "accepted" });
+    expect(await (await submit(report)).json()).toEqual(accepted);
+    expect(
+      (
+        await submit({
+          ...report,
+          follow: { ...follow, publicKey: followRequest().follow.publicKey },
+        })
+      ).status,
+    ).toBe(409);
+    expect((await submit({ ...report, follow: undefined })).status).toBe(409);
+    const pending = await backend.query(internal.feedback.listPending, { limit: 1 });
+    expect(pending[0]).toMatchObject({ requiresInboxIdentity: true });
+    for (const value of [follow.verifier, follow.publicKey, secret])
+      expect(JSON.stringify(pending)).not.toContain(value);
+    expect((await ack(accepted.reportId)).status).toBe(400);
+    expect((await ack(accepted.reportId, inbox)).status).toBe(200);
+    expect((await ack(accepted.reportId, { ...inbox, ticketId: "different" })).status).toBe(409);
+    vi.setSystemTime(now + 8 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await backend.run((ctx) => ctx.db.query("feedbackReports").collect())).toEqual([]);
+    const saved = await rows();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ inbox, publicKey: follow.publicKey });
+    for (const value of [secret, report.title, report.body, report.diagnostics])
+      expect(JSON.stringify(saved)).not.toContain(value);
+    expect(await (await submit(report)).json()).toEqual(accepted);
+    expect(await backend.query(internal.feedback.listPending, { limit: 1 })).toEqual([]);
+  });
+
+  it("revokes only the matching receipt and never revives it on retry", async () => {
+    const { submit, rows, revoke } = await setup();
+    const a = followRequest(),
+      b = followRequest();
+    const report = makeReport({ follow: a.follow });
+    for (const item of [report, makeReport({ follow: b.follow })])
+      expect((await submit(item)).status).toBe(202);
+    expect((await revoke(a.follow.verifier)).status).toBe(200);
+    expect(await rows()).toHaveLength(2);
+    expect((await revoke(a.secret)).status).toBe(200);
+    expect((await revoke(a.secret)).status).toBe(200);
+    expect(await (await submit(report)).json()).toMatchObject({ follow: "withoutFollow" });
+    expect((await rows()).map((row) => row.publicKey)).toEqual([b.follow.publicKey]);
+  });
+
+  it("expires inactive receipts and refuses a stale submission after pruning", async () => {
+    const { backend, submit, rows, ack } = await setup();
+    const report = makeReport({ follow: followRequest().follow });
+    const first = await submit(report);
+    expect(first.status).toBe(202);
+    expect((await ack((await first.json()).reportId, inbox)).status).toBe(200);
+    vi.setSystemTime(now + 91 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await rows()).toEqual([]);
+    expect((await submit(report)).status).toBe(409);
+  });
+
+  it("refuses the attestation identity as a recipient", async () => {
+    const { backend, submit, rows } = await setup();
+    const key = await backend.run((ctx) => ctx.db.query("attestKeys").unique());
+    const { follow } = followRequest();
+    const report = makeReport({ follow });
+    expect(
+      (await submit({ ...report, follow: { ...follow, publicKey: key!.publicKey } })).status,
+    ).toBe(401);
+    expect(await rows()).toEqual([]);
+    expect((await submit(report)).status).toBe(202);
+  });
+
+  it("requires verified native admission and explicit app enablement", async () => {
+    const { backend, submit, rows } = await setup(false);
+    const report = makeReport({ follow: followRequest().follow });
+    expect(
+      (await backend.fetch(root + "/feedback", { method: "POST", body: JSON.stringify(report) }))
+        .status,
+    ).toBe(401);
+    expect((await submit({ ...report, client: { platform: "web" } })).status).toBe(401);
+    expect(await (await submit(report)).json()).toMatchObject({ follow: "withoutFollow" });
+    expect(await rows()).toEqual([]);
   });
 });

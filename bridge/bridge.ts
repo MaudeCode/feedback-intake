@@ -62,6 +62,7 @@ type FeedbackReport = {
     testflight?: TestFlightMetadata;
   };
   attachments?: QueuedAttachment[];
+  requiresInboxIdentity?: boolean;
   hasDiagnosticReports?: boolean;
   hasCrashLog?: boolean;
   crashLogBytes?: number;
@@ -764,11 +765,20 @@ export async function deliverSource(
           kept,
         );
       }
+      if (report.requiresInboxIdentity && (typeof ticket.id !== "string" || !ticket.id.trim())) {
+        throw new Error();
+      }
       stage = "acknowledgement";
       const ack = await request(
         `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/ack`,
         source.operatorToken,
-        verification ? { ticketKey: ticket.key, verification } : { ticketKey: ticket.key },
+        {
+          ticketKey: ticket.key,
+          ...(verification ? { verification } : {}),
+          ...(report.requiresInboxIdentity
+            ? { inbox: { ticketId: ticket.id, kanvilProjectId: source.kanvilProjectId } }
+            : {}),
+        },
       );
       await ack.body?.cancel();
     } catch {

@@ -99,7 +99,7 @@ public struct FeedbackSubmissionPayload: Codable, Equatable, Sendable {
     public let attachments: [FeedbackAttachmentManifest]?
 
     public init(
-        requestId: UUID,
+        requestId: UUID = UUID(),
         installId: UUID? = nil,
         kind: FeedbackKind,
         title: String,
@@ -140,12 +140,20 @@ public struct FeedbackAdmission: Codable, Equatable, Sendable {
     }
 }
 
+/// A missing decision from a legacy intake is distinct from an explicit opt-out.
+public enum FeedbackFollowStatus: String, Codable, Sendable {
+    case accepted, unsupported, withoutFollow
+}
+
 /// Response body returned by `POST /v1/apps/{appId}/feedback` on HTTP 202.
 public struct FeedbackAcceptedResponse: Codable, Equatable, Sendable {
     public let reportId: String
     public let attachments: [FeedbackAdmission]?
 
-    public init(reportId: String, attachments: [FeedbackAdmission]? = nil) {
+    public let follow: FeedbackFollowStatus?
+
+    public init(reportId: String, attachments: [FeedbackAdmission]? = nil, follow: FeedbackFollowStatus? = nil) {
+        self.follow = follow
         self.reportId = reportId
         self.attachments = attachments
     }
@@ -166,7 +174,10 @@ public struct FeedbackConfirmation: Equatable, Sendable {
     public let reference: String
     public let droppedAttachments: Int
 
-    public init(reportId: String, droppedAttachments: Int = 0) {
+    public let follow: FeedbackFollowStatus
+
+    public init(reportId: String, droppedAttachments: Int = 0, follow: FeedbackFollowStatus = .withoutFollow) {
+        self.follow = follow
         self.reportId = reportId
         self.reference = String(reportId.prefix(8))
         self.droppedAttachments = droppedAttachments

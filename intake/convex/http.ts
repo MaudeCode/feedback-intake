@@ -17,6 +17,7 @@ import {
   maximumFeedbackBytes,
   operatorAccess,
   parseFeedbackReport,
+  parseFollow,
   record,
   splitFeedbackDiagnostics,
   withoutInstallId,
@@ -183,7 +184,10 @@ http.route({
   handler: httpAction(async (_ctx, request) => {
     const parts = pathParts(request);
     if (parts.length === 4 && parts[3] === "feedback") {
-      return new Response(null, { status: 204, headers: corsHeaders });
+      return new Response(null, {
+        status: 204,
+        headers: { ...corsHeaders, "x-feedback-follow": "1" },
+      });
     }
     return json(404, { error: "not_found" });
   }),
@@ -207,6 +211,23 @@ http.route({
     const closed = await feedbackGate(request, false, headers);
     if (closed) return closed;
     if (!app) return json(404, { error: "not_found" }, headers);
+
+    if (parts.length === 5 && parts[3] === "follow" && parts[4] === "revoke") {
+      const raw = await readBounded(request, 128);
+      let secret: unknown;
+      try {
+        secret = record(JSON.parse(new TextDecoder().decode(raw ?? undefined)), ["secret"])?.secret;
+      } catch {
+        return json(400, { error: "invalid_request" });
+      }
+      if (typeof secret !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(secret))
+        return json(400, { error: "invalid_request" });
+      await ctx.runMutation(internal.feedback.revokeFollow, {
+        appSlug: app.appId,
+        verifier: await sha256(secret),
+      });
+      return json(200, { status: "revoked" }, { "cache-control": "no-store" });
+    }
 
     if (parts.length === 5 && parts[3] === "attest" && parts[4] === "challenge") {
       if (!app.appleAppIds.length) return json(404, { error: "not_found" });
@@ -301,11 +322,19 @@ http.route({
       ) {
         return json(400, { error: split ? "body_too_large" : "invalid_feedback" }, headers);
       }
-      const report = parseFeedbackReport(split.report);
+      // Authenticate the original bytes but never forward the receipt fields as report data.
+      const { follow: requested, ...plain } = split.report as Record<string, unknown>;
+      const follow = requested === undefined ? undefined : await parseFollow(requested);
+      if (follow === null) return json(400, { error: "invalid_feedback" }, headers);
+      const report = parseFeedbackReport(plain);
       if (!report) return json(400, { error: "invalid_feedback" }, headers);
 
       const attested = await authenticateAssertion(ctx, app.appId, request, raw);
-      if (attested === null || (split.diagnostics && !attested)) {
+      if (
+        attested === null ||
+        (split.diagnostics && !attested) ||
+        (follow && (!attested || report.client.platform !== "ios"))
+      ) {
         return json(401, { error: "unauthorized" }, headers);
       }
 
@@ -328,8 +357,11 @@ http.route({
         report: stored,
         anonymous,
         diagnosticReports: split.diagnostics,
-        payloadHash: await sha256(JSON.stringify(stored) + diagnosticsText),
-        ...(anonymous && report.installId
+        follow,
+        payloadHash: await sha256(
+          JSON.stringify(stored) + diagnosticsText + (follow ? JSON.stringify(follow) : ""),
+        ),
+        ...(!follow && anonymous && report.installId
           ? { legacyPayloadHash: await sha256(JSON.stringify(report) + diagnosticsText) }
           : {}),
         ...(anonymous ? {} : { installHash: await sha256(report.installId!) }),
@@ -345,6 +377,7 @@ http.route({
             202,
             {
               reportId: result.reportId,
+              follow: result.follow,
               ...(result.attachments
                 ? {
                     attachments: result.attachments.map((admission) =>
@@ -712,11 +745,24 @@ http.route({
       } catch {
         // Answered below as invalid_ticket_key.
       }
-      const fields = record(body, ["ticketKey", "verification"]);
+      const fields = record(body, ["ticketKey", "verification", "inbox"]);
       const ticketKey = fields?.ticketKey;
       if (typeof ticketKey !== "string" || !ticketKeyPattern.test(ticketKey)) {
         return json(400, { error: "invalid_ticket_key" });
       }
+      const inbox = record(fields?.inbox, ["ticketId", "kanvilProjectId"]);
+      const identity =
+        inbox && typeof inbox.ticketId === "string" && typeof inbox.kanvilProjectId === "string"
+          ? { ticketId: inbox.ticketId.trim(), kanvilProjectId: inbox.kanvilProjectId.trim() }
+          : undefined;
+      if (
+        fields?.inbox !== undefined &&
+        (!identity?.ticketId ||
+          !identity.kanvilProjectId ||
+          identity.ticketId.length > 128 ||
+          identity.kanvilProjectId.length > 128)
+      )
+        return json(400, { error: "invalid_inbox" });
       const verification = parseAckVerification(fields?.verification);
       if (verification === null) {
         return json(400, { error: "verification_required" });
@@ -724,6 +770,7 @@ http.route({
       const result = await ctx.runMutation(internal.feedback.acknowledge, {
         reportId,
         ticketKey,
+        inbox: identity,
         ...(verification ? { verification } : {}),
         now: Date.now(),
       });

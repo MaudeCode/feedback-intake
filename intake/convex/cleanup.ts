@@ -3,7 +3,13 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
-import { deleteAttachments, deleteBlob, deleteCrashLog, deleteDiagnosticReports } from "./feedback";
+import {
+  deleteAttachments,
+  deleteBlob,
+  deleteCrashLog,
+  deleteDiagnosticReports,
+  followFor,
+} from "./feedback";
 import { longestBudgetWindowMs } from "./lib/budget";
 import { retryDelayMs } from "./lib/testflight";
 
@@ -37,6 +43,7 @@ export const prune = internalMutation({
   handler: async (ctx) => {
     const now = Date.now();
     const [
+      expiredFollows,
       challenges,
       deliveredReports,
       pendingReports,
@@ -46,6 +53,10 @@ export const prune = internalMutation({
       cleanedTestFlight,
       rejectedTestFlight,
     ] = await Promise.all([
+      ctx.db
+        .query("feedbackFollows")
+        .withIndex("by_expires_at", (q) => q.lte("expiresAt", now))
+        .take(batchSize),
       ctx.db
         .query("attestChallenges")
         .withIndex("by_expires_at", (query) => query.lt("expiresAt", now))
@@ -127,6 +138,7 @@ export const prune = internalMutation({
       (report) => !requeuedReportIds.has(report._id),
     );
     const documents = [
+      ...expiredFollows,
       ...challenges,
       ...deliveredReports,
       ...activePendingReports,
@@ -138,6 +150,10 @@ export const prune = internalMutation({
       await deleteAttachments(ctx, report._id);
       if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
       if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+      if (report.status === "pending" && !report.testflightSubmissionId) {
+        const follow = await followFor(ctx, report.appSlug, report.requestId);
+        if (follow && follow.expiresAt > now) await ctx.db.delete(follow._id);
+      }
       if (report.status === "pending" && report.testflightSubmissionId) {
         await resetTestFlightSubmissionForRefetch(
           ctx,
@@ -152,6 +168,7 @@ export const prune = internalMutation({
 
     if (
       [
+        expiredFollows,
         challenges,
         deliveredReports,
         pendingReports,

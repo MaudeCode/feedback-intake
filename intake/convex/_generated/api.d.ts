@@ -22,6 +22,7 @@ import type * as lib_crypto from "../lib/crypto.js";
 import type * as lib_der from "../lib/der.js";
 import type * as lib_feedback from "../lib/feedback.js";
 import type * as lib_testflight from "../lib/testflight.js";
+import type * as lib_updates from "../lib/updates.js";
 import type * as testflight from "../testflight.js";
 import type * as testflightActions from "../testflightActions.js";
 
@@ -42,6 +43,7 @@ declare const fullApi: ApiFromModules<{
   "lib/der": typeof lib_der;
   "lib/feedback": typeof lib_feedback;
   "lib/testflight": typeof lib_testflight;
+  "lib/updates": typeof lib_updates;
   testflight: typeof testflight;
   testflightActions: typeof testflightActions;
 }>;

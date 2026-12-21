@@ -17,6 +17,8 @@ import {
   attachmentRefusalValidator,
   attachmentTypeValidator,
   deliveryFailureStageValidator,
+  followValidator,
+  inboxValidator,
   operatorAccess,
   payloadValidator,
   reportValidator,
@@ -139,10 +141,35 @@ export const getDiagnosticReports = internalQuery({
   },
 });
 
+export function followFor(ctx: { db: QueryCtx["db"] }, appSlug: string, requestId: string) {
+  return ctx.db
+    .query("feedbackFollows")
+    .withIndex("by_request", (q) => q.eq("appSlug", appSlug).eq("requestId", requestId))
+    .unique();
+}
+
+function byVerifier(ctx: MutationCtx, appSlug: string, verifier: string) {
+  return ctx.db
+    .query("feedbackFollows")
+    .withIndex("by_verifier", (q) => q.eq("appSlug", appSlug).eq("verifier", verifier))
+    .unique();
+}
+
+export const revokeFollow = internalMutation({
+  args: { appSlug: v.string(), verifier: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { appSlug, verifier }) => {
+    const follow = await byVerifier(ctx, appSlug, verifier);
+    if (follow) await ctx.db.delete(follow._id);
+    return null;
+  },
+});
+
 export const submit = internalMutation({
   args: {
     appSlug: v.string(),
     report: reportValidator,
+    follow: v.optional(followValidator),
     anonymous: v.boolean(),
     diagnosticReports: v.optional(v.bytes()),
     payloadHash: v.string(),
@@ -159,6 +186,7 @@ export const submit = internalMutation({
       status: v.literal("accepted"),
       reportId: v.id("feedbackReports"),
       attachments: v.optional(v.array(admissionValidator)),
+      follow: v.optional(v.union(v.literal("accepted"), v.literal("withoutFollow"))),
     }),
     v.object({ status: v.literal("idempotency_conflict") }),
     v.object({ status: v.literal("rate_limited"), retryAfterMs: v.number() }),
@@ -174,13 +202,18 @@ export const submit = internalMutation({
           query.eq("appSlug", appSlug).eq("keyId", args.attested!.keyId),
         )
         .unique();
-      if (!key || args.attested.counter <= key.counter) return { status: "unauthorized" as const };
+      if (!key || args.attested.counter <= key.counter || args.follow?.publicKey === key.publicKey)
+        return { status: "unauthorized" as const };
       await ctx.db.patch(key._id, { counter: args.attested.counter });
     }
     if (args.diagnosticReports && !args.attested) return { status: "unauthorized" as const };
     const { installHash } = args;
     if (!args.attested && !installHash) return { status: "unauthorized" as const };
 
+    const { follow } = args;
+    if (follow && (!args.attested || args.report.client.platform !== "ios"))
+      return { status: "unauthorized" as const };
+    const prior = await followFor(ctx, appSlug, args.report.requestId);
     const manifest = args.report.attachments;
     const existing = await ctx.db
       .query("feedbackReports")
@@ -197,10 +230,34 @@ export const submit = internalMutation({
       return {
         status: "accepted" as const,
         reportId: existing._id,
+        follow: follow
+          ? prior && prior.expiresAt > args.now
+            ? ("accepted" as const)
+            : ("withoutFollow" as const)
+          : undefined,
         ...(manifest
           ? { attachments: await replayAdmissions(ctx, existing, args.uploadTokenHashes, args.now) }
           : {}),
       };
+    }
+
+    // Delivered payloads age out before receipts. A late retry must never requeue the report.
+    if (prior) {
+      if (!follow || prior.payloadHash !== args.payloadHash || prior.expiresAt <= args.now)
+        return { status: "idempotency_conflict" as const };
+      return { status: "accepted" as const, reportId: prior.reportId, follow: "accepted" as const };
+    }
+    const enabled = follow && resolveApp(appSlug)?.allowFollowing;
+    // Bound first admission, not authenticated recovery of an existing report.
+    if (follow && (follow.issuedAt < args.now - day || follow.issuedAt > args.now + 5 * 60_000))
+      return { status: "idempotency_conflict" as const };
+    if (enabled && follow) {
+      const reusedKey = await ctx.db
+        .query("feedbackFollows")
+        .withIndex("by_key", (q) => q.eq("publicKey", follow.publicKey))
+        .first();
+      if (reusedKey || (await byVerifier(ctx, appSlug, follow.verifier)))
+        return { status: "idempotency_conflict" as const };
     }
 
     const tier = args.attested ? ("verified" as const) : ("unverified" as const);
@@ -304,6 +361,18 @@ export const submit = internalMutation({
       queuedAt: args.now,
     });
 
+    if (follow && enabled) {
+      await ctx.db.insert("feedbackFollows", {
+        appSlug,
+        requestId: args.report.requestId,
+        reportId,
+        payloadHash: args.payloadHash,
+        publicKey: follow.publicKey,
+        verifier: follow.verifier,
+        expiresAt: args.now + 90 * day,
+      });
+    }
+
     if (args.diagnosticReports) {
       const chunkSize = 512 * 1024;
       for (let offset = 0; offset < args.diagnosticReports.byteLength; offset += chunkSize) {
@@ -345,6 +414,7 @@ export const submit = internalMutation({
     return {
       status: "accepted" as const,
       reportId,
+      follow: follow ? (enabled ? ("accepted" as const) : ("withoutFollow" as const)) : undefined,
       ...(manifest ? { attachments: admissions } : {}),
     };
   },
@@ -462,6 +532,7 @@ export const listPending = internalQuery({
       tier: tierValidator,
       createdAt: v.number(),
       payload: payloadValidator,
+      requiresInboxIdentity: v.optional(v.boolean()),
       hasDiagnosticReports: v.optional(v.boolean()),
       hasCrashLog: v.optional(v.boolean()),
       crashLogBytes: v.optional(v.number()),
@@ -493,6 +564,9 @@ export const listPending = internalQuery({
         )
           ? withoutInstallId(report.payload)
           : report.payload,
+        requiresInboxIdentity: (await followFor(ctx, report.appSlug, report.requestId))
+          ? true
+          : undefined,
         hasDiagnosticReports: report.hasDiagnosticReports,
         ...(report.crashLogStorageId
           ? {
@@ -762,6 +836,7 @@ export const acknowledge = internalMutation({
   args: {
     reportId: v.string(),
     ticketKey: v.string(),
+    inbox: v.optional(inboxValidator),
     verification: v.optional(ackVerificationValidator),
     now: v.number(),
   },
@@ -775,6 +850,16 @@ export const acknowledge = internalMutation({
     const id = ctx.db.normalizeId("feedbackReports", args.reportId);
     const report = id ? await ctx.db.get(id) : null;
     if (!report) return { status: "not_found" as const };
+    const follow = await followFor(ctx, report.appSlug, report.requestId);
+    if (follow && follow.expiresAt > args.now) {
+      if (!args.inbox) return { status: "verification_required" as const };
+      if (
+        follow.inbox &&
+        (follow.inbox.ticketId !== args.inbox.ticketId ||
+          follow.inbox.kanvilProjectId !== args.inbox.kanvilProjectId)
+      )
+        return { status: "ticket_key_conflict" as const };
+    }
     if (report.status === "delivered") {
       return report.ticketKey === args.ticketKey
         ? { status: "delivered" as const }
@@ -785,6 +870,8 @@ export const acknowledge = internalMutation({
       return { status: "verification_required" as const };
     }
 
+    if (follow && follow.expiresAt > args.now)
+      await ctx.db.patch(follow._id, { inbox: args.inbox });
     await ctx.db.patch(report._id, {
       status: "delivered",
       ticketKey: args.ticketKey,

@@ -1,0 +1,10 @@
+{
+  "recipientPrivate": "XL7l1prUZptE6ggi/28JEKe55fEZKY7RMzy3A/LXjbY=",
+  "publisher": "BJiC9fUS1/IbT0fhk8C7aE3sZv0ZzCuJgKdckz5TBSaNWNmsTOw4XepbJJlZmnGSAF3ImLeGe5hOP4LHijNEmvM=",
+  "envelope": {
+    "version": 1,
+    "keyId": "next",
+    "enc": "BNk8HnrM0+Xn+XXCBKQgwmnnWuHN18knLpdk9J+lp9mpajQMJVUiBAL2a07ECfDPkE6bpJKnFRp8QS1CHvugsno=",
+    "ciphertext": "GgV6hLz/S5cUkoPkAulItH+50YPXLOlNJSpkHld4puDjsdpbYnPP068aoDX5GsM="
+  }
+}
