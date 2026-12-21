@@ -909,8 +909,8 @@ describe("private receipt", () => {
     expect(signals).toEqual(Array(2).fill({ app: "app.example", generation: 1 }));
   });
 
-  it("drops revoked and expired envelopes even when revocation races publication", async () => {
-    const { run, devices, control, page, revoke, build } = await publisherSetup(2);
+  it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
+    const { run, devices, control, page, revoke, build, backend } = await publisherSetup(2);
     await run();
     expect((await page()).envelopes).toHaveLength(2);
     control.beforeCommit = async () => {
@@ -919,7 +919,11 @@ describe("private receipt", () => {
     build.available = false;
     await expect(run()).rejects.toThrow("Intake unavailable");
     expect((await page()).envelopes).toHaveLength(1);
-    vi.setSystemTime(now + 3600000);
+    const [{ expiresAt }] = (await backend.query(internal.feed.scan, { appSlug: "xenon" }))
+      .receipts;
+    vi.setSystemTime(expiresAt - 1);
+    expect((await page()).envelopes).toHaveLength(1);
+    vi.setSystemTime(expiresAt);
     expect((await page()).envelopes).toEqual([]);
   });
 

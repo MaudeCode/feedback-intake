@@ -1,24 +1,99 @@
-import { open } from "node:fs/promises";
-import { publish } from "./worker.ts";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { authorize, coalesce } from "./service.ts";
+import { boundedJSON, publish, type Config } from "./worker.ts";
+import type { Evidence } from "./milestones.ts";
 
-async function read(file: string | undefined, limit: number) {
+type Service = Config & { evidence: string; githubSecret: string; kanvilSecret: string };
+async function load(): Promise<Service> {
+  const file = process.env.PUBLISHER_CONFIG;
   if (!file) throw new Error("Missing input");
-  const handle = await open(file, "r");
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit) throw new Error("Invalid input");
-    return JSON.parse(await handle.readFile("utf8"));
-  } finally {
-    await handle.close();
-  }
+  const text = await readFile(file, "utf8");
+  if (text.length > 16384) throw new Error("Invalid input");
+  const c: Service = JSON.parse(text);
+  const url = new URL(c.evidence);
+  if (
+    !(url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1")) ||
+    !(c.githubSecret?.length >= 32) ||
+    !(c.kanvilSecret?.length >= 32)
+  )
+    throw new Error("Invalid configuration");
+  return c;
 }
-
+let config: Service;
 try {
-  await publish(
-    await read(process.env.PUBLISHER_CONFIG, 16384),
-    await read(process.env.PUBLISHER_EVIDENCE, 8 * 1024 * 1024),
-  );
+  config = await load();
 } catch {
-  console.error("Feedback reconciliation failed");
-  process.exitCode = 1;
+  console.error("Feedback publisher configuration invalid");
+  process.exit(1);
 }
+const evidenceURL = new URL(config.evidence);
+const secrets = { github: config.githubSecret, kanvil: config.kanvilSecret };
+
+const stats = { success: 0, failure: 0, failures: 0 };
+let retry: NodeJS.Timeout | undefined;
+let attempt = 0;
+
+const reconcile = coalesce(async () => {
+  clearTimeout(retry);
+  try {
+    const response = await fetch(evidenceURL, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(300_000),
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw new Error("Evidence unavailable");
+    }
+    await publish(config, await boundedJSON<Evidence>(response, 8 * 1024 * 1024));
+    stats.success = Date.now();
+    attempt = 0;
+  } catch (error) {
+    stats.failure = Date.now();
+    stats.failures++;
+    // GitHub never redelivers on its own, so a failed run schedules its own retry.
+    retry = setTimeout(
+      () => void reconcile().catch(() => {}),
+      Math.min(60_000 * 2 ** attempt++, 3_600_000),
+    );
+    console.error("Feedback reconciliation failed");
+    throw error;
+  }
+});
+
+const metrics = () =>
+  [
+    "# TYPE feedback_publisher_last_success_timestamp_seconds gauge",
+    "feedback_publisher_last_success_timestamp_seconds " + stats.success / 1000,
+    "# TYPE feedback_publisher_last_failure_timestamp_seconds gauge",
+    "feedback_publisher_last_failure_timestamp_seconds " + stats.failure / 1000,
+    "# TYPE feedback_publisher_failures_total counter",
+    "feedback_publisher_failures_total " + stats.failures,
+    "",
+  ].join("\n");
+
+// GitHub allows a delivery up to 25 MiB.
+const limit = 25 * 1024 * 1024;
+createServer(async (req, res) => {
+  if (req.method === "GET" && (req.url === "/healthz" || req.url === "/metrics"))
+    return res
+      .writeHead(200, { "content-type": "text/plain" })
+      .end(req.url === "/metrics" ? metrics() : "ok");
+  if (req.method !== "POST" || !req.url?.startsWith("/v1/triggers/"))
+    return res.writeHead(404).end();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) return res.writeHead(413).end();
+    chunks.push(chunk);
+  }
+  const decision = authorize(req.url, req.headers, Buffer.concat(chunks), secrets);
+  if (decision === "deny") return res.writeHead(401).end();
+  // Accept before the run: GitHub abandons a delivery after ten seconds.
+  if (decision === "run") void reconcile().catch(() => {});
+  res.writeHead(202).end();
+}).listen(Number(process.env.PORT ?? 8080));
+
+void reconcile().catch(() => {});

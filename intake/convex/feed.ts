@@ -71,7 +71,6 @@ export const commit = internalMutation({
       !Number.isSafeInteger(observedAt) ||
       observedAt < (head?.observedAt ?? 0) ||
       observedAt > now ||
-      observedAt <= now - 3600000 ||
       !entries.length ||
       entries.length > capacity
     )
@@ -91,7 +90,7 @@ export const commit = internalMutation({
         state.length > 2000 ||
         !Number.isSafeInteger(validUntil) ||
         validUntil <= now ||
-        validUntil > Math.min(expiresAt, observedAt + 3600000) ||
+        validUntil > expiresAt ||
         !/^[A-Za-z0-9_-]{1,32}$/u.test(e.keyId) ||
         !/^[A-Za-z0-9+/]{87}=$/u.test(e.enc) ||
         !/^[A-Za-z0-9+/]{4096}$/u.test(e.ciphertext)
