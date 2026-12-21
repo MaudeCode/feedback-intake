@@ -62,7 +62,10 @@ jobs:
       actions: write
     uses: ./.github/workflows/ci.yml
 
-  publish-bridge:
+  publish-images:
+    strategy:
+      matrix:
+        service: [bridge, relay]
     needs: [preflight, freeze, verify]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
@@ -76,17 +79,18 @@ jobs:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/skopeo
-      - name: Build, smoke-test, and push ghcr.io/maudecode/feedback-bridge
+      - name: Build, smoke-test, and push ghcr.io/maudecode/feedback-${{ matrix.service }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          SERVICE: ${{ matrix.service }}
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bridge/build-image.sh "ghcr.io/maudecode/feedback-bridge:$VERSION" "$RUNNER_TEMP/bridge"
+          "$SERVICE/build-image.sh" "ghcr.io/maudecode/feedback-$SERVICE:$VERSION" "$RUNNER_TEMP/$SERVICE"
           skopeo copy --dest-creds "$GHCR_USER:$GHCR_TOKEN" \
-            "oci-archive:$RUNNER_TEMP/bridge/bridge.oci.tar" \
-            "docker://ghcr.io/maudecode/feedback-bridge:$VERSION"
+            "oci-archive:$RUNNER_TEMP/$SERVICE/$SERVICE.oci.tar" \
+            "docker://ghcr.io/maudecode/feedback-$SERVICE:$VERSION"
 
   deploy-intake:
     needs: [preflight, freeze, verify]
@@ -119,7 +123,7 @@ jobs:
           pnpm --filter @maudecode/feedback-intake exec convex deploy
 
   release:
-    needs: [preflight, publish-bridge, deploy-intake]
+    needs: [preflight, publish-images, deploy-intake]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

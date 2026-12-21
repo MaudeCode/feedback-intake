@@ -7,6 +7,13 @@
         "pnpm --filter @maudecode/feedback-bridge typecheck"
       ]
     },
+    "relay": {
+      "prePush": [
+        "pnpm run lint",
+        "pnpm run format:check",
+        "pnpm --filter @maudecode/feedback-relay typecheck"
+      ]
+    },
     "intake": {
       "prePush": [
         "pnpm run lint",
@@ -26,6 +33,8 @@
   },
   "rules": [
     { "paths": ["**/*.md", "docs/**"], "suites": [] },
+    { "paths": ["tools/build-image.sh"], "suites": ["bridge", "relay"] },
+    { "paths": ["relay/**"], "suites": ["relay"] },
     { "paths": ["bridge/**"], "suites": ["bridge"] },
     { "paths": ["intake/**"], "suites": ["intake"] },
     { "paths": ["Package.swift", "swift/**"], "suites": ["swift"] },

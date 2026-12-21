@@ -4,9 +4,9 @@
   "type": "module",
   "packageManager": "pnpm@12.16.1",
   "scripts": {
-    "lint": "oxlint bridge intake",
-    "format": "oxfmt --write bridge intake",
-    "format:check": "oxfmt --check bridge intake",
+    "lint": "oxlint bridge intake relay",
+    "format": "oxfmt --write bridge intake relay",
+    "format:check": "oxfmt --check bridge intake relay",
     "test:rules": "maudecode-ci rules --config .github/test-rules.json"
   },
   "devDependencies": {
