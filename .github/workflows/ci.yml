@@ -52,6 +52,7 @@ jobs:
     outputs:
       suites: ${{ steps.suites.outputs.suites }}
       bridge: ${{ steps.suites.outputs.bridge }}
+      relay: ${{ steps.suites.outputs.relay }}
       intake: ${{ steps.suites.outputs.intake }}
       swift: ${{ steps.suites.outputs.swift }}
       tooling: ${{ steps.suites.outputs.tooling }}
@@ -67,7 +68,7 @@ jobs:
   tooling:
     name: tooling / lint
     needs: changes
-    if: needs.changes.outputs.tooling == 'true' || needs.changes.outputs.bridge == 'true' || needs.changes.outputs.intake == 'true'
+    if: needs.changes.outputs.tooling == 'true' || needs.changes.outputs.bridge == 'true' || needs.changes.outputs.intake == 'true' || needs.changes.outputs.relay == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -121,6 +122,28 @@ jobs:
             bridge/build-image.sh feedback-bridge:check "$RUNNER_TEMP/bridge"
           fi
 
+  relay:
+    name: relay / test and image
+    needs: changes
+    if: needs.changes.outputs.relay == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @maudecode/feedback-relay typecheck
+      - run: pnpm --filter @maudecode/feedback-relay exec vitest run --reporter=default --reporter=junit --outputFile="$RUNNER_TEMP/relay-tests.xml"
+      - run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/relay-tests.xml"
+      - uses: ./.github/actions/skopeo
+      - run: relay/build-image.sh feedback-relay:check "$RUNNER_TEMP/relay"
+
   intake:
     name: intake / test
     needs: changes
@@ -163,7 +186,7 @@ jobs:
 
   gate:
     name: CI Gate
-    needs: [changes, tooling, bridge, bridge-image, intake, swift]
+    needs: [changes, tooling, bridge, bridge-image, relay, intake, swift]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -172,4 +195,4 @@ jobs:
         with:
           needs: ${{ toJSON(needs) }}
           selected: ${{ needs.changes.outputs.suites }}
-          jobs: '{"tooling": ["tooling", "bridge", "intake"], "bridge": ["bridge"], "bridge-image": ["bridge"], "intake": ["intake"], "swift": ["swift"]}'
+          jobs: '{"tooling": ["tooling", "bridge", "intake", "relay"], "relay": ["relay"], "bridge": ["bridge"], "bridge-image": ["bridge"], "intake": ["intake"], "swift": ["swift"]}'

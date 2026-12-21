@@ -1,0 +1,17 @@
+{
+  "name": "@maudecode/feedback-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "dependencies": {
+    "apns2": "14.0.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -6,25 +6,15 @@ ref=$1
 output=$2
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "$output"
-builder=$(docker buildx create --driver docker-container --bootstrap)
+"$here/../tools/build-image.sh" "$here" "$ref" "$output" "$@"
 network=""
 sanitizer=""
 cleanup() {
   if [[ -n "$sanitizer" ]]; then docker rm --force "$sanitizer" >/dev/null; fi
   if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null; fi
-  docker buildx rm "$builder" >/dev/null
 }
 trap cleanup EXIT
-docker buildx build --builder "$builder" --platform linux/amd64 --tag "$ref" "$@" \
-  --output "type=oci,dest=$output/bridge.oci.tar" --metadata-file "$output/image-metadata.json" "$here"
-skopeo copy --quiet "oci-archive:$output/bridge.oci.tar" "docker-daemon:$ref"
-
 run() { docker run --rm --platform linux/amd64 "$@"; }
-if [[ "$(run --entrypoint id "$ref" -u)" == 0 ]]; then
-  echo "the bridge image runs as root" >&2
-  exit 1
-fi
 status=0
 log=$(run "$ref" 2>&1) || status=$?
 if [[ "$status" != 2 || "$log" != *"missing KANVIL_URL"* ]]; then

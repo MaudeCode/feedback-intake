@@ -1,6 +1,7 @@
 packages:
   - bridge
   - intake
+  - relay
 
 allowBuilds:
   esbuild: true
