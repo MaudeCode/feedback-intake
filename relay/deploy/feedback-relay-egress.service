@@ -1,0 +1,10 @@
+[Unit]
+Description=FBK-13 relay container egress filter
+After=docker.service
+Requires=docker.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /srv/feedback-relay/egress.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
