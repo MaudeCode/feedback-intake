@@ -6,6 +6,9 @@ WORKDIR /bridge
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY attachments.ts bearer.ts bridge.ts delivery-status.ts sanitizer.ts ./
+# Run this entry point as a separate job with only publisher credentials.
+COPY --from=intake publisher/*.ts ./publisher/
+COPY --from=intake convex/lib/updates.ts ./convex/lib/
 USER node
 # Bridge mode. `node sanitizer.ts` selects sanitizer mode, which runs as its own secret-free container.
 CMD ["node", "bridge.ts"]

@@ -138,7 +138,7 @@ extension FeedbackClient {
 
 /// Verifies a versioned HPKE Auth envelope against app-pinned publisher keys.
 public struct FeedbackUpdateReader: Sendable {
-    private struct Envelope: Decodable {
+    struct Envelope: Decodable, Sendable {
         let version: Int
         let keyId: String
         let enc: Data
@@ -163,7 +163,10 @@ public struct FeedbackUpdateReader: Sendable {
     /// Keys are uncompressed P-256 points provisioned independently of the envelope.
     public mutating func open(_ data: Data, publishers: [String: Data]) throws -> Data {
         guard data.count <= 8192 else { throw FeedbackRefusal.invalid }
-        let envelope = try JSONDecoder().decode(Envelope.self, from: data)
+        return try open(JSONDecoder().decode(Envelope.self, from: data), publishers: publishers)
+    }
+
+    mutating func open(_ envelope: Envelope, publishers: [String: Data]) throws -> Data {
         guard envelope.version == 1, envelope.enc.count == 65,
               (1...32).contains(envelope.keyId.utf8.count),
               envelope.keyId.utf8.allSatisfy({ byte in

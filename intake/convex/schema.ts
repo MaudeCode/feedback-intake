@@ -1,3 +1,4 @@
+import { publication } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
@@ -76,7 +77,16 @@ export default defineSchema({
     .index("by_app_and_status", ["appSlug", "status"])
     .index("by_status_and_received_at", ["status", "receivedAt"]),
 
+  feedbackFeeds: defineTable({
+    appSlug: v.string(),
+    generation: v.number(),
+    pages: v.number(),
+    pending: v.boolean(),
+    observedAt: v.number(),
+  }).index("by_app", ["appSlug"]),
+
   feedbackFollows: defineTable({
+    publication: v.optional(publication),
     appSlug: v.string(),
     requestId: v.string(),
     reportId: v.id("feedbackReports"),
@@ -86,6 +96,7 @@ export default defineSchema({
     expiresAt: v.number(),
     inbox: v.optional(inboxValidator),
   })
+    .index("by_app_expiry", ["appSlug", "expiresAt"])
     .index("by_request", ["appSlug", "requestId"])
     .index("by_verifier", ["appSlug", "verifier"])
     .index("by_key", ["publicKey"])
