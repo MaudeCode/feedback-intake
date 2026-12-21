@@ -19,7 +19,7 @@ export type Config = {
   signalKey: string;
 };
 
-async function boundedJSON<T>(response: Response, max: number): Promise<T> {
+export async function boundedJSON<T>(response: Response, max: number): Promise<T> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Missing body");
   const chunks: Uint8Array[] = [];
@@ -118,8 +118,7 @@ export async function publish(
     evidence.appSlug !== appSlug ||
     !Number.isSafeInteger(observedAt) ||
     observedAt < scan.observedAt ||
-    observedAt > now ||
-    observedAt <= now - 3600000
+    observedAt > now
   )
     throw new Error("Invalid evidence");
   const generation = scan.generation + 1;
@@ -143,16 +142,15 @@ export async function publish(
       if (![401, 403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
     }
     const { state, events } = reconcile(receipt.state, outcome, evidence);
-    const validUntil = Math.min(expiresAt, observedAt + 3600000);
+    // Entries stay valid until the receipt expires or a newer generation replaces them.
+    const validUntil = expiresAt;
     changes ||= state !== receipt.state;
-    renew ||=
-      receipt.keyId !== c.keyId ||
-      ((receipt.validUntil ?? 0) <= now + 1800000 && validUntil > (receipt.validUntil ?? 0));
+    renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;
     entries.push({ inbox, publicKey, expiresAt, state, validUntil, events });
   }
   if (!changes && !renew) {
     if (scan.pending) await wake(scan.generation);
-    return;
+    return { awaiting: scan.awaiting };
   }
   const publisher = { keyId: c.keyId, key: await publisherKey(c.privatePem) };
   // Re-seal and shuffle even unchanged recipients so slots do not track a report.
@@ -179,4 +177,5 @@ export async function publish(
   }
   await intake("commit", { generation, observedAt, changes, entries: sealed });
   if (changes || scan.pending) await wake(generation);
+  return { awaiting: scan.awaiting };
 }

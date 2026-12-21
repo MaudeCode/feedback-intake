@@ -1,26 +1,44 @@
 # Private feedback milestones
 
-Run one scheduled, non-overlapping publisher job per app from the bridge image
-with the command `node publisher/main.ts` (from source, `node intake/publisher/main.ts`).
-It runs once and exits. Schedule it with fresh evidence before the previous
-snapshot expires, for example every ten minutes. A failure exits nonzero with
-a fixed diagnostic. Retry the job with current inputs. No background listener,
-registration API or local persistent volume is needed.
+Run one publisher service per app from the bridge image with the command
+`node publisher/main.ts` (from source, `node intake/publisher/main.ts`). It
+reconciles once at start and again on each signed trigger: build evidence,
+scan, commit and signal. Each service that changes the feed's inputs sends a
+trigger, so no schedule is needed.
+
+* `POST /v1/triggers/github` takes a repository webhook signed with
+  `X-Hub-Signature-256` (`push`, `release` and `workflow_run`; `ping` is
+  acknowledged without a run).
+* `POST /v1/triggers/kanvil` takes a Kanvil project-destination webhook signed
+  with `Kanvil-Signature` over `Kanvil-Timestamp`, within five minutes of that
+  timestamp.
+
+A verified trigger answers 202 before the run, since GitHub abandons a delivery
+after ten seconds and never redelivers on its own. A bad signature answers 401.
+Payloads are never read: every run rebuilds all inputs, so a replayed or
+reordered event cannot move the feed backwards. Runs never overlap. Triggers
+during a run share one queued rerun. A failed run logs a fixed diagnostic and
+retries itself with backoff from one minute to one hour. A run that finds
+follows still waiting for the bridge's inbox acknowledgement reruns on the
+same backoff until they are mapped. `GET /metrics`
+exposes only the last success and failure times and a failure count.
+No registration API or persistent volume is needed.
 
 ## Trust boundaries
 
-Enable following only on an app with an exact bridge inbox mapping. Give the job
-a separate service account and a read-only filesystem. Limit outbound HTTPS to
-the app's private intake publisher routes, the Kanvil feedback outcome route
-and the relay signal route. Keep all mounts out of the bridge, sanitizer and
+Enable following only on an app with an exact bridge inbox mapping. Give the
+service a separate service account and a read-only filesystem. Limit outbound
+HTTPS to the app's private intake publisher routes, the Kanvil feedback outcome
+route and the relay signal route. Expose only the GitHub trigger path
+publicly; GitHub payloads are public repository data. Keep the Kanvil trigger
+and metrics private. Keep all mounts out of the bridge, sanitizer and
 relay workloads. Never grant the publisher general ticket access, bridge
 operator access, a deployment key, APNs credentials or subscription storage.
 Disable request and header capture, IP logging, tracing, debugging and crash
-dumps across the entire path. Monitor job exit status and aggregate freshness
-only. A request path at the restricted upstream contains a private report UUID.
+dumps across the entire path. Monitor the aggregate metrics only. A request path at the restricted upstream contains a private report UUID.
 
-Mount two read-only JSON files and set the following environment variables to
-their paths. Replace files atomically between runs.
+Mount a read-only JSON file and set `PUBLISHER_CONFIG` to its path. Restart
+the service to apply a change.
 
 * `PUBLISHER_CONFIG` (16 KiB maximum) follows [Config](../intake/publisher/worker.ts).
   Supply `appSlug`, the pinned inbox project UUID `inboxId`, and bare HTTPS
@@ -30,8 +48,10 @@ their paths. Replace files atomically between runs.
   `feedbackToken` is the dedicated feedback-only reader key pinned to the
   inbox and destination. `privatePem` is the active P-256 publisher key and
   `keyId` is its public pin name. `topic` and `signalKey` follow the
-  [relay protocol](background-updates.md).
-* `PUBLISHER_EVIDENCE` (8 MiB maximum) follows [Evidence](../intake/publisher/milestones.ts).
+  [relay protocol](background-updates.md). `githubSecret` and `kanvilSecret`
+  (at least 32 characters each) are the two webhook secrets. `evidence` is the
+  HTTPS or `127.0.0.1` URL the service POSTs to for each run's evidence.
+* The evidence response (8 MiB maximum) follows [Evidence](../intake/publisher/milestones.ts).
   The trusted release evidence producer supplies the complete `main`,
   `consistent` and `changes` output of Xenon's `node scripts/distribution.mjs fixes`
   on fresh origin/main and reconciled releases. Bind this snapshot to `appSlug`
@@ -49,8 +69,9 @@ needs a unique present merge. Each channel also needs one active verified
 build, a publication date, version, build number, SHA and matching hosted
 anchor. Reopening, reassignment, reverts and withdrawn builds supersede the
 previous observation. An older lifecycle revision, transient error or stale
-evidence aborts the batch. Access loss clears current claims on reconciliation.
-The public feed fails closed when the last snapshot expires.
+evidence aborts the batch. Access loss clears current claims on reconciliation;
+withdrawal and access loss reach the publisher as Kanvil triggers. An entry
+stays valid until its receipt expires or a newer generation replaces it.
 
 ## Snapshot and retention
 
@@ -77,8 +98,7 @@ one padded envelope. No target or build SHA enters the history. Revocation
 deletes the row and expiry excludes it immediately at origin. The ordinary
 receipt sweep removes expired rows. No old snapshot archive exists.
 Cached ciphertext can survive removal for the cache lifetime and copies
-already downloaded cannot be recalled. Ciphertexts expire at the earlier of
-receipt expiry and one hour after evidence verification. Audience size,
+already downloaded cannot be recalled. Ciphertexts expire with their receipt. Audience size,
 update timing and network addresses can still reveal activity.
 
 Call `feedbackFeed()` once and reuse its result with each local
@@ -99,6 +119,6 @@ The [synthetic fixture](../intake/tests/feed-v1.json) contains disposable keys
 and a third-generation snapshot after a same-version beta rebuild.
 
 Distribute the next pin before rotating the key and key ID together. Retain
-the old pin through snapshot expiry. Never rewind the generation counter.
-Stop the job and remove its publisher token to disable writes. Disable
+the old pin until every receipt sealed under it has expired or been resealed. Never rewind the generation counter.
+Stop the service and remove its publisher token to disable writes. Disable
 following to stop origin reads and new enrollment. Keep revocation available.

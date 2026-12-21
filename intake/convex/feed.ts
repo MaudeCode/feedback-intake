@@ -15,6 +15,8 @@ const snapshot = v.object({
   generation: v.number(),
   pending: v.boolean(),
   observedAt: v.number(),
+  // Follows the bridge has not yet mapped to an inbox; the publisher re-runs until they are.
+  awaiting: v.number(),
   receipts: v.array(
     v.object({
       ...identity,
@@ -35,6 +37,7 @@ export const scan = internalQuery({
       generation: head?.generation ?? 0,
       pending: head?.pending ?? false,
       observedAt: head?.observedAt ?? 0,
+      awaiting: rows.filter((r) => !r.inbox).length,
       receipts: rows.flatMap(({ publicKey, inbox, expiresAt, publication: p }) =>
         inbox
           ? [
@@ -71,7 +74,6 @@ export const commit = internalMutation({
       !Number.isSafeInteger(observedAt) ||
       observedAt < (head?.observedAt ?? 0) ||
       observedAt > now ||
-      observedAt <= now - 3600000 ||
       !entries.length ||
       entries.length > capacity
     )
@@ -91,7 +93,7 @@ export const commit = internalMutation({
         state.length > 2000 ||
         !Number.isSafeInteger(validUntil) ||
         validUntil <= now ||
-        validUntil > Math.min(expiresAt, observedAt + 3600000) ||
+        validUntil > expiresAt ||
         !/^[A-Za-z0-9_-]{1,32}$/u.test(e.keyId) ||
         !/^[A-Za-z0-9+/]{87}=$/u.test(e.enc) ||
         !/^[A-Za-z0-9+/]{4096}$/u.test(e.ciphertext)
