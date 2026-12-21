@@ -168,8 +168,8 @@ public struct FeedbackClient: Sendable {
                 let status: FeedbackFollowStatus
                 switch following {
                 case nil: status = .withoutFollow
-                case false: status = .unsupported
-                case true: status = accepted.follow ?? .unsupported
+                case .some(let supported):
+                    status = supported ? (accepted.follow ?? .unsupported) : .unsupported
                 }
                 return .confirmed(FeedbackConfirmation(reportId: accepted.reportId, droppedAttachments: dropped, follow: status))
             } catch FeedbackRefusal.conflict {
