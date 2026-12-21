@@ -187,6 +187,9 @@ importers:
 
   bridge:
     dependencies:
+      '@hpke/core':
+        specifier: 1.10.1
+        version: 1.10.1
       convex:
         specifier: 1.51.0
         version: 1.51.0

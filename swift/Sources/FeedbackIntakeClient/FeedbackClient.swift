@@ -73,6 +73,22 @@ public struct FeedbackClient: Sendable {
     }
 
     public static let defaultTransport: Transport = { request in
+        if request.httpMethod == "GET" {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            let session = URLSession(configuration: configuration, delegate: FeedbackRedirectPolicy(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < FeedbackFeed.pageLimit else { throw FeedbackRefusal.invalid }
+                data.append(byte)
+            }
+            return (data, http)
+        }
         let (data, response) = try await URLSession.shared.data(for: request, delegate: FeedbackRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

@@ -82,3 +82,5 @@ at publication. Discard work on deletion, expiry or a concurrent revision change
 [The synthetic v1 vector](intake/tests/update-v1.json) is reproduced by the server
 test and opened by the Swift test. Its deterministic test keys must never be used
 for real reports.
+
+See [Private feedback milestones](docs/feedback-feed.md) for publication, anonymous reads, rotation and retention.

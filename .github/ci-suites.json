@@ -36,6 +36,8 @@
     { "paths": ["tools/build-image.sh"], "suites": ["bridge", "relay"] },
     { "paths": ["relay/**"], "suites": ["relay"] },
     { "paths": ["bridge/**"], "suites": ["bridge"] },
+    { "paths": ["intake/publisher/**", "intake/convex/lib/updates.ts"], "suites": ["bridge", "intake"] },
+    { "paths": ["intake/tests/feed-v1.json"], "suites": ["intake", "swift"] },
     { "paths": ["intake/**"], "suites": ["intake"] },
     { "paths": ["Package.swift", "swift/**"], "suites": ["swift"] },
     {

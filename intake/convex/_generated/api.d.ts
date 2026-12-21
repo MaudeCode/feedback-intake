@@ -11,6 +11,7 @@
 import type * as attest from "../attest.js";
 import type * as cleanup from "../cleanup.js";
 import type * as crons from "../crons.js";
+import type * as feed from "../feed.js";
 import type * as feedback from "../feedback.js";
 import type * as http from "../http.js";
 import type * as lib_appAttest from "../lib/appAttest.js";
@@ -20,6 +21,7 @@ import type * as lib_apps from "../lib/apps.js";
 import type * as lib_budget from "../lib/budget.js";
 import type * as lib_crypto from "../lib/crypto.js";
 import type * as lib_der from "../lib/der.js";
+import type * as lib_feed from "../lib/feed.js";
 import type * as lib_feedback from "../lib/feedback.js";
 import type * as lib_testflight from "../lib/testflight.js";
 import type * as lib_updates from "../lib/updates.js";
@@ -32,6 +34,7 @@ declare const fullApi: ApiFromModules<{
   attest: typeof attest;
   cleanup: typeof cleanup;
   crons: typeof crons;
+  feed: typeof feed;
   feedback: typeof feedback;
   http: typeof http;
   "lib/appAttest": typeof lib_appAttest;
@@ -41,6 +44,7 @@ declare const fullApi: ApiFromModules<{
   "lib/budget": typeof lib_budget;
   "lib/crypto": typeof lib_crypto;
   "lib/der": typeof lib_der;
+  "lib/feed": typeof lib_feed;
   "lib/feedback": typeof lib_feedback;
   "lib/testflight": typeof lib_testflight;
   "lib/updates": typeof lib_updates;

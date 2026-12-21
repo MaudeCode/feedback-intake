@@ -10,7 +10,14 @@ import {
 } from "./lib/apps";
 import { verifyAssertion, verifyAttestation } from "./lib/appAttest";
 import { appAttestRoot } from "./lib/appAttestRoot";
-import { base64ToBytes, bytesToBase64Url, randomToken, sha256, sha256Hex } from "./lib/crypto";
+import {
+  base64ToBytes,
+  bytesToBase64Url,
+  randomToken,
+  sha256,
+  sha256Hex,
+  timingSafeEqual,
+} from "./lib/crypto";
 import {
   matchesAttachmentType,
   maximumDiagnosticReportBytes,
@@ -787,6 +794,57 @@ http.route({
     }
 
     return json(404, { error: "not_found" });
+  }),
+});
+
+http.route({
+  pathPrefix: "/v1/apps/",
+  method: "GET",
+  handler: httpAction(async (ctx, request) => {
+    const url = new URL(request.url);
+    const match = /^\/v1\/apps\/([a-z0-9_-]+)\/updates(?:\/([1-9]\d{0,9})-([1-7]))?$/u.exec(
+      url.pathname,
+    );
+    if (!match || !resolveApp(match[1])?.allowFollowing) return json(404, {});
+    if (url.search || request.headers.has("cookie") || request.headers.has("authorization"))
+      return json(400, {});
+    const page = await ctx.runQuery(internal.feed.page, {
+      appSlug: match[1],
+      page: Number(match[3] ?? 0),
+      ...(match[2] && { generation: Number(match[2]) }),
+    });
+    return page
+      ? json(200, page, { "cache-control": "public, max-age=60, must-revalidate" })
+      : json(409, {});
+  }),
+});
+
+http.route({
+  pathPrefix: "/v1/publisher/",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    const [, , appSlug, operation] = pathParts(request);
+    if (!resolveApp(appSlug)?.allowFollowing) return json(404, {});
+    const expected = process.env["FEEDBACK_PUBLISHER_" + appSlug.toUpperCase()];
+    const token = bearer(request);
+    if (!expected || !token || !timingSafeEqual(await sha256Hex(token), expected))
+      return json(401, {});
+    const headers = { "cache-control": "no-store" };
+    if (operation === "scan")
+      return json(200, await ctx.runQuery(internal.feed.scan, { appSlug }), headers);
+    if (operation !== "commit" && operation !== "signalled") return json(404, {});
+    const bytes = await readBounded(request, 960 * 1024);
+    if (!bytes) return json(413, {});
+    try {
+      const body = JSON.parse(new TextDecoder().decode(bytes));
+      if (operation === "signalled") {
+        await ctx.runMutation(internal.feed.signalled, { appSlug, generation: body.generation });
+      } else if (!(await ctx.runMutation(internal.feed.commit, { ...body, appSlug })))
+        return json(409, {});
+      return json(200, {}, headers);
+    } catch {
+      return json(400, {});
+    }
   }),
 });
 

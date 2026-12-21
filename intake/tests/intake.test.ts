@@ -1,4 +1,14 @@
-import { createECDH, createHash, randomBytes, randomUUID } from "node:crypto";
+import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
+import { publish } from "../publisher/worker";
+import type { Evidence, Outcome } from "../publisher/milestones";
+import {
+  generateKeyPairSync,
+  createHmac,
+  createECDH,
+  createHash,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -639,6 +649,7 @@ function followRequest() {
   const secret = randomBytes(32).toString("base64url");
   return {
     secret,
+    key: pair,
     follow: {
       version: 1,
       issuedAt: now,
@@ -682,6 +693,306 @@ describe("private receipt", () => {
       });
     return { backend, submit, rows, ack, revoke };
   }
+
+  async function publisherSetup(count = 1) {
+    const { backend, submit, ack, revoke } = await setup();
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const config = {
+      appSlug: "xenon",
+      inboxId: randomUUID(),
+      intake: "https://intake.example",
+      kanvil: "https://tracker.example",
+      publisherToken: "publisher",
+      feedbackToken: "reader",
+      relay: "https://wake.example",
+      topic: "app.example",
+      signalKey: "ab".repeat(32),
+      keyId: "first",
+      privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    vi.stubEnv(
+      "FEEDBACK_PUBLISHER_XENON",
+      createHash("sha256").update(config.publisherToken).digest("hex"),
+    );
+    const devices = [];
+    const targetId = randomUUID();
+    const outcomes = new Map<string, Outcome>();
+    let sendReport = submit;
+    for (let i = 0; i < count; i++) {
+      if (i && i % 10 === 0)
+        sendReport = (await registerDevice(backend, "xenon", xenonAppleId)).submit;
+      const device = followRequest();
+      const ticketId = randomUUID();
+      const { reportId } = await (await sendReport(makeReport({ follow: device.follow }))).json();
+      expect((await ack(reportId, { ticketId, kanvilProjectId: config.inboxId })).status).toBe(200);
+      devices.push(device);
+      outcomes.set(ticketId, {
+        reportId: ticketId,
+        revision: 1,
+        disposition: i ? "confirmed_duplicate" : "promoted",
+        targetId,
+        progress: "done",
+      });
+    }
+    const commit = "b".repeat(40),
+      anchor = "note-" + "1".repeat(32);
+    const build = {
+      channel: "testflight" as const,
+      version: "1.2.0",
+      number: "42",
+      sha: "c".repeat(40),
+      available: true,
+      publishedAt: new Date(now - 1000).toISOString(),
+      anchors: [anchor],
+      hostedAnchors: [anchor],
+    };
+    const evidence: Evidence = {
+      appSlug: "xenon",
+      observedAt: now,
+      main: build.sha,
+      consistent: true,
+      links: [{ targetId, commit, pr: 2, anchor }],
+      changes: [{ commit, pr: 2, state: "present", anchors: [anchor], builds: [build] }],
+    };
+    const signals: unknown[] = [];
+    const control = { failure: 0, relay: 202, beforeCommit: async () => {} };
+    const send: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const token = new Headers(init?.headers).get("authorization");
+      if (url.origin === config.intake) {
+        if (url.pathname.endsWith("/commit")) await control.beforeCommit();
+        return backend.fetch(url.pathname, init);
+      }
+      if (url.origin === config.relay) {
+        const body = JSON.parse(String(init?.body));
+        const mac = createHmac("sha256", Buffer.from(config.signalKey, "hex"))
+          .update(["v1", config.topic, body.generation].join("\n"))
+          .digest("hex");
+        if (url.pathname !== "/v1/signal" || token !== "Bearer " + mac)
+          return new Response(null, { status: 401 });
+        signals.push(body);
+        return new Response(null, { status: control.relay });
+      }
+      const id = url.pathname.split("/").at(-2)!;
+      if (
+        url.href !==
+          config.kanvil +
+            "/api/v1/projects/" +
+            config.inboxId +
+            "/tickets/" +
+            id +
+            "/feedback-outcome" ||
+        token !== "Bearer reader"
+      )
+        throw new Error("Unexpected request");
+      if (control.failure || !outcomes.has(id))
+        return new Response(null, { status: control.failure || 404 });
+      return Response.json(outcomes.get(id));
+    };
+    const run = () => publish(config, evidence, Date.now(), send);
+    const page = async () => (await backend.fetch(root + "/updates")).json();
+    const key = publicKey.export({ format: "jwk" });
+    const pin = Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(key.x!, "base64url"),
+      Buffer.from(key.y!, "base64url"),
+    ]).toString("base64");
+    return {
+      run,
+      page,
+      devices,
+      signals,
+      control,
+      config,
+      evidence,
+      build,
+      outcomes,
+      revoke,
+      pin,
+      backend,
+    };
+  }
+
+  it("publishes the same private history to two devices after a missed beta rebuild", async () => {
+    const { run, page, signals, evidence, build, devices, pin } = await publisherSetup(2);
+    await run();
+    build.number = "43";
+    await run();
+    evidence.changes[0].builds.push({ ...build, channel: "store" });
+    await run();
+    const snapshot = await page();
+    expect(snapshot).toEqual(await page());
+    expect(snapshot.generation).toBe(3);
+    expect(snapshot.envelopes).toHaveLength(2);
+    expect(signals).toEqual([1, 2, 3].map((generation) => ({ app: "app.example", generation })));
+    for (const envelope of snapshot.envelopes) {
+      expect(Object.keys(envelope).sort()).toEqual(["ciphertext", "enc", "keyId", "version"]);
+      expect(envelope.ciphertext).toHaveLength(4096);
+    }
+
+    const suite = new CipherSuite({
+      kem: new DhkemP256HkdfSha256(),
+      kdf: new HkdfSha256(),
+      aead: new Aes256Gcm(),
+    });
+    for (const { key } of devices) {
+      const recipientKey = await suite.kem.deserializePrivateKey(
+        Buffer.from(key.getPrivateKey().toString("hex").padStart(64, "0"), "hex"),
+      );
+      const senderPublicKey = await suite.kem.deserializePublicKey(Buffer.from(pin, "base64"));
+      const matches = await Promise.allSettled(
+        snapshot.envelopes.map((item: { enc: string; ciphertext: string }) =>
+          suite.open(
+            {
+              recipientKey,
+              senderPublicKey,
+              info: Buffer.from("feedback-update/v1\nxenon\nfirst"),
+              enc: Buffer.from(item.enc, "base64"),
+            },
+            Buffer.from(item.ciphertext, "base64"),
+          ),
+        ),
+      );
+      const opened = matches.flatMap((m) =>
+        m.status === "fulfilled"
+          ? [JSON.parse(Buffer.from(m.value as ArrayBuffer).toString())]
+          : [],
+      );
+      expect(opened).toHaveLength(1);
+      expect(opened[0].revision).toBe(3);
+      const payload = JSON.parse(Buffer.from(opened[0].payload, "base64").toString());
+      expect(payload.events).toMatchObject([
+        { stage: "accepted" },
+        { channels: [{ build: "42" }] },
+        { channels: [{ build: "43" }] },
+        {
+          stage: "available",
+          channels: [
+            { channel: "testflight", build: "43" },
+            { channel: "store", build: "43" },
+          ],
+        },
+      ]);
+    }
+  });
+
+  it("binds continuation pages to a generation across publisher rotation", async () => {
+    const { run, page, config, backend, signals } = await publisherSetup(17);
+    await run();
+    const first = await page();
+    expect(first.envelopes).toHaveLength(16);
+    expect(first.next).toBe("1-1");
+    const continuation = () => backend.fetch(root + "/updates/" + first.next);
+    const last = await (await continuation()).json();
+    expect(last.next).toBeNull();
+    expect(last.envelopes).toHaveLength(1);
+    const replacement = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    config.keyId = "next";
+    config.privatePem = replacement.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await run();
+    expect((await continuation()).status).toBe(409);
+    expect((await page()).envelopes[0].keyId).toBe("next");
+    expect(signals).toHaveLength(1);
+  });
+
+  it("retries a lost wake without publishing twice or advancing on a failed read", async () => {
+    const { run, control, signals, page } = await publisherSetup();
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    const first = await page();
+    control.relay = 409;
+    await run();
+    await run();
+    control.failure = 503;
+    await expect(run()).rejects.toThrow("Lifecycle unavailable");
+    expect(await page()).toEqual(first);
+    expect(signals).toEqual(Array(2).fill({ app: "app.example", generation: 1 }));
+  });
+
+  it("drops revoked and expired envelopes even when revocation races publication", async () => {
+    const { run, devices, control, page, revoke, build } = await publisherSetup(2);
+    await run();
+    expect((await page()).envelopes).toHaveLength(2);
+    control.beforeCommit = async () => {
+      await revoke(devices[0].secret);
+    };
+    build.available = false;
+    await expect(run()).rejects.toThrow("Intake unavailable");
+    expect((await page()).envelopes).toHaveLength(1);
+    vi.setSystemTime(now + 3600000);
+    expect((await page()).envelopes).toEqual([]);
+  });
+
+  it("publishes newer corrections for reopening, reversion, reassignment and access loss", async () => {
+    const { run, backend, outcomes, evidence, build, control } = await publisherSetup();
+    const outcome = [...outcomes.values()][0];
+    async function check(generation: number, stage: string) {
+      await run();
+      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon" });
+      expect(scan.generation).toBe(generation);
+      expect(JSON.parse(scan.receipts[0].state!).events.at(-1).stage).toBe(stage);
+    }
+    await check(1, "available");
+    build.available = false;
+    await check(2, "fixReady");
+    evidence.changes[0].state = "removed";
+    await check(3, "ticketCreated");
+    outcome.progress = "in_progress";
+    outcome.revision++;
+    await check(4, "inProgress");
+    evidence.changes[0].state = "present";
+    outcome.targetId = randomUUID();
+    outcome.disposition = "confirmed_duplicate";
+    outcome.progress = "done";
+    outcome.revision++;
+    await check(5, "confirmedExisting");
+    outcome.revision--;
+    await expect(run()).rejects.toThrow("Invalid lifecycle revision");
+    outcomes.set(outcome.reportId, {
+      reportId: outcome.reportId,
+      revision: 4,
+      disposition: "closed",
+      reason: "cannot_reproduce",
+    });
+    await check(6, "closedWithoutFix");
+    control.failure = 403;
+    await check(7, "accepted");
+  });
+
+  it("suppresses ambiguous release and merge claims", async () => {
+    const { run, evidence, backend } = await publisherSetup();
+    const change = evidence.changes[0];
+    change.builds.push({ ...change.builds[0], number: "43" });
+    await run();
+    const latest = async () =>
+      JSON.parse(
+        (await backend.query(internal.feed.scan, { appSlug: "xenon" })).receipts[0].state!,
+      ).events.at(-1);
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+    evidence.links.push({ ...evidence.links[0], pr: 3 });
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+  });
+
+  it("serves one anonymous snapshot and refuses the bridge credential for publication", async () => {
+    const { backend } = await setup();
+    const path = root + "/updates";
+    const page = await backend.fetch(path);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")).toContain("public, max-age=60");
+    expect(await page.json()).toEqual({ generation: 0, envelopes: [], next: null });
+    for (const headers of [{ cookie: "a=b" }, { authorization: "Bearer secret" }] as HeadersInit[])
+      expect((await backend.fetch(path, { headers })).status).toBe(400);
+    expect((await backend.fetch(path + "?id=1")).status).toBe(400);
+    const scan = (token: string) =>
+      backend.fetch("/v1/publisher/xenon/scan", {
+        method: "POST",
+        headers: { authorization: "Bearer " + token },
+      });
+    vi.stubEnv("FEEDBACK_PUBLISHER_XENON", createHash("sha256").update("publisher").digest("hex"));
+    expect((await scan(operatorToken)).status).toBe(401);
+    expect((await scan("publisher")).status).toBe(200);
+  });
 
   it("binds the receipt to the attested report and exact inbox across cleanup", async () => {
     const { backend, submit, rows, ack } = await setup();

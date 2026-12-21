@@ -6,7 +6,7 @@ ref=$1
 output=$2
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
-"$here/../tools/build-image.sh" "$here" "$ref" "$output" "$@"
+"$here/../tools/build-image.sh" "$here" "$ref" "$output" --build-context "intake=$here/../intake" "$@"
 network=""
 sanitizer=""
 cleanup() {
@@ -23,6 +23,13 @@ if [[ "$status" != 2 || "$log" != *"missing KANVIL_URL"* ]]; then
 fi
 
 token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+# The isolated publisher must load the shared receipt library and fail closed without configuration.
+status=0
+log=$(run --network none "$ref" node publisher/main.ts 2>&1) || status=$?
+if [[ "$status" != 1 || "$log" != "Feedback reconciliation failed" ]]; then
+  echo "the unconfigured publisher did not fail closed" >&2
+  exit 1
+fi
 network=$(docker network create --internal "bridge-smoke-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')")
 sanitizer=$(docker run --detach --platform linux/amd64 --network "$network" --read-only --tmpfs /tmp:size=256m \
   --env SANITIZER_TOKEN="$token" "$ref" node sanitizer.ts)
