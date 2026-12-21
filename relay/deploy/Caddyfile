@@ -1,0 +1,59 @@
+# No access logs, no admin API, all logs discarded: requests carry device tokens and capabilities.
+{
+	admin off
+	log default {
+		output discard
+	}
+}
+
+(relay) {
+	request_body {
+		max_size 1KB
+	}
+	reverse_proxy 127.0.0.1:8080 {
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Proto
+		header_up -X-Forwarded-Host
+		header_up -Via
+		transport http {
+			max_conns_per_host 32
+		}
+	}
+}
+
+# Public: device subscription paths only. {uri} is the raw request URI, so queries, case and encoding variants never match.
+{$RELAY_HOST} {
+	@client expression `{method} == "POST" && {uri} in ["/v1/register", "/v1/refresh", "/v1/unsubscribe"]`
+	handle @client {
+		import relay
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Tailnet only: publisher signal. Certificate from Caddy's local CA, trusted by the publisher's ca.crt.
+https://{$SIGNAL_HOST}:9443 {
+	bind {$TS_IP}
+	tls internal
+	@signal expression `{method} == "POST" && {uri} == "/v1/signal"`
+	handle @signal {
+		import relay
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Tailnet only: aggregate counters for the collector.
+https://{$SIGNAL_HOST}:10443 {
+	bind {$TS_IP}
+	tls internal
+	@metrics expression `{method} == "GET" && {uri} == "/metrics"`
+	handle @metrics {
+		import relay
+	}
+	handle {
+		respond 404
+	}
+}
