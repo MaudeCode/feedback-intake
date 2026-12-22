@@ -1,4 +1,4 @@
-import { bucketPublication, envelope, publication } from "./lib/feed";
+import { bucketPublication, envelope } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
@@ -80,17 +80,18 @@ export default defineSchema({
   feedbackFeeds: defineTable({
     appSlug: v.string(),
     generation: v.number(),
-    // The v1 snapshot: its generation (absent: `generation`) and page count.
-    v1Generation: v.optional(v.number()),
-    pages: v.number(),
     // Bucket depth readers fetch at; set by the first commit at a new depth.
     depth: v.optional(v.number()),
-    pending: v.boolean(),
-    // Buckets the pending wake names; absent while pending means every device (v1 signal).
-    wake: v.optional(v.array(v.string())),
+    // Every bucket alert at or below this generation has reached the relay.
+    signalled: v.optional(v.number()),
     observedAt: v.number(),
     // Kanvil's opaque feedback-outcomes cursor, saved after a run's commits.
     outcomeCursor: v.optional(v.string()),
+    // Retired whole-feed fields: optional only so rows written before FBK-21 still validate.
+    v1Generation: v.optional(v.any()),
+    pages: v.optional(v.any()),
+    pending: v.optional(v.any()),
+    wake: v.optional(v.any()),
   }).index("by_app", ["appSlug"]),
 
   // Dummy envelopes padding each bucket page to `slots`, replaced on every bucket commit.
@@ -99,11 +100,14 @@ export default defineSchema({
     depth: v.number(),
     prefix: v.string(),
     generation: v.number(),
+    // The generation of the last commit whose changes alert this bucket's devices.
+    alerted: v.optional(v.number()),
     dummies: v.array(envelope),
   }).index("by_bucket", ["appSlug", "depth", "prefix"]),
 
   feedbackFollows: defineTable({
-    publication: v.optional(publication),
+    // Retired whole-feed entry: optional only so rows written before FBK-21 still validate.
+    publication: v.optional(v.any()),
     bucketPublication: v.optional(bucketPublication),
     appSlug: v.string(),
     requestId: v.string(),
@@ -116,7 +120,6 @@ export default defineSchema({
     // `bucketKey(publicKey)`; optional only until the cleanup cron backfills older rows.
     bucket: v.optional(v.number()),
   })
-    .index("by_app_expiry", ["appSlug", "expiresAt"])
     .index("by_app_bucket", ["appSlug", "bucket"])
     .index("by_request", ["appSlug", "requestId"])
     .index("by_verifier", ["appSlug", "verifier"])

@@ -663,8 +663,12 @@ function followRequest() {
 
 describe("private receipt", () => {
   const root = "/v1/apps/xenon";
-  // At depth 0 a v2 wake names the one bucket, "", which every v1 device follows.
-  const wakeAll = (generation: number) => ({ app: "app.example", generation, prefixes: [""] });
+  // A run's first signal is its generation × 32768; at depth 0 it names the one bucket, "".
+  const wakeAll = (generation: number) => ({
+    app: "app.example",
+    generation: generation * 32768,
+    prefixes: [""],
+  });
   const day = 86_400_000;
   const inbox = { ticketId: "ticket-1", kanvilProjectId: "project-1" };
 
@@ -772,9 +776,7 @@ describe("private receipt", () => {
       }
       if (url.origin === config.relay) {
         const body = JSON.parse(String(init?.body));
-        const signed = body.prefixes
-          ? ["v2", config.topic, body.generation, ...body.prefixes]
-          : ["v1", config.topic, body.generation];
+        const signed = ["v2", config.topic, body.generation, ...body.prefixes];
         const mac = createHmac("sha256", Buffer.from(config.signalKey, "hex"))
           .update(signed.join("\n"))
           .digest("hex");
@@ -814,7 +816,13 @@ describe("private receipt", () => {
       return Response.json(outcomes.get(id));
     };
     const run = () => publish(config, evidence, Date.now(), send);
-    const page = async () => (await backend.fetch(root + "/updates")).json();
+    // The depth-0 bucket page; `sealed` counts the envelopes it serves for live receipts.
+    const page = async () => (await backend.fetch(root + "/buckets/p")).json();
+    const sealed = async () => {
+      const follows = await backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+      const encs = new Set(follows.map((f) => f.bucketPublication?.envelope.enc));
+      return (await page()).envelopes.filter((e: { enc: string }) => encs.has(e.enc)).length;
+    };
     const key = publicKey.export({ format: "jwk" });
     const pin = Buffer.concat([
       Buffer.from([4]),
@@ -824,6 +832,7 @@ describe("private receipt", () => {
     return {
       run,
       page,
+      sealed,
       devices,
       signals,
       control,
@@ -844,7 +853,7 @@ describe("private receipt", () => {
     const { run, outcomes, reads, control, backend, cursors } = await publisherSetup(3);
     const ids = [...outcomes.keys()];
     const cursor = async () =>
-      (await backend.query(internal.feed.scan, { appSlug: "xenon" })).cursor;
+      (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).cursor;
     const pass = async () => {
       reads.length = 0;
       await run();
@@ -890,10 +899,9 @@ describe("private receipt", () => {
     await run();
     const snapshot = await page();
     expect(snapshot).toEqual(await page());
-    // Each run commits the depth-0 bucket, then the v1 snapshot.
-    expect(snapshot.generation).toBe(6);
-    expect(snapshot.envelopes).toHaveLength(2);
-    expect(signals).toEqual([2, 4, 6].map(wakeAll));
+    // Each run commits the depth-0 bucket: two sealed entries and 62 dummies.
+    expect(snapshot.envelopes).toHaveLength(64);
+    expect(signals).toEqual([1, 2, 3].map(wakeAll));
     for (const envelope of snapshot.envelopes) {
       expect(Object.keys(envelope).sort()).toEqual(["ciphertext", "enc", "keyId", "version"]);
       expect(envelope.ciphertext).toHaveLength(4096);
@@ -928,7 +936,7 @@ describe("private receipt", () => {
           : [],
       );
       expect(opened).toHaveLength(1);
-      expect(opened[0].revision).toBe(6);
+      expect(opened[0].revision).toBe(3);
       const payload = JSON.parse(Buffer.from(opened[0].payload, "base64").toString());
       expect(payload.events).toMatchObject([
         { stage: "accepted" },
@@ -945,27 +953,20 @@ describe("private receipt", () => {
     }
   });
 
-  it("binds continuation pages to a generation across publisher rotation", async () => {
-    const { run, page, config, backend, signals } = await publisherSetup(17);
+  it("reseals every slot under a rotated publisher key without waking devices", async () => {
+    const { run, page, config, signals } = await publisherSetup(17);
     await run();
-    const first = await page();
-    expect(first.envelopes).toHaveLength(16);
-    expect(first.next).toBe("2-1");
-    const continuation = () => backend.fetch(root + "/updates/" + first.next);
-    const last = await (await continuation()).json();
-    expect(last.next).toBeNull();
-    expect(last.envelopes).toHaveLength(1);
     const replacement = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     config.keyId = "next";
     config.privatePem = replacement.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     await run();
-    expect((await continuation()).status).toBe(409);
-    expect((await page()).envelopes[0].keyId).toBe("next");
+    const { envelopes } = await page();
+    expect(new Set(envelopes.map((e: { keyId: string }) => e.keyId))).toEqual(new Set(["next"]));
     expect(signals).toHaveLength(1);
   });
 
   it("retries a lost wake without publishing twice or advancing on a failed read", async () => {
-    const { run, control, signals, page, backend } = await publisherSetup();
+    const { run, control, signals, page } = await publisherSetup();
     control.relay = 503;
     await expect(run()).rejects.toThrow("Relay unavailable");
     const first = await page();
@@ -975,16 +976,43 @@ describe("private receipt", () => {
     control.failure = 503;
     await expect(run()).rejects.toThrow("Lifecycle unavailable");
     expect(await page()).toEqual(first);
-    expect(signals).toEqual(Array(2).fill(wakeAll(2)));
-    // A wake left pending before buckets names none, so it goes to every device as v1.
-    await backend.run(async (ctx) => {
-      const head = (await ctx.db.query("feedbackFeeds").first())!;
-      await ctx.db.patch(head._id, { pending: true, wake: undefined });
-    });
-    control.failure = 0;
-    await run();
-    expect(signals.at(-1)).toEqual({ app: "app.example", generation: 2 });
+    expect(signals).toEqual(Array(2).fill(wakeAll(1)));
   });
+
+  it("splits a wake past 512 buckets into signals a retry repeats, never one for all", async () => {
+    const { run, backend, signals, control } = await publisherSetup(0);
+    // A head written before FBK-21, already at depth 10: 1024 buckets, 513 of them alerting.
+    await backend.run((ctx) =>
+      ctx.db.insert("feedbackFeeds", {
+        appSlug: "xenon",
+        generation: 0,
+        observedAt: 0,
+        depth: 10,
+        pages: 1,
+        pending: false,
+      }),
+    );
+    const dummies = [];
+    for (let i = 0; i < 64; i++) dummies.push(await dummyFeedbackUpdate("first"));
+    const buckets = Array.from({ length: 1024 }, (_, i) => i.toString(2).padStart(10, "0"));
+    for (const [i, bucket] of buckets.entries()) {
+      const body = { generation: i + 1, observedAt: 0, changes: i < 513, bucket, dummies };
+      expect(
+        await backend.mutation(internal.feed.commit, { appSlug: "xenon", ...body, entries: [] }),
+      ).toBe(true);
+    }
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    control.relay = 202;
+    await run();
+    const chunk = (i: number) => ({
+      app: "app.example",
+      generation: 1024 * 32768 + i,
+      prefixes: buckets.slice(512 * i, i ? 513 : 512),
+    });
+    expect(signals).toEqual([chunk(0), chunk(0), chunk(1)]);
+    // Seeding 1024 buckets through the commit mutation takes seconds, within the 30-second budget.
+  }, 20_000);
 
   it("wakes devices only when a report gains a milestone the app alerts on", async () => {
     const { run, backend, outcomes, signals, control, build } = await publisherSetup();
@@ -993,7 +1021,8 @@ describe("private receipt", () => {
       Object.assign(outcome, { targetId: undefined, progress: undefined, ...next }).revision++;
     const latest = async () =>
       JSON.parse(
-        (await backend.query(internal.feed.scan, { appSlug: "xenon" })).receipts[0].state!,
+        (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).receipts[0]
+          .state!,
       ).events.at(-1);
     build.available = false;
     await run();
@@ -1024,26 +1053,29 @@ describe("private receipt", () => {
       reason: "no_action",
       channels: [],
     });
-    expect((await backend.query(internal.feed.scan, { appSlug: "xenon" })).generation).toBe(18);
-    expect(signals).toEqual([6, 8, 10, 14, 16, 18].map(wakeAll));
+    expect(
+      (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).generation,
+    ).toBe(9);
+    expect(signals).toEqual([3, 4, 5, 7, 8, 9].map(wakeAll));
   });
 
   it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
-    const { run, devices, control, page, revoke, build, backend } = await publisherSetup(2);
+    const { run, devices, control, sealed, revoke, build, backend } = await publisherSetup(2);
     await run();
-    expect((await page()).envelopes).toHaveLength(2);
+    expect(await sealed()).toBe(2);
     control.beforeCommit = async () => {
       await revoke(devices[0].secret);
     };
     build.available = false;
     await expect(run()).rejects.toThrow("Intake unavailable");
-    expect((await page()).envelopes).toHaveLength(1);
-    const [{ expiresAt }] = (await backend.query(internal.feed.scan, { appSlug: "xenon" }))
-      .receipts;
+    expect(await sealed()).toBe(1);
+    const [{ expiresAt }] = (
+      await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })
+    ).receipts;
     vi.setSystemTime(expiresAt - 1);
-    expect((await page()).envelopes).toHaveLength(1);
+    expect(await sealed()).toBe(1);
     vi.setSystemTime(expiresAt);
-    expect((await page()).envelopes).toEqual([]);
+    expect(await sealed()).toBe(0);
   });
 
   it("publishes newer corrections for reopening, reversion, reassignment and access loss", async () => {
@@ -1051,8 +1083,8 @@ describe("private receipt", () => {
     const outcome = [...outcomes.values()][0];
     async function check(generation: number, stage: string) {
       await run();
-      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon" });
-      expect(scan.generation).toBe(2 * generation);
+      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+      expect(scan.generation).toBe(generation);
       expect(JSON.parse(scan.receipts[0].state!).events.at(-1).stage).toBe(stage);
     }
     await check(1, "available");
@@ -1089,7 +1121,8 @@ describe("private receipt", () => {
     await run();
     const latest = async () =>
       JSON.parse(
-        (await backend.query(internal.feed.scan, { appSlug: "xenon" })).receipts[0].state!,
+        (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).receipts[0]
+          .state!,
       ).events.at(-1);
     expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
     evidence.links.push({ ...evidence.links[0], pr: 3 });
@@ -1105,11 +1138,11 @@ describe("private receipt", () => {
       .padStart(8, "0")
       .slice(0, depth);
 
-  it("past 128 receipts reseals and wakes only the bucket whose report changed", async () => {
+  it("reseals and wakes only the bucket whose report changed", async () => {
     const { run, backend, devices, outcomes, signals, control } = await publisherSetup(140);
     const buckets = ["000", "001", "010", "011", "100", "101", "110", "111"];
     await run();
-    expect(signals).toEqual([{ app: "app.example", generation: 8, prefixes: buckets }]);
+    expect(signals).toEqual([{ app: "app.example", generation: 8 * 32768, prefixes: buckets }]);
     const read = (bucket: string, headers?: HeadersInit) =>
       backend.fetch(root + "/buckets/p" + bucket, { headers });
     const etags = new Map<string, string>();
@@ -1118,8 +1151,6 @@ describe("private receipt", () => {
       expect((await response.json()).envelopes).toHaveLength(64);
       etags.set(bucket, response.headers.get("etag")!);
     }
-    // The v1 snapshot stops at its cap.
-    expect((await (await backend.fetch(root + "/updates")).json()).generation).toBe(0);
 
     const home = bucketOf(devices[0].follow.publicKey, 3);
     const [outcome] = outcomes.values();
@@ -1128,7 +1159,7 @@ describe("private receipt", () => {
     await expect(run()).rejects.toThrow("Relay unavailable");
     control.relay = 202;
     await run();
-    const wake = { app: "app.example", generation: 9, prefixes: [home] };
+    const wake = { app: "app.example", generation: 9 * 32768, prefixes: [home] };
     expect(signals.slice(1)).toEqual([wake, wake]);
     for (const bucket of buckets)
       expect((await read(bucket, { "if-none-match": etags.get(bucket)! })).status).toBe(
@@ -1136,23 +1167,7 @@ describe("private receipt", () => {
       );
   });
 
-  it("keeps waking Xenon 1.8.0 through the bucket of a changed v1 receipt", async () => {
-    const { run, page, devices, outcomes, signals } = await publisherSetup(50);
-    await run();
-    const first = await page();
-    // Both buckets at depth 1, then the v1 snapshot.
-    expect(first.generation).toBe(3);
-    expect(signals).toEqual([{ app: "app.example", generation: 3, prefixes: ["0", "1"] }]);
-    const home = bucketOf(devices[0].follow.publicKey, 1);
-    const [outcome] = outcomes.values();
-    Object.assign(outcome, { progress: "in_progress" }).revision++;
-    await run();
-    expect((await page()).generation).toBe(5);
-    // Every v1 subscription follows "", above every bucket, so this wakes 1.8.0 devices too.
-    expect(signals[1]).toEqual({ app: "app.example", generation: 5, prefixes: [home] });
-  });
-
-  // Commits buckets the way the per-bucket publisher will, with real-shaped synthetic entries.
+  // Commits buckets the way the publisher does, with real-shaped synthetic entries.
   function bucketPublisher(backend: Awaited<ReturnType<typeof publisherSetup>>["backend"]) {
     const post = async (operation: string, body?: unknown) =>
       backend.fetch("/v1/publisher/xenon/" + operation, {
@@ -1175,31 +1190,18 @@ describe("private receipt", () => {
       const body = { generation, observedAt: Date.now(), changes: true, bucket, dummies, entries };
       return { scan, status: (await post("commit", body)).status };
     }
-    return { post, commit, real };
+    return { commit, real };
   }
 
-  it("keeps the v1 snapshot at its own generation across bucket commits", async () => {
-    const { run, page, backend } = await publisherSetup(17);
-    await run();
-    const first = await page();
-    const { commit } = bucketPublisher(backend);
-    expect((await commit("")).status).toBe(200);
-    // Xenon 1.8.0 accepts an entry only when its revision equals the page generation.
-    expect(await page()).toEqual(first);
-    expect((await backend.fetch(root + "/updates/" + first.next)).status).toBe(200);
-  });
-
-  it("pads each bucket to 64 slots and moves readers to a deeper bucket past the v1 cap", async () => {
+  it("pads each bucket to 64 slots and moves readers to a deeper bucket as receipts grow", async () => {
     expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
       0, 1, 3, 3,
     ]);
     const { backend, devices, revoke } = await publisherSetup(140);
-    const { post, commit, real } = bucketPublisher(backend);
+    const { commit, real } = bucketPublisher(backend);
     const read = (bucket: string, headers?: HeadersInit) =>
       backend.fetch(root + "/buckets/p" + bucket, { headers });
 
-    // The v1 whole feed stops at its cap.
-    expect((await post("scan")).status).toBe(400);
     expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 0 });
     const shallow = await commit("");
     expect([shallow.scan.depth, shallow.scan.receipts, shallow.status]).toEqual([3, [], 409]);
@@ -1224,12 +1226,6 @@ describe("private receipt", () => {
       served += mine.length;
     }
     expect(served).toBe(140);
-    // Bucket commits leave the v1 snapshot alone: still the empty generation 0.
-    expect(await (await backend.fetch(root + "/updates")).json()).toEqual({
-      generation: 0,
-      envelopes: [],
-      next: null,
-    });
 
     // A commit rewrites only its own bucket; a revoked receipt's slot becomes a dummy.
     const etag = (bucket: string) => pages.get(bucket)!.headers.get("etag")!;
@@ -1251,13 +1247,13 @@ describe("private receipt", () => {
     expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
   });
 
-  it("serves one anonymous snapshot and refuses the bridge credential for publication", async () => {
+  it("serves one anonymous depth and refuses the bridge credential for publication", async () => {
     const { backend } = await setup();
-    const path = root + "/updates";
+    const path = root + "/buckets";
     const page = await backend.fetch(path);
     expect(page.status).toBe(200);
     expect(page.headers.get("cache-control")).toContain("public, max-age=60");
-    expect(await page.json()).toEqual({ generation: 0, envelopes: [], next: null });
+    expect(await page.json()).toEqual({ depth: 0 });
     for (const headers of [{ cookie: "a=b" }, { authorization: "Bearer secret" }] as HeadersInit[])
       expect((await backend.fetch(path, { headers })).status).toBe(400);
     expect((await backend.fetch(path + "?id=1")).status).toBe(400);
@@ -1265,6 +1261,7 @@ describe("private receipt", () => {
       backend.fetch("/v1/publisher/xenon/scan", {
         method: "POST",
         headers: { authorization: "Bearer " + token },
+        body: JSON.stringify({ bucket: "" }),
       });
     vi.stubEnv("FEEDBACK_PUBLISHER_XENON", createHash("sha256").update("publisher").digest("hex"));
     expect((await scan(operatorToken)).status).toBe(401);

@@ -34,44 +34,6 @@ public struct FeedbackMilestone: Codable, Equatable, Sendable {
     }
 }
 
-/// Fetch once per refresh, then match against each local receipt without further requests.
-public struct FeedbackFeed: Sendable {
-    static let pageLimit = 72 * 1024
-    fileprivate let generation: UInt32
-    fileprivate let envelopes: [FeedbackUpdateReader.Envelope]
-}
-
-extension FeedbackClient {
-    public func feedbackFeed() async throws -> FeedbackFeed {
-        struct Page: Decodable {
-            let generation: UInt32
-            let envelopes: [FeedbackUpdateReader.Envelope]
-            let next: String?
-        }
-        let root = try feedPath("updates")
-        var path = root
-        var generation: UInt32?
-        var envelopes: [FeedbackUpdateReader.Envelope] = []
-        for index in 0..<8 {
-            guard let data = try await feedGet(path, limit: FeedbackFeed.pageLimit)?.data else {
-                throw FeedbackRefusal.unavailable
-            }
-            let page = try JSONDecoder().decode(Page.self, from: data)
-            guard generation == nil || generation == page.generation, page.envelopes.count <= 16 else {
-                throw FeedbackRefusal.invalid
-            }
-            generation = page.generation
-            envelopes.append(contentsOf: page.envelopes)
-            guard let next = page.next else {
-                return FeedbackFeed(generation: page.generation, envelopes: envelopes)
-            }
-            guard next == "\(page.generation)-\(index + 1)" else { throw FeedbackRefusal.invalid }
-            path = root + "/" + next
-        }
-        throw FeedbackRefusal.invalid
-    }
-}
-
 /// The current bucket depth and the buckets fetched for local readers. Keep it and pass it
 /// back as `previous` on the next refresh, so unchanged buckets revalidate with 304.
 public struct FeedbackBuckets: Sendable {
@@ -147,30 +109,18 @@ extension FeedbackUpdateReader {
         return String((0..<min(max(depth, 0), 24)).map { digest[$0 / 8] & (0x80 >> ($0 % 8)) == 0 ? "0" : "1" })
     }
 
+    /// Matches only this receipt's own bucket. Its authenticated revision is that bucket's generation.
     /// An authenticated snapshot replaces the previous history, including corrections.
     /// Persist revision and history together. Unmatched, stale or invalid input changes neither.
-    public mutating func match(_ feed: FeedbackFeed, publishers: [String: Data], now: Date = Date()) -> [FeedbackMilestone]? {
-        guard feed.generation > revision else { return nil }
-        return match(feed.envelopes, generation: feed.generation, publishers: publishers, now: now)
-    }
-
-    /// Matches only this receipt's own bucket. Its authenticated revision is that bucket's generation.
     public mutating func match(_ buckets: FeedbackBuckets, publishers: [String: Data], now: Date = Date()) -> [FeedbackMilestone]? {
-        guard let page = buckets.pages[bucketPrefix(depth: buckets.depth)] else { return nil }
-        return match(page.envelopes, generation: nil, publishers: publishers, now: now)
-    }
-
-    private mutating func match(
-        _ envelopes: [Envelope], generation: UInt32?, publishers: [String: Data], now: Date
-    ) -> [FeedbackMilestone]? {
         struct Snapshot: Decodable {
             let expiresAt: Int64
             let events: [FeedbackMilestone]
         }
-        for envelope in envelopes where envelope.ciphertext.count == 3072 {
+        guard let page = buckets.pages[bucketPrefix(depth: buckets.depth)] else { return nil }
+        for envelope in page.envelopes where envelope.ciphertext.count == 3072 {
             var candidate = self
             guard let data = try? candidate.open(envelope, publishers: publishers),
-                  generation.map({ candidate.revision == $0 }) ?? true,
                   let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
                   Double(snapshot.expiresAt) > now.timeIntervalSince1970 * 1000,
                   (1...4).contains(snapshot.events.count), snapshot.events.allSatisfy(\.valid) else { continue }

@@ -814,30 +814,19 @@ http.route({
   method: "GET",
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
-    const match =
-      /^\/v1\/apps\/([a-z0-9_-]+)\/(?:updates(?:\/([1-9]\d{0,9})-([1-7]))?|buckets(?:\/p([01]{0,24}))?)$/u.exec(
-        url.pathname,
-      );
+    const match = /^\/v1\/apps\/([a-z0-9_-]+)\/buckets(?:\/p([01]{0,24}))?$/u.exec(url.pathname);
     if (!match || !resolveApp(match[1])?.allowFollowing) return json(404, {});
     if (url.search || request.headers.has("cookie") || request.headers.has("authorization"))
       return json(400, {});
     const appSlug = match[1];
-    if (match[4] !== undefined)
-      return feedResponse(
-        request,
-        await ctx
-          .runQuery(internal.feed.bucketPage, { appSlug, bucket: match[4] })
-          .then((envelopes) => envelopes && { bucket: match[4], envelopes }),
-      );
-    if (url.pathname.endsWith("/buckets"))
+    const prefix = match[2];
+    if (prefix === undefined)
       return feedResponse(request, { depth: await ctx.runQuery(internal.feed.depth, { appSlug }) });
     return feedResponse(
       request,
-      await ctx.runQuery(internal.feed.page, {
-        appSlug,
-        page: Number(match[3] ?? 0),
-        ...(match[2] && { generation: Number(match[2]) }),
-      }),
+      await ctx
+        .runQuery(internal.feed.bucketPage, { appSlug, bucket: prefix })
+        .then((envelopes) => envelopes && { bucket: prefix, envelopes }),
     );
   }),
 });
@@ -858,7 +847,7 @@ http.route({
     if (!bytes) return json(413, {});
     try {
       const body = bytes.length ? JSON.parse(new TextDecoder().decode(bytes)) : {};
-      // An empty body scans the v1 whole feed; `{ "bucket": "01" }` scans one bucket.
+      // `{ "bucket": "01" }` scans one bucket.
       if (operation === "scan")
         return json(
           200,

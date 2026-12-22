@@ -538,41 +538,6 @@ extension FeedbackIntakeClientTests {
         let snapshot = try XCTUnwrap(object["snapshot"] as? [String: Any])
         return (try JSONDecoder().decode(FeedVector.self, from: data), try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]]))
     }
-
-    func testSharedPublisherSnapshotMatchesLocallyAfterMissingRebuild() async throws {
-        let (vector, envelopes) = try feedFixture()
-        let transport = RecordedTransport([
-            { _ in (try JSONSerialization.data(withJSONObject: ["generation": 3, "envelopes": [envelopes[0]], "next": "3-1"]), 200, [:]) },
-            { _ in (try JSONSerialization.data(withJSONObject: ["generation": 3, "envelopes": [envelopes[1]]]), 200, [:]) },
-        ])
-        let (client, _) = followClient(transport)
-        let feed = try await client.feedbackFeed()
-        XCTAssertEqual(transport.requests.map { $0.url?.absoluteString }, [
-            "https://intake.example.com/v1/apps/xenon/updates", "https://intake.example.com/v1/apps/xenon/updates/3-1",
-        ])
-        for request in transport.requests {
-            XCTAssertEqual(request.httpMethod, "GET")
-            XCTAssertFalse(request.httpShouldHandleCookies)
-            XCTAssertNil(request.httpBody)
-            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-        }
-        let pins = ["first": vector.pin]
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        var stranger = try FeedbackUpdateReader(privateKey: P256.KeyAgreement.PrivateKey().rawRepresentation, appId: "xenon", after: 0)
-        XCTAssertNil(stranger.match(feed, publishers: pins, now: now))
-        XCTAssertEqual(vector.keys.count, 2)
-        for key in vector.keys {
-            var reader = try FeedbackUpdateReader(privateKey: key, appId: "xenon", after: 1)
-            XCTAssertNil(reader.match(feed, publishers: pins, now: now.addingTimeInterval(3600)))
-            XCTAssertEqual(reader.revision, 1)
-            let events = try XCTUnwrap(reader.match(feed, publishers: pins, now: now))
-            XCTAssertEqual(events.map(\.stage), [.accepted, .available, .available, .available])
-            XCTAssertEqual(events.compactMap { $0.channels.first?.build }, ["42", "43", "43"])
-            XCTAssertEqual(events.last?.channels.map(\.channel), [.testflight, .store])
-            XCTAssertEqual(reader.revision, 3)
-            XCTAssertNil(reader.match(feed, publishers: pins, now: now))
-        }
-    }
 }
 
 extension FeedbackIntakeClientTests {
@@ -614,6 +579,9 @@ extension FeedbackIntakeClientTests {
         let first = try await client.feedbackBuckets(for: readers)
         XCTAssertEqual(first.depth, 1)
         for index in matched.indices {
+            // The snapshot expires an hour before this; an expired match changes nothing.
+            XCTAssertNil(matched[index].match(first, publishers: pins, now: now.addingTimeInterval(3600)))
+            XCTAssertEqual(matched[index].revision, 1)
             let events = try XCTUnwrap(matched[index].match(first, publishers: pins, now: now))
             XCTAssertEqual(events.map(\.stage), [.accepted, .available, .available, .available])
             XCTAssertEqual(matched[index].revision, 3)
