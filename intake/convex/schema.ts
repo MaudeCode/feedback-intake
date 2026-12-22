@@ -1,4 +1,4 @@
-import { publication } from "./lib/feed";
+import { bucketPublication, envelope, publication } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
@@ -80,13 +80,27 @@ export default defineSchema({
   feedbackFeeds: defineTable({
     appSlug: v.string(),
     generation: v.number(),
+    // The v1 snapshot: its generation (absent: `generation`) and page count.
+    v1Generation: v.optional(v.number()),
     pages: v.number(),
+    // Bucket depth readers fetch at; set by the first commit at a new depth.
+    depth: v.optional(v.number()),
     pending: v.boolean(),
     observedAt: v.number(),
   }).index("by_app", ["appSlug"]),
 
+  // Dummy envelopes padding each bucket page to `slots`, replaced on every bucket commit.
+  feedbackBuckets: defineTable({
+    appSlug: v.string(),
+    depth: v.number(),
+    prefix: v.string(),
+    generation: v.number(),
+    dummies: v.array(envelope),
+  }).index("by_bucket", ["appSlug", "depth", "prefix"]),
+
   feedbackFollows: defineTable({
     publication: v.optional(publication),
+    bucketPublication: v.optional(bucketPublication),
     appSlug: v.string(),
     requestId: v.string(),
     reportId: v.id("feedbackReports"),
@@ -95,8 +109,11 @@ export default defineSchema({
     verifier: v.string(),
     expiresAt: v.number(),
     inbox: v.optional(inboxValidator),
+    // `bucketKey(publicKey)`; optional only until the cleanup cron backfills older rows.
+    bucket: v.optional(v.number()),
   })
     .index("by_app_expiry", ["appSlug", "expiresAt"])
+    .index("by_app_bucket", ["appSlug", "bucket"])
     .index("by_request", ["appSlug", "requestId"])
     .index("by_verifier", ["appSlug", "verifier"])
     .index("by_key", ["publicKey"])

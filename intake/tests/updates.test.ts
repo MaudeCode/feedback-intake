@@ -1,6 +1,6 @@
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { expect, it } from "vitest";
-import { sealFeedbackUpdate } from "../convex/lib/updates";
+import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates";
 import fixture from "./update-v1.json";
 
 const suite = new CipherSuite({
@@ -52,4 +52,28 @@ it("reproduces the CryptoKit v1 fixture and opens a fresh authenticated update",
     await expect(sealFeedbackUpdate(receipt, key, { ...update, revision }, 99)).rejects.toThrow(
       "Invalid feedback update",
     );
+});
+
+it("pads with dummies shaped exactly like a padded sealed update", async () => {
+  const recipient = await pair(1);
+  const receipt = {
+    appSlug: "xenon",
+    publicKey: Buffer.from(await suite.kem.serializePublicKey(recipient.publicKey)).toString(
+      "base64url",
+    ),
+    expiresAt: 100,
+    inbox: { ticketId: "1", kanvilProjectId: "project" },
+  };
+  const update = { previousRevision: 0, revision: 1, payload: Buffer.from("ok"), padded: true };
+  const real = (await sealFeedbackUpdate(
+    receipt,
+    { keyId: "next", key: await pair(2) },
+    update,
+    99,
+  ))!;
+  const dummy = await dummyFeedbackUpdate("next");
+  const shape = (e: typeof real) => ({ ...e, enc: e.enc.length, ciphertext: e.ciphertext.length });
+  expect(shape(dummy)).toEqual(shape(real));
+  await suite.kem.deserializePublicKey(Buffer.from(dummy.enc, "base64"));
+  expect(dummy.enc).not.toBe((await dummyFeedbackUpdate("next")).enc);
 });

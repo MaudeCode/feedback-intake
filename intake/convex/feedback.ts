@@ -1,4 +1,4 @@
-import { activeFollows, capacity } from "./lib/feed";
+import { bucketKey } from "./lib/feed";
 import { ConvexError, v, type Infer } from "convex/values";
 
 import { internal } from "./_generated/api";
@@ -248,10 +248,7 @@ export const submit = internalMutation({
         return { status: "idempotency_conflict" as const };
       return { status: "accepted" as const, reportId: prior.reportId, follow: "accepted" as const };
     }
-    const enabled =
-      follow &&
-      resolveApp(appSlug)?.allowFollowing &&
-      (await activeFollows(ctx, appSlug, args.now)).length < capacity;
+    const enabled = follow && resolveApp(appSlug)?.allowFollowing;
     // Bound first admission, not authenticated recovery of an existing report.
     if (follow && (follow.issuedAt < args.now - day || follow.issuedAt > args.now + 5 * 60_000))
       return { status: "idempotency_conflict" as const };
@@ -374,6 +371,7 @@ export const submit = internalMutation({
         publicKey: follow.publicKey,
         verifier: follow.verifier,
         expiresAt: args.now + 90 * day,
+        bucket: await bucketKey(follow.publicKey),
       });
     }
 

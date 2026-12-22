@@ -15,6 +15,7 @@ import {
   bytesToBase64Url,
   randomToken,
   sha256,
+  sha256Bytes,
   sha256Hex,
   timingSafeEqual,
 } from "./lib/crypto";
@@ -797,25 +798,47 @@ http.route({
   }),
 });
 
+/** Public, anonymous and shared by every reader: cacheable for at most 60 seconds. */
+async function feedResponse(request: Request, body: unknown) {
+  if (body === null) return json(409, {});
+  const text = JSON.stringify(body);
+  const etag = '"' + bytesToBase64Url(await sha256Bytes(text)) + '"';
+  const headers = { "cache-control": "public, max-age=60, must-revalidate", etag };
+  if (request.headers.get("if-none-match") === etag)
+    return new Response(null, { status: 304, headers });
+  return new Response(text, { headers: { "content-type": "application/json", ...headers } });
+}
+
 http.route({
   pathPrefix: "/v1/apps/",
   method: "GET",
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
-    const match = /^\/v1\/apps\/([a-z0-9_-]+)\/updates(?:\/([1-9]\d{0,9})-([1-7]))?$/u.exec(
-      url.pathname,
-    );
+    const match =
+      /^\/v1\/apps\/([a-z0-9_-]+)\/(?:updates(?:\/([1-9]\d{0,9})-([1-7]))?|buckets(?:\/p([01]{0,24}))?)$/u.exec(
+        url.pathname,
+      );
     if (!match || !resolveApp(match[1])?.allowFollowing) return json(404, {});
     if (url.search || request.headers.has("cookie") || request.headers.has("authorization"))
       return json(400, {});
-    const page = await ctx.runQuery(internal.feed.page, {
-      appSlug: match[1],
-      page: Number(match[3] ?? 0),
-      ...(match[2] && { generation: Number(match[2]) }),
-    });
-    return page
-      ? json(200, page, { "cache-control": "public, max-age=60, must-revalidate" })
-      : json(409, {});
+    const appSlug = match[1];
+    if (match[4] !== undefined)
+      return feedResponse(
+        request,
+        await ctx
+          .runQuery(internal.feed.bucketPage, { appSlug, bucket: match[4] })
+          .then((envelopes) => envelopes && { bucket: match[4], envelopes }),
+      );
+    if (url.pathname.endsWith("/buckets"))
+      return feedResponse(request, { depth: await ctx.runQuery(internal.feed.depth, { appSlug }) });
+    return feedResponse(
+      request,
+      await ctx.runQuery(internal.feed.page, {
+        appSlug,
+        page: Number(match[3] ?? 0),
+        ...(match[2] && { generation: Number(match[2]) }),
+      }),
+    );
   }),
 });
 
@@ -830,13 +853,18 @@ http.route({
     if (!expected || !token || !timingSafeEqual(await sha256Hex(token), expected))
       return json(401, {});
     const headers = { "cache-control": "no-store" };
-    if (operation === "scan")
-      return json(200, await ctx.runQuery(internal.feed.scan, { appSlug }), headers);
-    if (operation !== "commit" && operation !== "signalled") return json(404, {});
+    if (!["scan", "commit", "signalled"].includes(operation)) return json(404, {});
     const bytes = await readBounded(request, 960 * 1024);
     if (!bytes) return json(413, {});
     try {
-      const body = JSON.parse(new TextDecoder().decode(bytes));
+      const body = bytes.length ? JSON.parse(new TextDecoder().decode(bytes)) : {};
+      // An empty body scans the v1 whole feed; `{ "bucket": "01" }` scans one bucket.
+      if (operation === "scan")
+        return json(
+          200,
+          await ctx.runQuery(internal.feed.scan, { appSlug, bucket: body.bucket }),
+          headers,
+        );
       if (operation === "signalled") {
         await ctx.runMutation(internal.feed.signalled, { appSlug, generation: body.generation });
       } else if (!(await ctx.runMutation(internal.feed.commit, { ...body, appSlug })))
