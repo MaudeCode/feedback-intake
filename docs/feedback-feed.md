@@ -124,13 +124,14 @@ depth before signalling. A bucket scan answers `committed: false` until then.
 Each run, the publisher scans every bucket at the depth, reads the outcomes
 that changed (see below), and commits only the buckets whose receipts changed,
 need resealing under a new key, or are not yet committed at the depth, empty
-ones included. A commit's `wake` names the buckets its `changes` alert; intake
-keeps them with the pending signal until `signalled`.
+ones included. A commit with `changes` marks its bucket alerted at the commit's
+generation, and a scan of that bucket answers `alert: true` until POST
+`signalled` carries that generation or a later one.
 
 ### Guarantee and residual risks
 
-Each single operator learns no more than with the v1 feed, plus which bucket a
-token or network address reads. Even if intake, publisher and relay all
+Each single operator learns no more than one feed shared by every reader would
+reveal, plus which bucket a token or network address reads. Even if intake, publisher and relay all
 collude, a token maps to about 32 receipts, not one report. Residual risks:
 enrollment timing, network-address correlation on fetch (a CDN or Oblivious
 HTTP would help), sybil dilution (bounded by App Attest), intersection over
@@ -139,23 +140,14 @@ timing of bucket changes.
 
 ## Snapshot and retention
 
-The v1 whole feed stays for Xenon 1.8.0 builds until the owner retires it.
-Only expose GET `/v1/apps/{appSlug}/updates`, its common continuation
-`/v1/apps/{appSlug}/updates/{generation}-{page}` and the bucket routes above
-for feed reads. Keep POST
+Only expose the bucket routes above for feed reads. Keep POST
 `/v1/publisher/{appSlug}/{scan,commit,signalled,cursor}` private. All readers fetch
 the same pages, with no query, authorization, cookies or receipt identifiers.
 Reject credential-bearing requests at the edge before cache lookup. Allow
 public caching for at most 60 seconds with mandatory revalidation. Never
-serve stale responses. A mixed generation or HTTP 409 means discard the
-partial result and restart from the first page on the next refresh.
+serve stale responses.
 
-Admission has no receipt cap. Bucket entries and the v1 snapshot are stored
-apart: a bucket commit never changes a v1 page, whose generation stays the one
-its entries were sealed at, as Xenon 1.8.0 requires. While 1.8.0 is supported
-the publisher commits both. A scan or commit without `bucket` (the v1 path)
-fails above 128 active receipts, so past 128 the v1 snapshot stops updating:
-its entries stay until their receipts expire and later followers get none.
+Admission has no receipt cap.
 Each pass first lists the reports whose outcome changed since the saved
 Kanvil cursor (`list_feedback_outcomes`, pages of 500). It reads
 `get_feedback_outcome` (2 KiB each, eight at a time) only for followed
@@ -167,15 +159,20 @@ commit came in between. A run without a cursor reads every followed outcome,
 then saves the cursor its list returned. A 410 (a cursor from another route),
 any other failed list, or more than 200 pages reads every followed outcome
 for that run and clears the cursor, so the next run starts over. All Kanvil
-calls share a 120-second network deadline. A commit checks the complete active, acknowledged
-set, receipt identities and generation in one transaction. Re-encrypt and
-shuffle every v1 slot on each new v1 generation. The pending signal is durable.
-After a run's commits the publisher sends one v2 signal with the final
-generation and the buckets that alerted, which the relay coalesces. A v1
-milestone names its receipt's bucket; every v1 device follows `""`, so it
-wakes. A pending signal without named buckets (from before buckets) goes out
-as v1 and wakes every device. A repeated generation after a lost response is
-safe. Only a newly reached
+calls share a 120-second network deadline. A commit checks its bucket's
+complete active, acknowledged set, receipt identities and generation in one
+transaction.
+
+An alerted bucket stays pending in intake until a signal for it succeeds, so a
+failed run's wakes go out with the next run. After a run's commits the
+publisher sends v2 signals naming every pending bucket, sorted, at most 512 to
+a signal. Chunk `i` signals generation × 32768 + `i` (2^24 buckets make at
+most 32768 chunks), so a retry at the same generation repeats the chunks the
+relay already took, which answer 409, and sends the rest. Then it POSTs
+`signalled` with the run's generation. No signal wakes every device. An alert
+still pending when the depth grows goes with its bucket; those devices see
+the change on their next foreground refresh. A repeated generation after a
+lost response is safe. Only a newly reached
 `ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix` or
 `available` milestone wakes devices. `closedWithoutFix` always carries its
 reason; a target cancelled after promotion closes with `no_action`. `fixReady`
@@ -196,22 +193,19 @@ its result to pass as `previous` next time: the depth and every unchanged
 bucket then revalidate with `If-None-Match`, and only the readers' own buckets
 are fetched. `bucketPrefix(depth:)` on a reader with the result's `depth`
 gives the prefix to register with the relay; register again when the depth
-grows. A bucket answering 409 is left out until the next refresh. Builds that
-still read the v1 whole feed call `feedbackFeed()` once instead. Call
-`match(_:publishers:now:)` with either result off the main actor with
-independently provisioned pins. A bucket match takes the envelope's
-authenticated revision, the generation that bucket was committed at; a v1
-match also requires it to equal the page generation. Persist a match and its
+grows. A bucket answering 409 is left out until the next refresh. Call
+`match(_:publishers:now:)` with the result off the main actor with
+independently provisioned pins. A match takes the envelope's authenticated
+revision, the generation its bucket was committed at. Persist a match and its
 revision atomically, replacing the prior window. The final event is
 authoritative. Ignore nil matches and discard replies for forgotten reports.
 Never use an unauthenticated generation alone to advance a cursor. The
 default transport bounds each response to 1070 KiB, enough for a bucket page
-of 256 envelopes (see "Reading a bucket"); a v1 page must still fit 72 KiB, at most eight pages of 16
-envelopes. Each local reader attempts at most 256 opens. Custom transports must
+of 256 envelopes (see "Reading a bucket"). Each local reader attempts at most 256 opens. Custom transports must
 enforce the same byte, redirect and credential restrictions.
 
-The [v1 envelope](../README.md#update-envelope-v1) carries the generation as
-its authenticated revision. ASCII spaces pad the message to 3056 bytes before
+The [v1 envelope](../README.md#update-envelope-v1) carries its bucket commit's
+generation as its authenticated revision. ASCII spaces pad the message to 3056 bytes before
 sealing. The payload is UTF-8 JSON with `expiresAt` in Unix milliseconds and
 ordered `events` matching [FeedbackMilestone](../swift/Sources/FeedbackIntakeClient/FeedbackFeed.swift).
 The [synthetic fixture](../intake/tests/feed-v1.json) contains disposable keys,

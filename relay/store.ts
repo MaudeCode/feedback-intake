@@ -14,22 +14,6 @@ export type Subscription = {
   revision?: string;
 };
 
-type Legacy = {
-  generation: number;
-  pending: boolean;
-  next: number;
-  devices: {
-    owner: string;
-    environment: string;
-    token: string;
-    expires: number;
-    due?: number;
-    retry?: boolean;
-  }[];
-};
-
-const minute = 60_000;
-
 // One writer per volume. Each subscription is its own AES-256-GCM row. SQL sees only the public
 // app name and keyed HMAC tags of the owner, token and bucket prefixes: equality, never values.
 export function openStore(path: string, key: Buffer, ids: string[]) {
@@ -146,31 +130,18 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
           db.prepare("DELETE FROM apps WHERE id=?").run(app);
           continue;
         }
-        const state = open<Legacy | { generation: number }>(app, sealed);
-        if ("devices" in state) {
-          // v1 store: one sealed blob per app. Move each device to its own row, following every
-          // bucket, and carry the app's window, queued broadcast and retries over per token.
-          for (const d of state.devices) {
-            // A scheduled attempt keeps its deadline; otherwise the app's window carries over.
-            const last =
-              d.due !== undefined
-                ? d.due - (d.retry ? 15 : 30) * minute
-                : Math.max(0, state.next - 30 * minute);
-            const sub = {
-              environment: d.environment,
-              token: d.token,
-              expires: d.expires,
-              prefixes: [""],
-              last,
-              retry: !!d.retry,
-            };
-            const row = put(app, d.owner, sub);
-            if (state.pending || d.due !== undefined) s.enqueue.run(row);
-          }
-        }
-        saveGeneration(app, state.generation);
+        saveGeneration(app, open<{ generation: number }>(app, sealed).generation);
       }
       db.prepare(`DELETE FROM subs WHERE app NOT IN (${ids.map(() => "?").join(",")})`).run(...ids);
+      // Before version 1 a registration without prefixes was stored as [""]; drop all of those
+      // once. A device that registered [""] itself registers again on its next refresh.
+      if (!(db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version) {
+        for (const row of db.prepare("SELECT id,app,handle,sealed FROM subs").all()) {
+          const { prefixes } = read(String(row.app), row)!.sub;
+          if (prefixes.length === 1 && prefixes[0] === "") s.remove.run(row.id);
+        }
+        db.exec("PRAGMA user_version=1");
+      }
     });
   } catch (error) {
     db.close();
@@ -195,11 +166,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     enqueue: (id: number) => void s.enqueue.run(id),
     dequeue: (id: number) => void s.dequeue.run(id),
     // A stored prefix matches every bucket below it, so a coarser registration survives deeper splits.
-    signal(app: string, buckets: string[] | null) {
-      if (!buckets) {
-        db.prepare("INSERT OR IGNORE INTO wake SELECT id FROM subs WHERE app=?").run(app);
-        return;
-      }
+    signal(app: string, buckets: string[]) {
       const tags = new Set<string>();
       for (const bucket of buckets)
         for (let depth = 0; depth <= bucket.length; depth++)

@@ -10,7 +10,7 @@ if (process.argv[2] === "verify") {
     authorization: "Bearer " + randomBytes(32).toString("hex"),
   };
   for (const [route, fields] of [
-    ["register", { token: randomBytes(32).toString("hex") }],
+    ["register", { token: randomBytes(32).toString("hex"), prefixes: [""] }],
     ["unsubscribe", {}],
   ] as const) {
     const response = await fetch("http://127.0.0.1:8080/v1/" + route, {

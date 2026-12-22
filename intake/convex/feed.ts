@@ -1,14 +1,10 @@
 import { v } from "convex/values";
-import type { Doc } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import {
-  activeFollows,
   bucket,
   bucketFollows,
-  capacity,
   envelope,
   feedHead,
-  pageSize,
   published,
   slots,
   targetDepth,
@@ -20,14 +16,13 @@ import { inboxValidator } from "./lib/feedback";
 const identity = { publicKey: v.string(), inbox: inboxValidator, expiresAt: v.number() };
 const snapshot = v.object({
   generation: v.number(),
-  pending: v.boolean(),
-  // Buckets the pending wake names; absent while pending means every device.
-  wake: v.optional(v.array(v.string())),
   observedAt: v.number(),
   // Kanvil's feedback-outcomes cursor; absent means the next run reads every outcome.
   cursor: v.optional(v.string()),
-  // For a bucket scan: whether the bucket has been committed at the current depth.
-  committed: v.optional(v.boolean()),
+  // Whether the bucket has been committed at the current depth.
+  committed: v.boolean(),
+  // Whether a commit alerted this bucket's devices after the last signal reached the relay.
+  alert: v.boolean(),
   // The depth to commit buckets at; a bucket scan at any other depth returns no receipts.
   depth: v.number(),
   // Follows the bridge has not yet mapped to an inbox; the publisher re-runs until they are.
@@ -42,35 +37,27 @@ const snapshot = v.object({
   ),
 });
 
-/** Without `bucket`, the v1 whole feed (at most 128); with it, that bucket's receipts. */
+/** One bucket's receipts, if `bucket` is at the current target depth. */
 export const scan = internalQuery({
-  args: { appSlug: v.string(), bucket: v.optional(bucket) },
+  args: { appSlug: v.string(), bucket },
   returns: snapshot,
   handler: async (ctx, { appSlug, bucket: prefix }) => {
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
     const depth = await targetDepth(ctx, appSlug, now);
-    let rows: Awaited<ReturnType<typeof activeFollows>> = [];
-    let committed: boolean | undefined;
-    if (prefix === undefined) {
-      rows = await activeFollows(ctx, appSlug, now);
-      if (rows.length > capacity) throw new Error("Feed capacity exceeded");
-    } else if (validBucket(prefix) && prefix.length === depth) {
-      rows = await bucketFollows(ctx, appSlug, prefix, now);
-      committed = !!(await storedBucket(ctx, appSlug, prefix));
-    }
+    const current = validBucket(prefix) && prefix.length === depth;
+    const rows = current ? await bucketFollows(ctx, appSlug, prefix, now) : [];
+    const stored = current ? await storedBucket(ctx, appSlug, prefix) : null;
     return {
       generation: head?.generation ?? 0,
-      pending: head?.pending ?? false,
-      ...(head?.pending && head.wake && { wake: head.wake }),
       observedAt: head?.observedAt ?? 0,
       ...(head?.outcomeCursor !== undefined && { cursor: head.outcomeCursor }),
-      ...(committed !== undefined && { committed }),
+      committed: !!stored,
+      alert: (stored?.alerted ?? 0) > (head?.signalled ?? 0),
       depth,
       awaiting: rows.filter((r) => !r.inbox).length,
-      receipts: rows.flatMap(({ publicKey, inbox, expiresAt, publication, bucketPublication }) => {
-        const p = prefix === undefined ? publication : bucketPublication;
-        return inbox
+      receipts: rows.flatMap(({ publicKey, inbox, expiresAt, bucketPublication: p }) =>
+        inbox
           ? [
               {
                 publicKey,
@@ -79,15 +66,15 @@ export const scan = internalQuery({
                 ...(p && { state: p.state, validUntil: p.validUntil, keyId: p.envelope.keyId }),
               },
             ]
-          : [];
-      }),
+          : [],
+      ),
     };
   },
 });
 
 /**
- * Without `bucket`, replaces the v1 whole feed. With it, replaces one bucket at the current
- * target depth and its `slots` dummies; the first commit at a new depth moves readers to it.
+ * Replaces one bucket at the current target depth and its `slots` dummies; the first commit
+ * at a new depth moves readers to it. `changes` marks the bucket for a wake until `signalled`.
  */
 export const commit = internalMutation({
   args: {
@@ -95,10 +82,8 @@ export const commit = internalMutation({
     generation: v.number(),
     observedAt: v.number(),
     changes: v.boolean(),
-    // The buckets `changes` wakes; absent wakes every device.
-    wake: v.optional(v.array(bucket)),
-    bucket: v.optional(bucket),
-    dummies: v.optional(v.array(envelope)),
+    bucket,
+    dummies: v.array(envelope),
     entries: v.array(
       v.object({ ...identity, state: v.string(), validUntil: v.number(), envelope }),
     ),
@@ -106,33 +91,26 @@ export const commit = internalMutation({
   returns: v.boolean(),
   handler: async (
     ctx,
-    { appSlug, generation, observedAt, changes, wake, bucket: prefix, dummies, entries },
+    { appSlug, generation, observedAt, changes, bucket: prefix, dummies, entries },
   ) => {
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
-    const keyId = dummies?.[0]?.keyId;
+    const keyId = dummies[0]?.keyId;
     if (
       generation !== (head?.generation ?? 0) + 1 ||
       generation > 0xffffffff ||
       !Number.isSafeInteger(observedAt) ||
       observedAt < (head?.observedAt ?? 0) ||
       observedAt > now ||
-      (wake && (!wake.length || !wake.every(validBucket))) ||
-      (prefix === undefined
-        ? !entries.length || entries.length > capacity || dummies
-        : !validBucket(prefix) ||
-          prefix.length !== (await targetDepth(ctx, appSlug, now)) ||
-          dummies?.length !== slots ||
-          !dummies.every((d) => d.keyId === keyId && validEnvelope(d)) ||
-          !entries.every((e) => e.envelope.keyId === keyId))
+      !validBucket(prefix) ||
+      prefix.length !== (await targetDepth(ctx, appSlug, now)) ||
+      dummies.length !== slots ||
+      !dummies.every((d) => d.keyId === keyId && validEnvelope(d)) ||
+      !entries.every((e) => e.envelope.keyId === keyId)
     )
       return false;
     // Validate the entire batch before writing anything, including races with revocation.
-    const active = (
-      prefix === undefined
-        ? await activeFollows(ctx, appSlug, now)
-        : await bucketFollows(ctx, appSlug, prefix, now)
-    ).filter((r) => r.inbox);
+    const active = (await bucketFollows(ctx, appSlug, prefix, now)).filter((r) => r.inbox);
     const byKey = new Map(active.map((r) => [r.publicKey, r]));
     const patches = [];
     if (active.length !== entries.length) return false;
@@ -152,37 +130,39 @@ export const commit = internalMutation({
         return false;
       patches.push({
         id: row._id,
-        entry:
-          prefix === undefined
-            ? { publication: { slot: patches.length, state, validUntil, envelope: e } }
-            : { bucketPublication: { generation, state, validUntil, envelope: e } },
+        bucketPublication: { generation, state, validUntil, envelope: e },
       });
       byKey.delete(publicKey);
     }
-    for (const { id, entry } of patches) await ctx.db.patch(id, entry);
-    const depth = prefix?.length ?? head?.depth ?? 0;
-    if (prefix !== undefined) {
-      const existing = await storedBucket(ctx, appSlug, prefix);
-      const doc = { appSlug, depth, prefix, generation, dummies: dummies! };
-      if (existing) await ctx.db.replace(existing._id, doc);
-      else await ctx.db.insert("feedbackBuckets", doc);
-      // Depth never shrinks, so shallower buckets are garbage; a few go with each commit.
-      for (const stale of await ctx.db
-        .query("feedbackBuckets")
-        .withIndex("by_bucket", (q) => q.eq("appSlug", appSlug).lt("depth", depth))
-        .take(4))
-        await ctx.db.delete(stale._id);
-    }
+    for (const { id, bucketPublication } of patches)
+      await ctx.db.patch(id, { bucketPublication, publication: undefined });
+    const depth = prefix.length;
+    const existing = await storedBucket(ctx, appSlug, prefix);
+    const alerted = changes ? generation : existing?.alerted;
+    const doc = {
+      appSlug,
+      depth,
+      prefix,
+      generation,
+      dummies,
+      ...(alerted !== undefined && { alerted }),
+    };
+    if (existing) await ctx.db.replace(existing._id, doc);
+    else await ctx.db.insert("feedbackBuckets", doc);
+    // Depth never shrinks, so shallower buckets are garbage; a few go with each commit.
+    // ponytail: an alert still unsignalled when the depth grows goes with its bucket; the
+    // devices see the change on their next foreground refresh.
+    for (const stale of await ctx.db
+      .query("feedbackBuckets")
+      .withIndex("by_bucket", (q) => q.eq("appSlug", appSlug).lt("depth", depth))
+      .take(4))
+      await ctx.db.delete(stale._id);
     const next = {
       appSlug,
       generation,
       observedAt,
-      ...(prefix === undefined
-        ? { v1Generation: generation, pages: Math.ceil(entries.length / pageSize) }
-        : { v1Generation: head?.v1Generation ?? head?.generation ?? 0, pages: head?.pages ?? 1 }),
       depth: Math.max(depth, head?.depth ?? 0),
-      pending: changes || !!head?.pending,
-      ...pendingWake(head, changes, wake),
+      ...(head?.signalled !== undefined && { signalled: head.signalled }),
       ...(head?.outcomeCursor !== undefined && { outcomeCursor: head.outcomeCursor }),
     };
     if (head) await ctx.db.replace(head._id, next);
@@ -190,16 +170,6 @@ export const commit = internalMutation({
     return true;
   },
 });
-
-/** Merges a commit's wake into the pending one; an unnamed or oversized wake reaches everyone. */
-function pendingWake(head: Doc<"feedbackFeeds"> | null, changes: boolean, wake?: string[]) {
-  const prior = head?.pending ? head.wake : [];
-  if (!changes) return prior?.length ? { wake: prior } : {};
-  if (!prior || !wake) return {};
-  const merged = [...new Set([...prior, ...wake])];
-  // The relay takes at most 512 buckets per signal.
-  return merged.length <= 512 ? { wake: merged } : {};
-}
 
 function storedBucket(ctx: Pick<QueryCtx, "db">, appSlug: string, prefix: string) {
   return ctx.db
@@ -223,48 +193,15 @@ export const cursor = internalMutation({
   },
 });
 
+/** Marks every bucket alert at or below `generation` as delivered to the relay. */
 export const signalled = internalMutation({
   args: { appSlug: v.string(), generation: v.number() },
   returns: v.null(),
   handler: async (ctx, { appSlug, generation }) => {
     const head = await feedHead(ctx, appSlug);
-    if (head?.generation === generation)
-      await ctx.db.patch(head._id, { pending: false, wake: undefined });
+    if (head && generation <= head.generation && generation > (head.signalled ?? 0))
+      await ctx.db.patch(head._id, { signalled: generation });
     return null;
-  },
-});
-
-/** v1 whole-feed page: the last v1 commit's entries, in pages of 16. */
-export const page = internalQuery({
-  args: { appSlug: v.string(), generation: v.optional(v.number()), page: v.number() },
-  returns: v.union(
-    v.null(),
-    v.object({
-      generation: v.number(),
-      next: v.union(v.string(), v.null()),
-      envelopes: v.array(envelope),
-    }),
-  ),
-  handler: async (ctx, args) => {
-    const head = await feedHead(ctx, args.appSlug);
-    // Bucket commits advance `generation`; 1.8.0 needs the revision its entries were sealed at.
-    const generation = head?.v1Generation ?? head?.generation ?? 0;
-    const pages = head?.pages ?? 1;
-    if (args.page >= pages || (args.generation !== undefined && args.generation !== generation))
-      return null;
-    const now = Date.now();
-    const rows = await activeFollows(ctx, args.appSlug, now);
-    const envelopes = rows
-      .flatMap(({ publication: p }) =>
-        p && p.validUntil > now && Math.floor(p.slot / pageSize) === args.page ? [p] : [],
-      )
-      .sort((a, b) => a.slot - b.slot)
-      .map((p) => p.envelope);
-    return {
-      generation,
-      envelopes,
-      next: args.page + 1 < pages ? generation + "-" + (args.page + 1) : null,
-    };
   },
 });
 

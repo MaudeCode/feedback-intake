@@ -3,9 +3,6 @@ import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { base64ToBytes, sha256Bytes } from "./crypto";
 
-// The v1 whole-feed snapshot: one transaction, eight pages of 16 for Xenon 1.8.0.
-export const capacity = 128;
-export const pageSize = 16;
 // Every bucket page carries exactly this many envelopes, real and dummy.
 export const slots = 64;
 // A bucket rarely holds more than 40 real receipts; reads stop well above that.
@@ -20,14 +17,7 @@ export const envelope = v.object({
   enc: v.string(),
   ciphertext: v.string(),
 });
-// The v1 whole-feed entry, sealed at the v1 snapshot's generation.
-export const publication = v.object({
-  slot: v.number(),
-  state: v.string(),
-  validUntil: v.number(),
-  envelope,
-});
-// The bucket entry, kept apart so v1 pages never mix revisions.
+// A receipt's entry, sealed at the generation of its bucket's commit.
 export const bucketPublication = v.object({
   generation: v.number(),
   state: v.string(),
@@ -77,13 +67,6 @@ export function feedHead(ctx: Pick<QueryCtx, "db">, appSlug: string) {
     .query("feedbackFeeds")
     .withIndex("by_app", (q) => q.eq("appSlug", appSlug))
     .unique();
-}
-
-export function activeFollows(ctx: Pick<QueryCtx, "db">, appSlug: string, now: number) {
-  return ctx.db
-    .query("feedbackFollows")
-    .withIndex("by_app_expiry", (q) => q.eq("appSlug", appSlug).gt("expiresAt", now))
-    .take(capacity + 1);
 }
 
 export function bucketFollows(

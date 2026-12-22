@@ -1,4 +1,4 @@
-import { createHmac, createPrivateKey, createPublicKey, randomInt } from "node:crypto";
+import { createHmac, createPrivateKey, createPublicKey } from "node:crypto";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates.ts";
 import { cachedOutcome, reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
 import type { internal } from "../convex/_generated/api";
@@ -101,38 +101,36 @@ export async function publish(
     }
     await res.body?.cancel();
   }
-  const scan = async (bucket?: string) => {
-    const res = await request(
-      c.intake + "/v1/publisher/" + appSlug + "/scan",
-      c.publisherToken,
-      bucket === undefined ? {} : { bucket },
-    );
-    // Past 128 active receipts the v1 whole feed refuses the scan and stops updating.
-    if (bucket === undefined && res.status === 400) {
-      await res.body?.cancel();
-      return null;
-    }
+  const scan = async (bucket: string) => {
+    const res = await request(c.intake + "/v1/publisher/" + appSlug + "/scan", c.publisherToken, {
+      bucket,
+    });
     if (res.status !== 200) {
       await res.body?.cancel();
       throw new Error("Intake unavailable");
     }
     return boundedJSON<Scan>(res, 1024 * 1024);
   };
-  const head = (await scan(""))!;
-  async function wake(generation: number, prefixes?: string[]) {
-    // v2 wakes the devices following a changed bucket, and every v1 device (Xenon 1.8.0).
-    // Without named buckets, v1 wakes every device.
-    const signed = prefixes ? ["v2", app, generation, ...prefixes] : ["v1", app, generation];
-    const mac = createHmac("sha256", Buffer.from(c.signalKey, "hex"))
-      .update(signed.join("\n"))
-      .digest("hex");
-    const response = await request(c.relay + "/v1/signal", mac, {
-      app,
-      generation,
-      ...(prefixes && { prefixes }),
-    });
-    await response.body?.cancel();
-    if (response.status !== 202 && response.status !== 409) throw new Error("Relay unavailable");
+  const head = await scan("");
+  // A signal names at most 512 buckets, so a larger wake goes out in sorted chunks. Chunk `i`
+  // signals generation × 32768 + i: 2^24 buckets make at most 32768 chunks, chunks rise within
+  // a run, and a retry at the same generation repeats them, which the relay answers with 409.
+  async function wake(generation: number, buckets: string[]) {
+    buckets.sort();
+    for (let i = 0; i * 512 < buckets.length; i++) {
+      const prefixes = buckets.slice(i * 512, (i + 1) * 512);
+      const sequence = generation * 32768 + i;
+      const mac = createHmac("sha256", Buffer.from(c.signalKey, "hex"))
+        .update(["v2", app, sequence, ...prefixes].join("\n"))
+        .digest("hex");
+      const response = await request(c.relay + "/v1/signal", mac, {
+        app,
+        generation: sequence,
+        prefixes,
+      });
+      await response.body?.cancel();
+      if (response.status !== 202 && response.status !== 409) throw new Error("Relay unavailable");
+    }
     await intake("signalled", { generation });
   }
   const { observedAt } = evidence;
@@ -148,13 +146,11 @@ export async function publish(
   const prefixes = Array.from({ length: 2 ** depth }, (_, i) =>
     depth ? i.toString(2).padStart(depth, "0") : "",
   );
-  const buckets = depth ? await pool(prefixes, (p) => scan(p).then((s) => s!)) : [head];
-  const v1 = await scan();
-  const feeds = [...buckets, ...(v1 ? [v1] : [])];
+  const buckets = depth ? await pool(prefixes, scan) : [head];
   const reports = new Map<string, Scan["receipts"][number]["inbox"]>();
   // The outcome every receipt of a report last reconciled; null when one lacks it or they differ.
   const cached = new Map<string, Outcome | null>();
-  for (const { receipts } of feeds)
+  for (const { receipts } of buckets)
     for (const { inbox, state } of receipts) {
       if (inbox.kanvilProjectId !== inboxId || !uuid.test(inbox.ticketId))
         throw new Error("Unexpected inbox");
@@ -233,8 +229,8 @@ export async function publish(
   }
   function reseal(receipts: Scan["receipts"]) {
     let changes = false,
-      renew = false;
-    const alerting: string[] = [];
+      renew = false,
+      alert = false;
     const entries = receipts.map((receipt) => {
       const { inbox, publicKey, expiresAt } = receipt;
       const {
@@ -245,11 +241,11 @@ export async function publish(
       // Entries stay valid until the receipt expires or a newer generation replaces them.
       const validUntil = expiresAt;
       changes ||= state !== receipt.state;
-      if (alerts) alerting.push(publicKey);
+      alert ||= !!alerts;
       renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;
       return { inbox, publicKey, expiresAt, state, validUntil, events };
     });
-    return { entries, alerting, stale: changes || renew };
+    return { entries, alert, stale: changes || renew };
   }
   let generation = head.generation;
   let publisher: { keyId: string; key: CryptoKeyPair } | undefined;
@@ -269,18 +265,13 @@ export async function publish(
     }
     return sealed;
   }
-  // The pending wake carries over until a signal succeeds; undefined wakes every device.
-  let wakes: string[] | undefined = head.pending ? head.wake : [];
-  const alerted = (prefix: string) => wakes && !wakes.includes(prefix) && wakes.push(prefix);
-  const bucketOf = new Map<string, string>();
-  for (const [i, { receipts }] of buckets.entries())
-    for (const { publicKey } of receipts) bucketOf.set(publicKey, prefixes[i]);
+  // A wake stays pending in intake until a signal for it succeeds.
+  const wakes = new Set(prefixes.filter((_, i) => buckets[i].alert));
 
   // Reseal only buckets whose receipts changed, plus any not yet committed at this depth.
   for (const [i, bucket] of buckets.entries()) {
     const prefix = prefixes[i];
-    const { entries, alerting, stale } = reseal(bucket.receipts);
-    const alert = alerting.length > 0;
+    const { entries, alert, stale } = reseal(bucket.receipts);
     if (!stale && bucket.committed) continue;
     generation++;
     const dummies = [];
@@ -290,42 +281,15 @@ export async function publish(
       observedAt,
       bucket: prefix,
       changes: alert,
-      ...(alert && { wake: [prefix] }),
       dummies,
       entries: await seal(entries),
     });
-    if (alert) alerted(prefix);
-  }
-  // The v1 whole feed stays for Xenon 1.8.0 while it fits.
-  if (v1) {
-    const { entries, alerting, stale } = reseal(v1.receipts);
-    if (stale) {
-      // Re-seal and shuffle even unchanged recipients so slots do not track a report.
-      for (let i = entries.length - 1; i > 0; i--) {
-        const j = randomInt(i + 1);
-        [entries[i], entries[j]] = [entries[j], entries[i]];
-      }
-      generation++;
-      // A v1 milestone wakes its receipt's bucket, which every v1 device follows.
-      const wake = [...new Set(alerting.map((key) => bucketOf.get(key) ?? ""))];
-      const alert = wake.length > 0;
-      // `changes` marks the generation pending a wake; a failed earlier wake stays pending.
-      await intake("commit", {
-        generation,
-        observedAt,
-        changes: alert,
-        ...(alert && { wake }),
-        entries: await seal(entries),
-      });
-      for (const prefix of wake) alerted(prefix);
-    }
+    if (alert) wakes.add(prefix);
   }
   // Save the cursor only once every commit landed; a failed list clears it for a full read.
   if (listing?.cursor !== head.cursor)
     await intake("cursor", { generation, cursor: listing?.cursor });
-  // The relay takes at most 512 buckets; more, like an unnamed wake, wakes every device.
-  if (head.pending || wakes?.length)
-    await wake(generation, wakes?.length && wakes.length <= 512 ? wakes : undefined);
+  if (wakes.size) await wake(generation, [...wakes]);
   const awaiting = buckets.reduce((sum, b) => sum + b.awaiting, 0);
   return { awaiting };
 }

@@ -46,24 +46,20 @@ function mutate(
     return row;
   };
   if (action === "signal") {
-    // v1 wakes every subscription of the app; v2 names the changed buckets.
-    const v2 = prefixes !== undefined;
     if (
-      !exact("app", "generation", ...(v2 ? ["prefixes"] : [])) ||
+      !exact("app", "generation", "prefixes") ||
       typeof generation !== "number" ||
       !Number.isSafeInteger(generation) ||
       generation < 1 ||
-      (v2 && !prefixList(prefixes, 512))
+      !prefixList(prefixes, 512)
     )
       return 400;
-    const message = v2
-      ? ["v2", app.id, generation, ...(prefixes as string[])].join("\n")
-      : `v1\n${app.id}\n${generation}`;
+    const message = ["v2", app.id, generation, ...prefixes].join("\n");
     const signature = createHmac("sha256", app.signalKey).update(message).digest();
     if (!timingSafeEqual(signature, Buffer.from(credential, "hex"))) return 401;
     if (generation <= store.generation(app.id)) return 409;
     store.setGeneration(app.id, generation);
-    store.signal(app.id, v2 ? (prefixes as string[]) : null);
+    store.signal(app.id, prefixes);
     return 202;
   }
   if (
@@ -84,7 +80,7 @@ function mutate(
       "app",
       "environment",
       "token",
-      ...(prefixes !== undefined ? ["prefixes"] : []),
+      "prefixes",
       ...(action === "refresh" && nextCapability !== undefined ? ["nextCapability"] : []),
     ) ||
     typeof token !== "string" ||
@@ -93,7 +89,7 @@ function mutate(
     (current && current.sub.token === nextCapability) ||
     !/^(?:[0-9a-f]{2}){16,256}$/.test(token) ||
     (nextCapability !== undefined && !validSecret(nextCapability)) ||
-    (prefixes !== undefined && !prefixList(prefixes, 16))
+    !prefixList(prefixes, 16)
   )
     return 400;
   if (action === "refresh" && !current) return 403;
@@ -102,14 +98,13 @@ function mutate(
   const holder = live(store.byToken(app.id, environment, token));
   const successor = next === owner ? undefined : live(store.byOwner(app.id, environment, next));
   if ((holder && holder.id !== current?.id) || successor) return 403;
-  // v1 clients send no prefixes and follow every bucket.
   const sub: Subscription = {
     last: 0,
     ...current?.sub,
     environment,
     token,
     expires: now + lifetime,
-    prefixes: (prefixes as string[] | undefined) ?? [""],
+    prefixes,
   };
   store.put(app.id, next, sub, current?.id);
   return 204;

@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,21 +13,21 @@ const replacement = "cd".repeat(32);
 const owner = "12".repeat(32);
 const other = "34".repeat(32);
 const scope = { app: "one", environment: "sandbox" };
-const registration = { ...scope, token };
+// At depth 0 the one bucket is "", which every receipt falls in.
+const follow = { ...scope, prefixes: [""] };
+const registration = { ...follow, token };
 const key = Buffer.alloc(32, 1);
 const signalKey = Buffer.alloc(32, 2);
 const start = 1_800_000_000_000;
 const minute = 60_000;
 const cleanup: (() => Promise<void>)[] = [];
-const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-async function fixture(enabled = true, seed?: (path: string) => void) {
+async function fixture(enabled = true) {
   const directory = mkdtempSync(join(tmpdir(), "wake-"));
   const path = join(directory, "state");
-  seed?.(path);
   let now = start;
   const deliveries: string[] = [];
   const results: (Awaited<ReturnType<Route["send"]>> | (() => ReturnType<Route["send"]>))[] = [];
@@ -74,20 +74,16 @@ async function fixture(enabled = true, seed?: (path: string) => void) {
     expect(await response.text()).toBe("");
     return response.status;
   }
-  const signal = (generation: number, app = "one", secret = signalKey) =>
+  const signal = (generation: number, app = "one", secret = signalKey, prefixes = [""]) =>
     post(
       "signal",
-      { app, generation },
-      createHmac("sha256", secret).update(`v1\n${app}\n${generation}`).digest("hex"),
-    );
-  const bucketSignal = (generation: number, prefixes: string[]) =>
-    post(
-      "signal",
-      { app: "one", generation, prefixes },
-      createHmac("sha256", signalKey)
-        .update(["v2", "one", generation, ...prefixes].join("\n"))
+      { app, generation, prefixes },
+      createHmac("sha256", secret)
+        .update(["v2", app, generation, ...prefixes].join("\n"))
         .digest("hex"),
     );
+  const bucketSignal = (generation: number, prefixes: string[]) =>
+    signal(generation, "one", signalKey, prefixes);
   return {
     bucketSignal,
     secondWriter() {
@@ -100,8 +96,9 @@ async function fixture(enabled = true, seed?: (path: string) => void) {
     results,
     path,
     url,
-    async restart(next = enabled) {
+    async restart(next = enabled, between?: (path: string) => void) {
       await close();
+      between?.(path);
       enabled = next;
       relay = open();
       await listen();
@@ -117,12 +114,12 @@ test("only the device capability can replace a subscription or revoke it", async
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
   expect(await f.post("register", registration, other)).toBe(403);
-  expect(await f.post("refresh", { ...scope, token: replacement }, other)).toBe(403);
+  expect(await f.post("refresh", { ...follow, token: replacement }, other)).toBe(403);
   expect(await f.post("unsubscribe", scope, other)).toBe(403);
   expect(await f.signal(1)).toBe(202);
   await f.tick();
   expect(f.deliveries).toEqual([`example.one/sandbox/${token}/${start / 1000 + 300}`]);
-  expect(await f.post("refresh", { ...scope, token: replacement, nextCapability: other })).toBe(
+  expect(await f.post("refresh", { ...follow, token: replacement, nextCapability: other })).toBe(
     204,
   );
   expect(await f.post("unsubscribe", scope)).toBe(403);
@@ -212,7 +209,7 @@ test("expired subscriptions are purged without exposing credentials in storage o
 test("invalid tokens are removed and transient failures retry once with backoff", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
-  expect(await f.post("register", { ...scope, token: replacement }, other)).toBe(204);
+  expect(await f.post("register", { ...follow, token: replacement }, other)).toBe(204);
   f.results.push("invalid", "retry", "retry");
   expect(await f.signal(1)).toBe(202);
   await f.tick();
@@ -258,7 +255,7 @@ test("refresh during delivery cannot replay the same wake or lose the replacemen
   expect(await f.signal(1)).toBe(202);
   let refreshed = 0;
   f.results.push(async () => {
-    refreshed = await f.post("refresh", { ...scope, token: replacement });
+    refreshed = await f.post("refresh", { ...follow, token: replacement });
     return "invalid";
   });
   await f.tick();
@@ -271,12 +268,12 @@ test("refresh during delivery cannot replay the same wake or lose the replacemen
   // Rotating only the capability keeps the token: the stale response still has no authority.
   expect(await f.signal(3)).toBe(202);
   f.results.push(async () => {
-    refreshed = await f.post("refresh", { ...scope, token: replacement, nextCapability: other });
+    refreshed = await f.post("refresh", { ...follow, token: replacement, nextCapability: other });
     return "invalid";
   });
   await f.tick(30);
   expect(refreshed).toBe(204);
-  expect(await f.post("refresh", { ...scope, token: replacement }, other)).toBe(204);
+  expect(await f.post("refresh", { ...follow, token: replacement }, other)).toBe(204);
 });
 
 test("re-enabling the relay discards wakes queued before shutdown", async () => {
@@ -307,13 +304,12 @@ test("bucket signals wake only subscriptions whose prefix covers a changed bucke
   const f = await fixture();
   const third = "ef".repeat(32);
   expect(await f.post("register", { ...registration, prefixes: ["10", "0"] })).toBe(204);
-  expect(await f.post("register", { ...scope, token: replacement, prefixes: [deep] }, other)).toBe(
+  expect(await f.post("register", { ...follow, token: replacement, prefixes: [deep] }, other)).toBe(
     204,
   );
-  // A v1 client follows every bucket.
-  expect(await f.post("register", { ...scope, token: third }, "56".repeat(32))).toBe(204);
+  expect(await f.post("register", { ...follow, token: third }, "56".repeat(32))).toBe(204);
   expect(
-    await f.post("register", { ...scope, token: "aa".repeat(32), prefixes: [] }, "78".repeat(32)),
+    await f.post("register", { ...follow, token: "aa".repeat(32), prefixes: [] }, "78".repeat(32)),
   ).toBe(400);
   expect(readFileSync(f.path).includes(deep)).toBe(false);
   // The depth grew from 2 to 18 bits: the coarser "10" still covers the changed bucket.
@@ -350,44 +346,24 @@ test("a token gets at most one wake per 30 minutes however many of its buckets c
   expect(f.deliveries).toHaveLength(2);
 });
 
-test("a v1 store migrates to per-subscription rows with its window, queue and owners", async () => {
-  const f = await fixture(true, (path) => {
+test("drops subscriptions stored without prefixes once, on the first start of version 1", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  expect(await f.post("register", { ...follow, token: replacement, prefixes: ["0"] }, other)).toBe(
+    204,
+  );
+  // An older relay stored a registration without prefixes as [""], at user_version 0.
+  await f.restart(true, (path) => {
     const db = new DatabaseSync(path);
-    db.exec("CREATE TABLE apps (id TEXT PRIMARY KEY, sealed BLOB NOT NULL) STRICT");
-    const device = (credential: string, device: string, due?: number) => ({
-      owner: sha256(credential),
-      environment: "sandbox",
-      token: device,
-      expires: start + 60 * minute,
-      due,
-    });
-    // The old process stopped mid-broadcast: one device's attempt is still due now.
-    const state = {
-      generation: 4,
-      pending: true,
-      next: start + 10 * minute,
-      devices: [device(owner, token), device(other, replacement, start)],
-    };
-    const iv = Buffer.alloc(12, 7);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from("one"));
-    const body = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
-    db.prepare("INSERT INTO apps VALUES (?,?)").run(
-      "one",
-      Buffer.concat([iv, cipher.getAuthTag(), body]),
-    );
+    db.exec("PRAGMA user_version=0");
     db.close();
   });
-  expect(await f.signal(4)).toBe(409);
+  expect(await f.post("refresh", registration)).toBe(403);
+  expect(await f.post("register", registration)).toBe(204);
+  await f.restart();
+  expect(await f.bucketSignal(1, ["0"])).toBe(202);
   await f.tick();
-  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual([replacement]);
-  await f.tick(9);
-  expect(f.deliveries).toHaveLength(1);
-  await f.tick(1);
-  expect(f.deliveries).toHaveLength(2);
-  expect(await f.post("unsubscribe", scope, other)).toBe(204);
-  expect(await f.post("refresh", { ...registration, prefixes: ["1"] })).toBe(204);
-  expect(await f.bucketSignal(5, ["0"])).toBe(202);
-  await f.tick(30);
-  expect(f.deliveries).toHaveLength(2);
+  expect(f.deliveries.map((item) => item.split("/")[2]).sort()).toEqual(
+    [token, replacement].sort(),
+  );
 });
