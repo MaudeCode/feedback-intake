@@ -121,8 +121,8 @@ the next feed generation and must be at the current target depth. The first
 commit at a deeper depth moves readers to it; commit every bucket at that
 depth before signalling. A bucket scan answers `committed: false` until then.
 
-Each run, the publisher scans every bucket at the depth, reads each followed
-report's outcome once, and commits only the buckets whose receipts changed,
+Each run, the publisher scans every bucket at the depth, reads the outcomes
+that changed (see below), and commits only the buckets whose receipts changed,
 need resealing under a new key, or are not yet committed at the depth, empty
 ones included. A commit's `wake` names the buckets its `changes` alert; intake
 keeps them with the pending signal until `signalled`.
@@ -143,7 +143,7 @@ The v1 whole feed stays for Xenon 1.8.0 builds until the owner retires it.
 Only expose GET `/v1/apps/{appSlug}/updates`, its common continuation
 `/v1/apps/{appSlug}/updates/{generation}-{page}` and the bucket routes above
 for feed reads. Keep POST
-`/v1/publisher/{appSlug}/{scan,commit,signalled}` private. All readers fetch
+`/v1/publisher/{appSlug}/{scan,commit,signalled,cursor}` private. All readers fetch
 the same pages, with no query, authorization, cookies or receipt identifiers.
 Reject credential-bearing requests at the edge before cache lookup. Allow
 public caching for at most 60 seconds with mandatory revalidation. Never
@@ -156,9 +156,18 @@ its entries were sealed at, as Xenon 1.8.0 requires. While 1.8.0 is supported
 the publisher commits both. A scan or commit without `bucket` (the v1 path)
 fails above 128 active receipts, so past 128 the v1 snapshot stops updating:
 its entries stay until their receipts expire and later followers get none.
-Each pass reads every followed report's outcome (2 KiB each), eight at a time,
-with a shared 120-second network deadline, until Kanvil can list only changed
-outcomes (KAN-159). A commit checks the complete active, acknowledged
+Each pass first lists the reports whose outcome changed since the saved
+Kanvil cursor (`list_feedback_outcomes`, pages of 500). It reads
+`get_feedback_outcome` (2 KiB each, eight at a time) only for followed
+reports that are listed with a new revision or whose receipt state keeps no
+outcome; every other receipt reconciles against the outcome its state kept.
+A scan returns the cursor as `cursor`; after every commit of the run lands,
+POST `cursor` with the final `generation` saves it, and intake drops it if a
+commit came in between. A run without a cursor reads every followed outcome,
+then saves the cursor its list returned. A 410 (a cursor from another route),
+any other failed list, or more than 200 pages reads every followed outcome
+for that run and clears the cursor, so the next run starts over. All Kanvil
+calls share a 120-second network deadline. A commit checks the complete active, acknowledged
 set, receipt identities and generation in one transaction. Re-encrypt and
 shuffle every v1 slot on each new v1 generation. The pending signal is durable.
 After a run's commits the publisher sends one v2 signal with the final

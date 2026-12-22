@@ -51,7 +51,8 @@ const wakes = new Set<Stage>([
 ]);
 type Channel = Pick<Build, "channel" | "version"> & { build: string; note: string };
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
-type History = { revision: number; events: Event[] };
+// `outcome` is the lifecycle this history last reconciled, so a run reads only changed ones.
+type History = { revision: number; events: Event[]; outcome?: Outcome };
 const sha = /^[a-f0-9]{40}$/u;
 const note = /^note-[a-f0-9]{32}$/u;
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -137,12 +138,23 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
     )
       throw new Error("Invalid lifecycle revision");
     history.revision = outcome.revision;
-  }
+    history.outcome = outcome;
+  } else delete history.outcome;
   const current = milestone(outcome, e);
   const reached = JSON.stringify(history.events.at(-1)) !== JSON.stringify(current);
   if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
+  let state = JSON.stringify(history);
+  // Intake stores at most 2000 characters; an oversized outcome is read again each run.
+  if (state.length > 1800) {
+    delete history.outcome;
+    state = JSON.stringify(history);
+  }
   const alert = reached && wakes.has(current.stage);
-  return { state: JSON.stringify(history), events: history.events, alert };
+  return { state, events: history.events, alert };
 }
+
+/** The outcome a receipt's state was last reconciled with, if it kept one. */
+export const cachedOutcome = (state?: string): Outcome | undefined =>
+  state ? (JSON.parse(state) as History).outcome : undefined;
