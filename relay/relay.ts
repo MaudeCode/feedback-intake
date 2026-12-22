@@ -236,7 +236,7 @@ export function createRelay(options: {
     guard(() => {
       // An in-flight response has no authority over a refreshed or revoked registration.
       const row = store.byId(app.id, id);
-      if (!row || row.sub.token !== sub.token) return;
+      if (!row || row.sub.revision !== sub.revision) return;
       if (result === "invalid") store.remove(id);
       else {
         store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: true } });

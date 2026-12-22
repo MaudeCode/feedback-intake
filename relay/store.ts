@@ -10,6 +10,8 @@ export type Subscription = {
   // Start of the token's latest wake; the next one waits for its window.
   last: number;
   retry?: boolean;
+  // Changes on every register or refresh, so an in-flight send cannot act on its successor.
+  revision?: string;
 };
 
 type Legacy = {
@@ -98,6 +100,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     return { id: Number(row.id), handle, sub: open<Subscription>(subAad(app, handle), row.sealed) };
   };
   function put(app: string, owner: string, sub: Subscription, id?: number) {
+    sub = { ...sub, revision: randomBytes(8).toString("hex") };
     const handle = handleOf(app, sub.environment, owner);
     const values = [
       handle,
@@ -148,9 +151,10 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
           // v1 store: one sealed blob per app. Move each device to its own row, following every
           // bucket, and carry the app's window, queued broadcast and retries over per token.
           for (const d of state.devices) {
+            // A scheduled attempt keeps its deadline; otherwise the app's window carries over.
             const last =
-              d.retry && d.due !== undefined
-                ? d.due - 15 * minute
+              d.due !== undefined
+                ? d.due - (d.retry ? 15 : 30) * minute
                 : Math.max(0, state.next - 30 * minute);
             const sub = {
               environment: d.environment,

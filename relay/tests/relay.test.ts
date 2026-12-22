@@ -268,6 +268,15 @@ test("refresh during delivery cannot replay the same wake or lose the replacemen
   expect(await f.signal(2)).toBe(202);
   await f.tick(30);
   expect(f.deliveries.at(-1)).toContain(replacement);
+  // Rotating only the capability keeps the token: the stale response still has no authority.
+  expect(await f.signal(3)).toBe(202);
+  f.results.push(async () => {
+    refreshed = await f.post("refresh", { ...scope, token: replacement, nextCapability: other });
+    return "invalid";
+  });
+  await f.tick(30);
+  expect(refreshed).toBe(204);
+  expect(await f.post("refresh", { ...scope, token: replacement }, other)).toBe(204);
 });
 
 test("re-enabling the relay discards wakes queued before shutdown", async () => {
@@ -345,17 +354,19 @@ test("a v1 store migrates to per-subscription rows with its window, queue and ow
   const f = await fixture(true, (path) => {
     const db = new DatabaseSync(path);
     db.exec("CREATE TABLE apps (id TEXT PRIMARY KEY, sealed BLOB NOT NULL) STRICT");
-    const device = (credential: string, device: string) => ({
+    const device = (credential: string, device: string, due?: number) => ({
       owner: sha256(credential),
       environment: "sandbox",
       token: device,
       expires: start + 60 * minute,
+      due,
     });
+    // The old process stopped mid-broadcast: one device's attempt is still due now.
     const state = {
       generation: 4,
       pending: true,
       next: start + 10 * minute,
-      devices: [device(owner, token), device(other, replacement)],
+      devices: [device(owner, token), device(other, replacement, start)],
     };
     const iv = Buffer.alloc(12, 7);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -368,8 +379,10 @@ test("a v1 store migrates to per-subscription rows with its window, queue and ow
     db.close();
   });
   expect(await f.signal(4)).toBe(409);
+  await f.tick();
+  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual([replacement]);
   await f.tick(9);
-  expect(f.deliveries).toEqual([]);
+  expect(f.deliveries).toHaveLength(1);
   await f.tick(1);
   expect(f.deliveries).toHaveLength(2);
   expect(await f.post("unsubscribe", scope, other)).toBe(204);
