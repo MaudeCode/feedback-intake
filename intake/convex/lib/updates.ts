@@ -1,5 +1,6 @@
 "use node";
 
+import { randomBytes } from "node:crypto";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import type { Doc } from "../_generated/dataModel";
 
@@ -48,5 +49,17 @@ export async function sealFeedbackUpdate(
     keyId: publisher.keyId,
     enc: Buffer.from(enc).toString("base64"),
     ciphertext: Buffer.from(ct).toString("base64"),
+  };
+}
+
+/** A padding envelope no reader can tell from a sealed update: a fresh P-256 `enc` and random bytes. */
+export async function dummyFeedbackUpdate(keyId: string) {
+  const { publicKey } = await suite.kem.generateKeyPair();
+  return {
+    version: 1 as const,
+    keyId,
+    enc: Buffer.from(await suite.kem.serializePublicKey(publicKey)).toString("base64"),
+    // 3056 padded plaintext bytes plus the 16-byte AES-GCM tag.
+    ciphertext: randomBytes(3072).toString("base64"),
   };
 }

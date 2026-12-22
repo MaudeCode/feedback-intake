@@ -1,5 +1,7 @@
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { publish } from "../publisher/worker";
+import { depthFor } from "../convex/lib/feed";
+import { dummyFeedbackUpdate } from "../convex/lib/updates";
 import type { Evidence, Outcome } from "../publisher/milestones";
 import {
   generateKeyPairSync,
@@ -1028,6 +1030,97 @@ describe("private receipt", () => {
     evidence.links.push({ ...evidence.links[0], pr: 3 });
     await run();
     expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+  });
+
+  it("pads each bucket to 64 slots and moves readers to a deeper bucket past the v1 cap", async () => {
+    expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
+      0, 1, 3, 3,
+    ]);
+    const { backend, devices, revoke } = await publisherSetup(140);
+    const post = async (operation: string, body?: unknown) =>
+      backend.fetch("/v1/publisher/xenon/" + operation, {
+        method: "POST",
+        headers: { authorization: "Bearer publisher" },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+    const real = new Map<string, string>();
+    async function commit(bucket: string) {
+      const scan = await (await post("scan", { bucket })).json();
+      const entries = [];
+      for (const { publicKey, inbox, expiresAt } of scan.receipts) {
+        const envelope = await dummyFeedbackUpdate("first");
+        real.set(envelope.enc, bucket);
+        entries.push({ publicKey, inbox, expiresAt, state: "{}", validUntil: expiresAt, envelope });
+      }
+      const dummies = [];
+      for (let i = 0; i < 64; i++) dummies.push(await dummyFeedbackUpdate("first"));
+      const generation = scan.generation + 1;
+      const body = { generation, observedAt: Date.now(), changes: true, bucket, dummies, entries };
+      return { scan, status: (await post("commit", body)).status };
+    }
+    const read = (bucket: string, headers?: HeadersInit) =>
+      backend.fetch(root + "/buckets/p" + bucket, { headers });
+    const bucketOf = (publicKey: string) =>
+      createHash("sha256")
+        .update(Buffer.from(publicKey, "base64url"))
+        .digest()[0]
+        .toString(2)
+        .padStart(8, "0")
+        .slice(0, 3);
+
+    // The v1 whole feed stops at its cap: no snapshot, and the first 128 receipts still serve.
+    expect((await post("scan")).status).toBe(400);
+    expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 0 });
+    const shallow = await commit("");
+    expect([shallow.scan.depth, shallow.scan.receipts, shallow.status]).toEqual([3, [], 409]);
+    const buckets = ["000", "001", "010", "011", "100", "101", "110", "111"];
+    expect((await commit("000")).status).toBe(200);
+    expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 3 });
+    expect((await read("")).status).toBe(409);
+    expect((await read("001")).status).toBe(409);
+    for (const bucket of buckets.slice(1)) expect((await commit(bucket)).status).toBe(200);
+
+    const pages = new Map<string, Response>();
+    for (const bucket of buckets) pages.set(bucket, await read(bucket));
+    let served = 0;
+    for (const [bucket, response] of pages) {
+      expect(response.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+      const { envelopes } = await response.json();
+      expect(envelopes).toHaveLength(64);
+      const mine = envelopes.filter((e: { enc: string }) => real.get(e.enc) === bucket);
+      expect(mine.length).toBe(
+        devices.filter((d) => bucketOf(d.follow.publicKey) === bucket).length,
+      );
+      served += mine.length;
+    }
+    expect(served).toBe(140);
+    const v1 = [];
+    for (let page = 0, next = ""; page < 8; page++) {
+      const body = await (await backend.fetch(root + "/updates" + next)).json();
+      v1.push(...body.envelopes);
+      next = body.next ? "/" + body.next : "";
+      expect(!!body.next).toBe(page < 7);
+    }
+    expect(v1).toHaveLength(128);
+
+    // A commit rewrites only its own bucket; a revoked receipt's slot becomes a dummy.
+    const etag = (bucket: string) => pages.get(bucket)!.headers.get("etag")!;
+    expect((await read("001", { "if-none-match": etag("001") })).status).toBe(304);
+    const target = devices[0];
+    const home = bucketOf(target.follow.publicKey);
+    const other = buckets.find((b) => b !== home)!;
+    expect((await commit(home)).status).toBe(200);
+    expect((await read(other, { "if-none-match": etag(other) })).status).toBe(304);
+    expect((await read(home, { "if-none-match": etag(home) })).status).toBe(200);
+    expect((await revoke(target.secret)).status).toBe(200);
+    const after = (await (await read(home)).json()).envelopes;
+    expect(after).toHaveLength(64);
+
+    // Follows stored before bucket keys gain one from the cleanup cron.
+    const [row] = await backend.run((ctx) => ctx.db.query("feedbackFollows").take(1));
+    await backend.run((ctx) => ctx.db.patch(row._id, { bucket: undefined }));
+    await backend.mutation(internal.cleanup.prune, {});
+    expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
   });
 
   it("serves one anonymous snapshot and refuses the bridge credential for publication", async () => {

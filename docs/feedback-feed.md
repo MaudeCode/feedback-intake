@@ -73,10 +73,70 @@ evidence aborts the batch. Access loss clears current claims on reconciliation;
 withdrawal and access loss reach the publisher as Kanvil triggers. An entry
 stays valid until its receipt expires or a newer generation replaces it.
 
+## Buckets
+
+### Bucket prefix
+
+This is the one definition of a bucket; the relay, the publisher and the Swift
+client link here. A receipt's **bucket key** is the SHA-256 of its raw public
+key: the 65-byte uncompressed P-256 point, base64url-decoded from the receipt's
+`publicKey`. A **bucket prefix** is the leading `depth` bits of that digest,
+written as `0`/`1` text with the most significant bit first. Depth 0 is the
+empty prefix `""`, which holds every receipt. Depth ranges from 0 to 24.
+
+The feed's depth only grows. Intake estimates the active population from the
+256 lowest bucket keys and grows the depth to `ceil(log2(n / 32))` once the
+mean bucket passes 40 receipts, so a bucket holds about 32. A smaller
+population never shrinks it.
+
+### Reading a bucket
+
+* GET `/v1/apps/{appSlug}/buckets` answers `{"depth": n}`, the depth readers
+  fetch at.
+* GET `/v1/apps/{appSlug}/buckets/p{prefix}` answers
+  `{"bucket": "<prefix>", "envelopes": [...]}` with exactly 64 envelopes: the
+  bucket's live entries and dummies. At depth 0 the path is `/buckets/p`.
+
+Dummies have a fresh P-256 `enc` and 3072 random ciphertext bytes, so nobody,
+including us, can tell them from sealed entries. Envelopes are ordered by
+`enc`, which changes on every reseal, so a slot tracks nothing. A revoked or
+expired entry is replaced by an unused dummy. Both routes send a strong
+`ETag`; repeat it in `If-None-Match` to get 304 while the bucket is unchanged.
+HTTP 409 means the prefix is not at the current depth, or the bucket has not
+been committed since the depth grew or since a v1 commit. Refetch the depth
+and retry on the next refresh.
+
+A bucket with more than 64 live entries is served without dummies, which
+reveals its size. At a mean of 32 that is very rare.
+
+### Publishing a bucket
+
+POST `/v1/publisher/{appSlug}/scan` with `{"bucket": "<prefix>"}` returns that
+bucket's receipts and `depth`, the depth to commit at. A prefix at any other
+depth returns no receipts; scan `{"bucket": ""}` first to learn the depth.
+POST `commit` with the same `bucket`, the bucket's complete acknowledged set as
+`entries` and 64 fresh `dummies` (see `dummyFeedbackUpdate`), all under one
+`keyId`. Each commit is its own transaction, rewrites only that bucket, takes
+the next feed generation and must be at the current target depth. The first
+commit at a deeper depth moves readers to it; commit every bucket at that
+depth before signalling.
+
+### Guarantee and residual risks
+
+Each single operator learns no more than with the v1 feed, plus which bucket a
+token or network address reads. Even if intake, publisher and relay all
+collude, a token maps to about 32 receipts, not one report. Residual risks:
+enrollment timing, network-address correlation on fetch (a CDN or Oblivious
+HTTP would help), sybil dilution (bounded by App Attest), intersection over
+time (let leases lapse rather than unsubscribing at once), and the public
+timing of bucket changes.
+
 ## Snapshot and retention
 
-Only expose GET `/v1/apps/{appSlug}/updates` and its common continuation
-`/v1/apps/{appSlug}/updates/{generation}-{page}` for feed reads. Keep POST
+The v1 whole feed stays for Xenon 1.8.0 builds until the owner retires it.
+Only expose GET `/v1/apps/{appSlug}/updates`, its common continuation
+`/v1/apps/{appSlug}/updates/{generation}-{page}` and the bucket routes above
+for feed reads. Keep POST
 `/v1/publisher/{appSlug}/{scan,commit,signalled}` private. All readers fetch
 the same pages, with no query, authorization, cookies or receipt identifiers.
 Reject credential-bearing requests at the edge before cache lookup. Allow
@@ -84,9 +144,12 @@ public caching for at most 60 seconds with mandatory revalidation. Never
 serve stale responses. A mixed generation or HTTP 409 means discard the
 partial result and restart from the first page on the next refresh.
 
-One app supports 128 active receipts. Additional submissions still deliver
-with `withoutFollow`. Drain any larger existing population before enabling
-the worker. Each pass reads at most 128 outcomes (2 KiB each) with a shared
+Admission has no receipt cap. The v1 feed serves at most 128 entries, the
+128 that expire first, in eight pages of 16; a 1.8.0 reader whose entry falls
+outside them gets no update. A scan or commit without `bucket` (the v1
+publisher) fails above 128 active receipts, so publish per bucket before the
+population passes 128.
+Each pass reads at most 128 outcomes (2 KiB each) with a shared
 120-second network deadline. A commit checks the complete active, acknowledged
 set, receipt identities and generation in one transaction. Re-encrypt and
 shuffle every slot on each new generation. The pending signal is durable.
