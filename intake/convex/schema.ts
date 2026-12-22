@@ -86,6 +86,8 @@ export default defineSchema({
     // Bucket depth readers fetch at; set by the first commit at a new depth.
     depth: v.optional(v.number()),
     pending: v.boolean(),
+    // Buckets the pending wake names; absent while pending means every device (v1 signal).
+    wake: v.optional(v.array(v.string())),
     observedAt: v.number(),
   }).index("by_app", ["appSlug"]),
 

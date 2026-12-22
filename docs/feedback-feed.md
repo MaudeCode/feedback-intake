@@ -119,7 +119,13 @@ POST `commit` with the same `bucket`, the bucket's complete acknowledged set as
 `keyId`. Each commit is its own transaction, rewrites only that bucket, takes
 the next feed generation and must be at the current target depth. The first
 commit at a deeper depth moves readers to it; commit every bucket at that
-depth before signalling.
+depth before signalling. A bucket scan answers `committed: false` until then.
+
+Each run, the publisher scans every bucket at the depth, reads each followed
+report's outcome once, and commits only the buckets whose receipts changed,
+need resealing under a new key, or are not yet committed at the depth, empty
+ones included. A commit's `wake` names the buckets its `changes` alert; intake
+keeps them with the pending signal until `signalled`.
 
 ### Guarantee and residual risks
 
@@ -150,12 +156,17 @@ its entries were sealed at, as Xenon 1.8.0 requires. While 1.8.0 is supported
 the publisher commits both. A scan or commit without `bucket` (the v1 path)
 fails above 128 active receipts, so past 128 the v1 snapshot stops updating:
 its entries stay until their receipts expire and later followers get none.
-Each pass reads at most 128 outcomes (2 KiB each) with a shared
-120-second network deadline. A commit checks the complete active, acknowledged
+Each pass reads every followed report's outcome (2 KiB each), eight at a time,
+with a shared 120-second network deadline, until Kanvil can list only changed
+outcomes (KAN-159). A commit checks the complete active, acknowledged
 set, receipt identities and generation in one transaction. Re-encrypt and
-shuffle every slot on each new generation. The pending signal is durable.
-Only the topic and generation go to the relay, which coalesces wakes. A
-repeated generation after a lost response is safe. Only a newly reached
+shuffle every v1 slot on each new v1 generation. The pending signal is durable.
+After a run's commits the publisher sends one v2 signal with the final
+generation and the buckets that alerted, which the relay coalesces. A v1
+milestone names its receipt's bucket; every v1 device follows `""`, so it
+wakes. A pending signal without named buckets (from before buckets) goes out
+as v1 and wakes every device. A repeated generation after a lost response is
+safe. Only a newly reached
 `ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix` or
 `available` milestone wakes devices. `closedWithoutFix` always carries its
 reason; a target cancelled after promotion closes with `no_action`. `fixReady`
