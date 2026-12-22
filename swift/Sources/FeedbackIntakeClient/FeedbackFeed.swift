@@ -75,8 +75,10 @@ extension FeedbackClient {
 /// The current bucket depth and the buckets fetched for local readers. Keep it and pass it
 /// back as `previous` on the next refresh, so unchanged buckets revalidate with 304.
 public struct FeedbackBuckets: Sendable {
-    /// Every bucket page, at most 256 envelopes, fits the default transport's bound.
-    static let pageLimit = 1088 * 1024
+    /// Intake pads a bucket to 64 envelopes, but serves every live entry of a fuller one, up to
+    /// its 256-entry read limit. That page is 1,092,147 JSON bytes: 256 envelopes of 4,265 bytes
+    /// (a 32-character key ID) and a 24-bit bucket name. The default transport's bound adds 3.5 KiB.
+    static let pageLimit = 1070 * 1024
     public let depth: Int
     fileprivate let tag: String?
     fileprivate let pages: [String: (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])]

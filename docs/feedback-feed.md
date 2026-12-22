@@ -196,8 +196,8 @@ match also requires it to equal the page generation. Persist a match and its
 revision atomically, replacing the prior window. The final event is
 authoritative. Ignore nil matches and discard replies for forgotten reports.
 Never use an unauthenticated generation alone to advance a cursor. The
-default transport bounds each response to 1088 KiB, enough for a bucket page
-of 256 envelopes; a v1 page must still fit 72 KiB, at most eight pages of 16
+default transport bounds each response to 1070 KiB, enough for a bucket page
+of 256 envelopes (see "Reading a bucket"); a v1 page must still fit 72 KiB, at most eight pages of 16
 envelopes. Each local reader attempts at most 256 opens. Custom transports must
 enforce the same byte, redirect and credential restrictions.
 
