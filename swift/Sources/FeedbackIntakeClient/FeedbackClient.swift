@@ -84,7 +84,7 @@ public struct FeedbackClient: Sendable {
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             var data = Data()
             for try await byte in bytes {
-                guard data.count < FeedbackFeed.pageLimit else { throw FeedbackRefusal.invalid }
+                guard data.count < FeedbackBuckets.pageLimit else { throw FeedbackRefusal.invalid }
                 data.append(byte)
             }
             return (data, http)
