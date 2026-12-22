@@ -40,6 +40,15 @@ type Stage =
   | "fixReady"
   | "available"
   | "closedWithoutFix";
+// Xenon alerts on these stages only; others reach devices on their next refresh.
+// `fixReady` waits for `available`, so followers hear about a fix they can install.
+const wakes = new Set<Stage>([
+  "ticketCreated",
+  "confirmedExisting",
+  "inProgress",
+  "closedWithoutFix",
+  "available",
+]);
 type Channel = Pick<Build, "channel" | "version"> & { build: string; note: string };
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
 type History = { revision: number; events: Event[] };
@@ -134,7 +143,6 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
   if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
-  // Xenon alerts on these stages only; others reach devices on their next refresh.
-  const alert = reached && !["accepted", "closedWithoutFix"].includes(current.stage);
+  const alert = reached && wakes.has(current.stage);
   return { state: JSON.stringify(history), events: history.events, alert };
 }
