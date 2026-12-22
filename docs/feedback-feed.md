@@ -181,22 +181,33 @@ Cached ciphertext can survive removal for the cache lifetime and copies
 already downloaded cannot be recalled. Ciphertexts expire with their receipt. Audience size,
 update timing and network addresses can still reveal activity.
 
-Call `feedbackFeed()` once and reuse its result with each local
-`updateReader(requestId:after:)`. Call `match(_:publishers:now:)` off the main
-actor with independently provisioned pins. Persist a match and its revision
-atomically, replacing the prior window. The final event is authoritative.
-Ignore nil matches and discard replies for forgotten reports. Never use the
-unauthenticated page generation alone to advance a cursor. The default
-transport bounds each page to 72 KiB, at most eight pages of 16 envelopes.
-Each local reader attempts at most 128 opens. Custom transports must enforce
-the same byte, redirect and credential restrictions.
+Load each local `updateReader(requestId:after:)`, call
+`feedbackBuckets(for:previous:)` once per refresh with all of them, and keep
+its result to pass as `previous` next time: the depth and every unchanged
+bucket then revalidate with `If-None-Match`, and only the readers' own buckets
+are fetched. `bucketPrefix(depth:)` on a reader with the result's `depth`
+gives the prefix to register with the relay; register again when the depth
+grows. A bucket answering 409 is left out until the next refresh. Builds that
+still read the v1 whole feed call `feedbackFeed()` once instead. Call
+`match(_:publishers:now:)` with either result off the main actor with
+independently provisioned pins. A bucket match takes the envelope's
+authenticated revision, the generation that bucket was committed at; a v1
+match also requires it to equal the page generation. Persist a match and its
+revision atomically, replacing the prior window. The final event is
+authoritative. Ignore nil matches and discard replies for forgotten reports.
+Never use an unauthenticated generation alone to advance a cursor. The
+default transport bounds each response to 1070 KiB, enough for a bucket page
+of 256 envelopes (see "Reading a bucket"); a v1 page must still fit 72 KiB, at most eight pages of 16
+envelopes. Each local reader attempts at most 256 opens. Custom transports must
+enforce the same byte, redirect and credential restrictions.
 
 The [v1 envelope](../README.md#update-envelope-v1) carries the generation as
 its authenticated revision. ASCII spaces pad the message to 3056 bytes before
 sealing. The payload is UTF-8 JSON with `expiresAt` in Unix milliseconds and
 ordered `events` matching [FeedbackMilestone](../swift/Sources/FeedbackIntakeClient/FeedbackFeed.swift).
-The [synthetic fixture](../intake/tests/feed-v1.json) contains disposable keys
-and a third-generation snapshot after a same-version beta rebuild.
+The [synthetic fixture](../intake/tests/feed-v1.json) contains disposable keys,
+their 24-bit bucket prefixes and a third-generation snapshot after a
+same-version beta rebuild.
 
 Distribute the next pin before rotating the key and key ID together. Retain
 the old pin until every receipt sealed under it has expired or been resealed. Never rewind the generation counter.

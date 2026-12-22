@@ -523,19 +523,24 @@ extension FeedbackIntakeClientTests {
 }
 
 extension FeedbackIntakeClientTests {
-    func testSharedPublisherSnapshotMatchesLocallyAfterMissingRebuild() async throws {
-        // Two independent synthetic receipts and the actual publisher's third common snapshot.
-        struct Vector: Decodable {
-            let pin: Data
-            let keys: [Data]
-        }
+    /// Two independent synthetic receipts, their bucket prefixes and the actual publisher's third common snapshot.
+    private struct FeedVector: Decodable {
+        let pin: Data
+        let keys: [Data]
+        let prefixes: [String]
+    }
+
+    private func feedFixture() throws -> (FeedVector, [[String: Any]]) {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appending(path: "intake/tests/feed-v1.json"))
-        let vector = try JSONDecoder().decode(Vector.self, from: data)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let snapshot = try XCTUnwrap(object["snapshot"] as? [String: Any])
-        let envelopes = try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]])
+        return (try JSONDecoder().decode(FeedVector.self, from: data), try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]]))
+    }
+
+    func testSharedPublisherSnapshotMatchesLocallyAfterMissingRebuild() async throws {
+        let (vector, envelopes) = try feedFixture()
         let transport = RecordedTransport([
             { _ in (try JSONSerialization.data(withJSONObject: ["generation": 3, "envelopes": [envelopes[0]], "next": "3-1"]), 200, [:]) },
             { _ in (try JSONSerialization.data(withJSONObject: ["generation": 3, "envelopes": [envelopes[1]]]), 200, [:]) },
@@ -566,6 +571,83 @@ extension FeedbackIntakeClientTests {
             XCTAssertEqual(events.last?.channels.map(\.channel), [.testflight, .store])
             XCTAssertEqual(reader.revision, 3)
             XCTAssertNil(reader.match(feed, publishers: pins, now: now))
+        }
+    }
+}
+
+extension FeedbackIntakeClientTests {
+    func testBucketReadersFetchOnlyTheirBucketsAndFollowDepthGrowth() async throws {
+        let (vector, envelopes) = try feedFixture()
+        let pins = ["first": vector.pin]
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let readers = try vector.keys.map { try FeedbackUpdateReader(privateKey: $0, appId: "xenon", after: 1) }
+        XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 24) }, vector.prefixes)
+        XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 0) }, ["", ""])
+        XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 4) }, ["1000", "1001"])
+        let dummy: [String: Any] = [
+            "version": 1, "keyId": "first",
+            "enc": Data((0..<65).map { _ in UInt8.random(in: 0...255) }).base64EncodedString(),
+            "ciphertext": Data((0..<3072).map { _ in UInt8.random(in: 0...255) }).base64EncodedString(),
+        ]
+        func page(_ bucket: String, _ real: [[String: Any]], tag: String) throws -> (Data, Int, [String: String]) {
+            let body: [String: Any] = ["bucket": bucket, "envelopes": real + Array(repeating: dummy, count: 64 - real.count)]
+            return (try JSONSerialization.data(withJSONObject: body), 200, ["ETag": tag])
+        }
+        let transport = RecordedTransport([
+            // Depth 1: both receipts share bucket 1, fetched once.
+            { _ in (Data(#"{"depth":1}"#.utf8), 200, ["ETag": #""d1""#]) },
+            { _ in try page("1", envelopes, tag: #""b1""#) },
+            // Unchanged: both revalidate with 304.
+            { _ in (Data(), 304, ["ETag": #""d1""#]) },
+            { _ in (Data(), 304, ["ETag": #""b1""#]) },
+            // Depth grows to 4 while followed; bucket 1001 is not committed yet.
+            { _ in (Data(#"{"depth":4}"#.utf8), 200, ["ETag": #""d4""#]) },
+            { _ in try page("1000", [envelopes[0]], tag: #""b1000""#) },
+            { _ in (Data("{}".utf8), 409, [:]) },
+            // Next refresh: 1000 unchanged, 1001 committed.
+            { _ in (Data(), 304, ["ETag": #""d4""#]) },
+            { _ in (Data(), 304, ["ETag": #""b1000""#]) },
+            { _ in try page("1001", [envelopes[1]], tag: #""b1001""#) },
+        ])
+        let (client, _) = followClient(transport)
+        var matched = readers
+        let first = try await client.feedbackBuckets(for: readers)
+        XCTAssertEqual(first.depth, 1)
+        for index in matched.indices {
+            let events = try XCTUnwrap(matched[index].match(first, publishers: pins, now: now))
+            XCTAssertEqual(events.map(\.stage), [.accepted, .available, .available, .available])
+            XCTAssertEqual(matched[index].revision, 3)
+        }
+        var stranger = try FeedbackUpdateReader(privateKey: P256.KeyAgreement.PrivateKey().rawRepresentation, appId: "xenon", after: 0)
+        XCTAssertNil(stranger.match(first, publishers: pins, now: now))
+
+        let unchanged = try await client.feedbackBuckets(for: readers, previous: first)
+        for index in matched.indices { XCTAssertNil(matched[index].match(unchanged, publishers: pins, now: now)) }
+        var fresh = readers[0]
+        XCTAssertNotNil(fresh.match(unchanged, publishers: pins, now: now), "A 304 reuses the cached bucket")
+
+        let grown = try await client.feedbackBuckets(for: readers, previous: unchanged)
+        XCTAssertEqual(grown.depth, 4)
+        var a = readers[0], b = readers[1]
+        XCTAssertEqual(try XCTUnwrap(a.match(grown, publishers: pins, now: now)).count, 4)
+        XCTAssertNil(b.match(grown, publishers: pins, now: now), "An uncommitted bucket waits for the next refresh")
+        let settled = try await client.feedbackBuckets(for: readers, previous: grown)
+        XCTAssertEqual(try XCTUnwrap(b.match(settled, publishers: pins, now: now)).count, 4)
+
+        XCTAssertEqual(transport.requests.map { $0.url?.path }, [
+            "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1",
+            "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1",
+            "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1000", "/v1/apps/xenon/buckets/p1001",
+            "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1000", "/v1/apps/xenon/buckets/p1001",
+        ])
+        XCTAssertEqual(transport.requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }, [
+            nil, nil, #""d1""#, #""b1""#, #""d1""#, nil, nil, #""d4""#, #""b1000""#, nil,
+        ])
+        for request in transport.requests {
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         }
     }
 }

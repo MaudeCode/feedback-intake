@@ -1,6 +1,9 @@
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
+import { createECDH } from "node:crypto";
 import { expect, it } from "vitest";
+import { bucketKey, maximumDepth } from "../convex/lib/feed";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates";
+import feed from "./feed-v1.json";
 import fixture from "./update-v1.json";
 
 const suite = new CipherSuite({
@@ -76,4 +79,16 @@ it("pads with dummies shaped exactly like a padded sealed update", async () => {
   expect(shape(dummy)).toEqual(shape(real));
   await suite.kem.deserializePublicKey(Buffer.from(dummy.enc, "base64"));
   expect(dummy.enc).not.toBe((await dummyFeedbackUpdate("next")).enc);
+});
+
+it("derives the shared fixture's bucket prefixes from each receipt's raw public key", async () => {
+  const prefixes = await Promise.all(
+    feed.keys.map(async (key) => {
+      const ecdh = createECDH("prime256v1");
+      ecdh.setPrivateKey(Buffer.from(key, "base64"));
+      const bits = (await bucketKey(ecdh.getPublicKey().toString("base64url"))).toString(2);
+      return bits.padStart(32, "0").slice(0, maximumDepth);
+    }),
+  );
+  expect(prefixes).toEqual(feed.prefixes);
 });

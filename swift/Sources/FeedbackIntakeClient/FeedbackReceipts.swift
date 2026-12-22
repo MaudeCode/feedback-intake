@@ -150,7 +150,7 @@ public struct FeedbackUpdateReader: Sendable {
         let payload: Data
     }
 
-    private let key: P256.KeyAgreement.PrivateKey
+    let key: P256.KeyAgreement.PrivateKey
     private let appId: String
     public private(set) var revision: UInt32
 
