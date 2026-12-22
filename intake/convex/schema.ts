@@ -89,6 +89,8 @@ export default defineSchema({
     // Buckets the pending wake names; absent while pending means every device (v1 signal).
     wake: v.optional(v.array(v.string())),
     observedAt: v.number(),
+    // Kanvil's opaque feedback-outcomes cursor, saved after a run's commits.
+    outcomeCursor: v.optional(v.string()),
   }).index("by_app", ["appSlug"]),
 
   // Dummy envelopes padding each bucket page to `slots`, replaced on every bucket commit.

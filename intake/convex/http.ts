@@ -853,7 +853,7 @@ http.route({
     if (!expected || !token || !timingSafeEqual(await sha256Hex(token), expected))
       return json(401, {});
     const headers = { "cache-control": "no-store" };
-    if (!["scan", "commit", "signalled"].includes(operation)) return json(404, {});
+    if (!["scan", "commit", "signalled", "cursor"].includes(operation)) return json(404, {});
     const bytes = await readBounded(request, 960 * 1024);
     if (!bytes) return json(413, {});
     try {
@@ -867,6 +867,12 @@ http.route({
         );
       if (operation === "signalled") {
         await ctx.runMutation(internal.feed.signalled, { appSlug, generation: body.generation });
+      } else if (operation === "cursor") {
+        await ctx.runMutation(internal.feed.cursor, {
+          appSlug,
+          generation: body.generation,
+          cursor: body.cursor,
+        });
       } else if (!(await ctx.runMutation(internal.feed.commit, { ...body, appSlug })))
         return json(409, {});
       return json(200, {}, headers);

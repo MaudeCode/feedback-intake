@@ -1,6 +1,6 @@
 import { createHmac, createPrivateKey, createPublicKey, randomInt } from "node:crypto";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates.ts";
-import { reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
+import { cachedOutcome, reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
 import type { internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
@@ -150,19 +150,73 @@ export async function publish(
   );
   const buckets = depth ? await pool(prefixes, (p) => scan(p).then((s) => s!)) : [head];
   const v1 = await scan();
-  // One outcome read per followed report per run, whichever feeds it appears in.
-  // ponytail: polls every report each run, 8 at a time, in the shared deadline;
-  // read only changed outcomes once Kanvil offers that query (KAN-159).
+  const feeds = [...buckets, ...(v1 ? [v1] : [])];
   const reports = new Map<string, Scan["receipts"][number]["inbox"]>();
-  for (const { receipts } of [...buckets, ...(v1 ? [v1] : [])])
-    for (const { inbox } of receipts) {
+  // The outcome every receipt of a report last reconciled; null when one lacks it or they differ.
+  const cached = new Map<string, Outcome | null>();
+  for (const { receipts } of feeds)
+    for (const { inbox, state } of receipts) {
       if (inbox.kanvilProjectId !== inboxId || !uuid.test(inbox.ticketId))
         throw new Error("Unexpected inbox");
-      reports.set(inbox.ticketId, inbox);
+      const id = inbox.ticketId;
+      reports.set(id, inbox);
+      const kept = cachedOutcome(state);
+      const prior = cached.get(id);
+      const same = prior === undefined || JSON.stringify(prior) === JSON.stringify(kept);
+      cached.set(id, kept && same ? kept : null);
     }
-  const outcomes = new Map(
-    await pool([...reports.keys()], async (id) => [id, await outcome(id)] as const),
+  // Read only the outcomes Kanvil lists as changed since the saved cursor. Without a cursor
+  // or a usable list, read every followed report's outcome, eight at a time.
+  const listing = await changes(head.cursor).catch(() => null);
+  const full = head.cursor === undefined || !listing;
+  if (head.cursor !== undefined && !listing)
+    console.warn("Feedback change list unavailable; reading every outcome");
+  const read = [...reports.keys()].filter((id) => {
+    const kept = cached.get(id);
+    const listed = listing?.revisions.get(id);
+    return full || !kept || (listed !== undefined && listed !== kept.revision);
+  });
+  const outcomes = new Map<string, Outcome | null>(
+    [...reports.keys()].map((id) => [id, cached.get(id)!]),
   );
+  for (const [id, fresh] of await pool(read, async (id) => [id, await outcome(id)] as const))
+    outcomes.set(id, fresh);
+  async function changes(cursor?: string) {
+    const revisions = new Map<string, number>();
+    // ponytail: at most 200 pages of 500 changes per run; past that the run reads every outcome.
+    for (let page = 0; page < 200; page++) {
+      const url = new URL(c.kanvil + "/api/v1/projects/" + inboxId + "/feedback-outcomes");
+      url.searchParams.set("limit", "500");
+      if (cursor !== undefined) url.searchParams.set("cursor", cursor);
+      const res = await request(url.href, c.feedbackToken);
+      // 410 means a cursor from another route: list again from the start next run.
+      if (res.status !== 200) {
+        await res.body?.cancel();
+        throw new Error("Change list unavailable");
+      }
+      const list = await boundedJSON<{
+        items: { reportId: string; revision: number }[];
+        cursor: string;
+        hasMore: boolean;
+      }>(res, 128 * 1024);
+      if (
+        !Array.isArray(list?.items) ||
+        typeof list.cursor !== "string" ||
+        !list.cursor ||
+        list.cursor.length > 1024 ||
+        typeof list.hasMore !== "boolean"
+      )
+        throw new Error("Invalid change list");
+      for (const { reportId, revision } of list.items) {
+        if (typeof reportId !== "string" || !Number.isSafeInteger(revision))
+          throw new Error("Invalid change list");
+        revisions.set(reportId, revision);
+      }
+      cursor = list.cursor;
+      if (!list.hasMore) return { cursor, revisions };
+    }
+    throw new Error("Change list too long");
+  }
   async function outcome(id: string) {
     const res = await request(
       c.kanvil + "/api/v1/projects/" + inboxId + "/tickets/" + id + "/feedback-outcome",
@@ -266,6 +320,9 @@ export async function publish(
       for (const prefix of wake) alerted(prefix);
     }
   }
+  // Save the cursor only once every commit landed; a failed list clears it for a full read.
+  if (listing?.cursor !== head.cursor)
+    await intake("cursor", { generation, cursor: listing?.cursor });
   // The relay takes at most 512 buckets; more, like an unnamed wake, wakes every device.
   if (head.pending || wakes?.length)
     await wake(generation, wakes?.length && wakes.length <= 512 ? wakes : undefined);

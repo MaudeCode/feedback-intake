@@ -760,6 +760,9 @@ describe("private receipt", () => {
     };
     const signals: unknown[] = [];
     const control = { failure: 0, relay: 202, beforeCommit: async () => {} };
+    // Kanvil's change list: each cursor remembers the revisions it has listed.
+    const cursors = new Map<string, Map<string, number>>();
+    const reads: string[] = [];
     const send: typeof fetch = async (input, init) => {
       const url = new URL(String(input));
       const token = new Headers(init?.headers).get("authorization");
@@ -780,7 +783,21 @@ describe("private receipt", () => {
         signals.push(body);
         return new Response(null, { status: control.relay });
       }
+      if (url.pathname === "/api/v1/projects/" + config.inboxId + "/feedback-outcomes") {
+        if (token !== "Bearer reader") throw new Error("Unexpected request");
+        if (control.failure) return new Response(null, { status: control.failure });
+        const from = url.searchParams.get("cursor");
+        const seen = from === null ? new Map<string, number>() : cursors.get(from);
+        if (!seen) return new Response(null, { status: 410 });
+        const cursor = "c" + cursors.size;
+        cursors.set(cursor, new Map([...outcomes].map(([id, o]) => [id, o.revision])));
+        const items = [...outcomes.values()]
+          .filter((o) => seen.get(o.reportId) !== o.revision)
+          .map(({ reportId, revision }) => ({ reportId, revision }));
+        return Response.json({ items, cursor, hasMore: false });
+      }
       const id = url.pathname.split("/").at(-2)!;
+      reads.push(id);
       if (
         url.href !==
           config.kanvil +
@@ -818,8 +835,44 @@ describe("private receipt", () => {
       pin,
       backend,
       submit: sendReport,
+      cursors,
+      reads,
     };
   }
+
+  it("reads only outcomes Kanvil lists as changed, and every outcome when the list fails", async () => {
+    const { run, outcomes, reads, control, backend, cursors } = await publisherSetup(3);
+    const ids = [...outcomes.keys()];
+    const cursor = async () =>
+      (await backend.query(internal.feed.scan, { appSlug: "xenon" })).cursor;
+    const pass = async () => {
+      reads.length = 0;
+      await run();
+      return reads.sort();
+    };
+    const change = (id: string) =>
+      Object.assign(outcomes.get(id)!, { progress: "in_progress" }).revision++;
+    // The first run has no cursor: it reads every outcome, then keeps the cursor it listed.
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBe("c0");
+    change(ids[1]);
+    expect(await pass()).toEqual([ids[1]]);
+    // A failed commit leaves the cursor, so the next run reads the change again.
+    change(ids[2]);
+    control.beforeCommit = async () => {
+      throw new Error("Intake down");
+    };
+    await expect(run()).rejects.toThrow();
+    expect(await cursor()).toBe("c1");
+    control.beforeCommit = async () => {};
+    expect(await pass()).toEqual([ids[2]]);
+    // A 410 for a foreign cursor reads every outcome and clears the cursor.
+    cursors.clear();
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBeUndefined();
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBe("c0");
+  });
 
   it("counts follows still waiting for the bridge's inbox acknowledgement", async () => {
     const { run, submit } = await publisherSetup();

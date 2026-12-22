@@ -24,6 +24,8 @@ const snapshot = v.object({
   // Buckets the pending wake names; absent while pending means every device.
   wake: v.optional(v.array(v.string())),
   observedAt: v.number(),
+  // Kanvil's feedback-outcomes cursor; absent means the next run reads every outcome.
+  cursor: v.optional(v.string()),
   // For a bucket scan: whether the bucket has been committed at the current depth.
   committed: v.optional(v.boolean()),
   // The depth to commit buckets at; a bucket scan at any other depth returns no receipts.
@@ -62,6 +64,7 @@ export const scan = internalQuery({
       pending: head?.pending ?? false,
       ...(head?.pending && head.wake && { wake: head.wake }),
       observedAt: head?.observedAt ?? 0,
+      ...(head?.outcomeCursor !== undefined && { cursor: head.outcomeCursor }),
       ...(committed !== undefined && { committed }),
       depth,
       awaiting: rows.filter((r) => !r.inbox).length,
@@ -180,6 +183,7 @@ export const commit = internalMutation({
       depth: Math.max(depth, head?.depth ?? 0),
       pending: changes || !!head?.pending,
       ...pendingWake(head, changes, wake),
+      ...(head?.outcomeCursor !== undefined && { outcomeCursor: head.outcomeCursor }),
     };
     if (head) await ctx.db.replace(head._id, next);
     else await ctx.db.insert("feedbackFeeds", next);
@@ -205,6 +209,19 @@ function storedBucket(ctx: Pick<QueryCtx, "db">, appSlug: string, prefix: string
     )
     .unique();
 }
+
+/** Saves Kanvil's outcome cursor, or clears it, if no commit has happened since `generation`. */
+export const cursor = internalMutation({
+  args: { appSlug: v.string(), generation: v.number(), cursor: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { appSlug, generation, cursor }) => {
+    const head = await feedHead(ctx, appSlug);
+    if (cursor !== undefined && (!cursor || cursor.length > 1024))
+      throw new Error("Invalid cursor");
+    if (head?.generation === generation) await ctx.db.patch(head._id, { outcomeCursor: cursor });
+    return null;
+  },
+});
 
 export const signalled = internalMutation({
   args: { appSlug: v.string(), generation: v.number() },
