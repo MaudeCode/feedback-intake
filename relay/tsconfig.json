@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2024"],
     "strict": true,
+    "erasableSyntaxOnly": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,

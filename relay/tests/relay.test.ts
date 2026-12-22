@@ -1,8 +1,9 @@
 import { once } from "node:events";
-import { createHmac } from "node:crypto";
+import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { createRelay, type Route } from "../relay.ts";
@@ -18,13 +19,15 @@ const signalKey = Buffer.alloc(32, 2);
 const start = 1_800_000_000_000;
 const minute = 60_000;
 const cleanup: (() => Promise<void>)[] = [];
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-async function fixture(enabled = true) {
+async function fixture(enabled = true, seed?: (path: string) => void) {
   const directory = mkdtempSync(join(tmpdir(), "wake-"));
   const path = join(directory, "state");
+  seed?.(path);
   let now = start;
   const deliveries: string[] = [];
   const results: (Awaited<ReturnType<Route["send"]>> | (() => ReturnType<Route["send"]>))[] = [];
@@ -77,7 +80,16 @@ async function fixture(enabled = true) {
       { app, generation },
       createHmac("sha256", secret).update(`v1\n${app}\n${generation}`).digest("hex"),
     );
+  const bucketSignal = (generation: number, prefixes: string[]) =>
+    post(
+      "signal",
+      { app: "one", generation, prefixes },
+      createHmac("sha256", signalKey)
+        .update(["v2", "one", generation, ...prefixes].join("\n"))
+        .digest("hex"),
+    );
   return {
+    bucketSignal,
     secondWriter() {
       const second = open();
       second.server.close();
@@ -256,6 +268,15 @@ test("refresh during delivery cannot replay the same wake or lose the replacemen
   expect(await f.signal(2)).toBe(202);
   await f.tick(30);
   expect(f.deliveries.at(-1)).toContain(replacement);
+  // Rotating only the capability keeps the token: the stale response still has no authority.
+  expect(await f.signal(3)).toBe(202);
+  f.results.push(async () => {
+    refreshed = await f.post("refresh", { ...scope, token: replacement, nextCapability: other });
+    return "invalid";
+  });
+  await f.tick(30);
+  expect(refreshed).toBe(204);
+  expect(await f.post("refresh", { ...scope, token: replacement }, other)).toBe(204);
 });
 
 test("re-enabling the relay discards wakes queued before shutdown", async () => {
@@ -278,4 +299,95 @@ test("the APNs token cannot double as the device capability", async () => {
   expect(await f.post("register", registration)).toBe(204);
   expect(await f.post("refresh", { ...registration, nextCapability: token })).toBe(400);
   expect(await f.post("unsubscribe", scope)).toBe(204);
+});
+
+const deep = "101100111000101011";
+
+test("bucket signals wake only subscriptions whose prefix covers a changed bucket", async () => {
+  const f = await fixture();
+  const third = "ef".repeat(32);
+  expect(await f.post("register", { ...registration, prefixes: ["10", "0"] })).toBe(204);
+  expect(await f.post("register", { ...scope, token: replacement, prefixes: [deep] }, other)).toBe(
+    204,
+  );
+  // A v1 client follows every bucket.
+  expect(await f.post("register", { ...scope, token: third }, "56".repeat(32))).toBe(204);
+  expect(
+    await f.post("register", { ...scope, token: "aa".repeat(32), prefixes: [] }, "78".repeat(32)),
+  ).toBe(400);
+  expect(readFileSync(f.path).includes(deep)).toBe(false);
+  // The depth grew from 2 to 18 bits: the coarser "10" still covers the changed bucket.
+  expect(await f.bucketSignal(1, ["111", deep])).toBe(202);
+  await f.tick();
+  const woken = () => f.deliveries.map((item) => item.split("/")[2]).sort();
+  expect(woken()).toEqual([token, replacement, third].sort());
+  expect(await f.bucketSignal(2, ["11"])).toBe(202);
+  await f.tick(30);
+  expect(f.deliveries.at(-1)).toContain(third);
+  expect(f.deliveries).toHaveLength(4);
+  expect(
+    await f.post(
+      "signal",
+      { app: "one", generation: 3, prefixes: ["0"] },
+      createHmac("sha256", signalKey).update("v1\none\n3").digest("hex"),
+    ),
+  ).toBe(401);
+});
+
+test("a token gets at most one wake per 30 minutes however many of its buckets change", async () => {
+  const f = await fixture();
+  expect(await f.post("register", { ...registration, prefixes: ["0", "1"] })).toBe(204);
+  expect(await f.bucketSignal(1, ["0"])).toBe(202);
+  await f.tick();
+  expect(await f.bucketSignal(2, ["1"])).toBe(202);
+  expect(await f.signal(3)).toBe(202);
+  await f.tick(29);
+  expect(f.deliveries).toHaveLength(1);
+  await f.restart();
+  await f.tick(1);
+  expect(f.deliveries).toHaveLength(2);
+  await f.tick(30);
+  expect(f.deliveries).toHaveLength(2);
+});
+
+test("a v1 store migrates to per-subscription rows with its window, queue and owners", async () => {
+  const f = await fixture(true, (path) => {
+    const db = new DatabaseSync(path);
+    db.exec("CREATE TABLE apps (id TEXT PRIMARY KEY, sealed BLOB NOT NULL) STRICT");
+    const device = (credential: string, device: string, due?: number) => ({
+      owner: sha256(credential),
+      environment: "sandbox",
+      token: device,
+      expires: start + 60 * minute,
+      due,
+    });
+    // The old process stopped mid-broadcast: one device's attempt is still due now.
+    const state = {
+      generation: 4,
+      pending: true,
+      next: start + 10 * minute,
+      devices: [device(owner, token), device(other, replacement, start)],
+    };
+    const iv = Buffer.alloc(12, 7);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from("one"));
+    const body = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()]);
+    db.prepare("INSERT INTO apps VALUES (?,?)").run(
+      "one",
+      Buffer.concat([iv, cipher.getAuthTag(), body]),
+    );
+    db.close();
+  });
+  expect(await f.signal(4)).toBe(409);
+  await f.tick();
+  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual([replacement]);
+  await f.tick(9);
+  expect(f.deliveries).toHaveLength(1);
+  await f.tick(1);
+  expect(f.deliveries).toHaveLength(2);
+  expect(await f.post("unsubscribe", scope, other)).toBe(204);
+  expect(await f.post("refresh", { ...registration, prefixes: ["1"] })).toBe(204);
+  expect(await f.bucketSignal(5, ["0"])).toBe(202);
+  await f.tick(30);
+  expect(f.deliveries).toHaveLength(2);
 });

@@ -6,9 +6,10 @@
 	}
 }
 
+# Argument: body size limit. Device paths take 1KB, bucket signals 16KB.
 (relay) {
 	request_body {
-		max_size 1KB
+		max_size {args[0]}
 	}
 	reverse_proxy 127.0.0.1:8080 {
 		header_up -X-Forwarded-For
@@ -25,7 +26,7 @@
 {$RELAY_HOST} {
 	@client expression `{method} == "POST" && {uri} in ["/v1/register", "/v1/refresh", "/v1/unsubscribe"]`
 	handle @client {
-		import relay
+		import relay 1KB
 	}
 	handle {
 		respond 404
@@ -38,7 +39,7 @@ https://{$SIGNAL_HOST}:9443 {
 	tls internal
 	@signal expression `{method} == "POST" && {uri} == "/v1/signal"`
 	handle @signal {
-		import relay
+		import relay 16KB
 	}
 	handle {
 		respond 404
@@ -51,7 +52,7 @@ https://{$SIGNAL_HOST}:10443 {
 	tls internal
 	@metrics expression `{method} == "GET" && {uri} == "/metrics"`
 	handle @metrics {
-		import relay
+		import relay 1KB
 	}
 	handle {
 		respond 404
