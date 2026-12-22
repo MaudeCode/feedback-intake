@@ -91,7 +91,12 @@ the worker. Each pass reads at most 128 outcomes (2 KiB each) with a shared
 set, receipt identities and generation in one transaction. Re-encrypt and
 shuffle every slot on each new generation. The pending signal is durable.
 Only the topic and generation go to the relay, which coalesces wakes. A
-repeated generation after a lost response is safe. Refreshes alone need no wake.
+repeated generation after a lost response is safe. Only a newly reached
+`ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix` or
+`available` milestone wakes devices. `closedWithoutFix` always carries its
+reason; a target cancelled after promotion closes with `no_action`. `fixReady`
+stays in the feed without a wake, so fix alerts wait until an update is
+available. Other changes reach devices on their next refresh.
 
 The receipt row holds the last four observations, lifecycle revision and
 one padded envelope. No target or build SHA enters the history. Revocation

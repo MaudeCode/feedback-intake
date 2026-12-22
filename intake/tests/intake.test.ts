@@ -918,28 +918,47 @@ describe("private receipt", () => {
   });
 
   it("wakes devices only when a report gains a milestone the app alerts on", async () => {
-    const { run, backend, outcomes, signals, control } = await publisherSetup();
+    const { run, backend, outcomes, signals, control, build } = await publisherSetup();
     const [outcome] = outcomes.values();
     const set = (next: Partial<Outcome>) =>
       Object.assign(outcome, { targetId: undefined, progress: undefined, ...next }).revision++;
+    const latest = async () =>
+      JSON.parse(
+        (await backend.query(internal.feed.scan, { appSlug: "xenon" })).receipts[0].state!,
+      ).events.at(-1);
+    build.available = false;
     await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
     outcome.revision++;
     await run();
     await run();
-    set({ disposition: "closed", reason: "no_action" });
-    await run();
+    for (const reason of ["cannot_reproduce", "out_of_scope", "no_action"]) {
+      set({ disposition: "closed", reason });
+      await run();
+      expect(await latest()).toEqual({ stage: "closedWithoutFix", reason, channels: [] });
+    }
     control.failure = 403;
     await run();
     control.failure = 0;
-    set({ disposition: "promoted", targetId: randomUUID(), progress: "in_progress" });
+    const targetId = randomUUID();
+    set({ disposition: "promoted", targetId, progress: "in_progress" });
     control.relay = 503;
     await expect(run()).rejects.toThrow("Relay unavailable");
     control.relay = 202;
     outcome.revision++;
     await run();
+    set({ disposition: "promoted", targetId, progress: "cancelled" });
     await run();
-    expect((await backend.query(internal.feed.scan, { appSlug: "xenon" })).generation).toBe(6);
-    expect(signals).toEqual([1, 5, 6].map((generation) => ({ app: "app.example", generation })));
+    await run();
+    expect(await latest()).toEqual({
+      stage: "closedWithoutFix",
+      reason: "no_action",
+      channels: [],
+    });
+    expect((await backend.query(internal.feed.scan, { appSlug: "xenon" })).generation).toBe(9);
+    expect(signals).toEqual(
+      [3, 4, 5, 7, 8, 9].map((generation) => ({ app: "app.example", generation })),
+    );
   });
 
   it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
