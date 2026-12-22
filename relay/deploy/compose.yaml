@@ -2,7 +2,7 @@
 name: feedback-relay
 services:
   relay:
-    image: ghcr.io/maudecode/feedback-relay:0.6.0@sha256:19bb931c0d1b6a722b456038bf6a09d34f990c2bc6c297bbd38c28b807491b78
+    image: ghcr.io/maudecode/feedback-relay:1.0.0@sha256:4c929ff65ee9d9a68d831dcdb249e8bf4ea3599bc6154d07777548e6b6952972
     restart: unless-stopped
     user: "1000:1000"
     read_only: true
