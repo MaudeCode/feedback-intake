@@ -103,7 +103,7 @@ including us, can tell them from sealed entries. Envelopes are ordered by
 expired entry is replaced by an unused dummy. Both routes send a strong
 `ETag`; repeat it in `If-None-Match` to get 304 while the bucket is unchanged.
 HTTP 409 means the prefix is not at the current depth, or the bucket has not
-been committed since the depth grew or since a v1 commit. Refetch the depth
+been committed since the depth grew. Refetch the depth
 and retry on the next refresh.
 
 A bucket with more than 64 live entries is served without dummies, which
@@ -144,11 +144,12 @@ public caching for at most 60 seconds with mandatory revalidation. Never
 serve stale responses. A mixed generation or HTTP 409 means discard the
 partial result and restart from the first page on the next refresh.
 
-Admission has no receipt cap. The v1 feed serves at most 128 entries, the
-128 that expire first, in eight pages of 16; a 1.8.0 reader whose entry falls
-outside them gets no update. A scan or commit without `bucket` (the v1
-publisher) fails above 128 active receipts, so publish per bucket before the
-population passes 128.
+Admission has no receipt cap. Bucket entries and the v1 snapshot are stored
+apart: a bucket commit never changes a v1 page, whose generation stays the one
+its entries were sealed at, as Xenon 1.8.0 requires. While 1.8.0 is supported
+the publisher commits both. A scan or commit without `bucket` (the v1 path)
+fails above 128 active receipts, so past 128 the v1 snapshot stops updating:
+its entries stay until their receipts expire and later followers get none.
 Each pass reads at most 128 outcomes (2 KiB each) with a shared
 120-second network deadline. A commit checks the complete active, acknowledged
 set, receipt identities and generation in one transaction. Re-encrypt and

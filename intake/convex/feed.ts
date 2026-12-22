@@ -55,8 +55,9 @@ export const scan = internalQuery({
       observedAt: head?.observedAt ?? 0,
       depth,
       awaiting: rows.filter((r) => !r.inbox).length,
-      receipts: rows.flatMap(({ publicKey, inbox, expiresAt, publication: p }) =>
-        inbox
+      receipts: rows.flatMap(({ publicKey, inbox, expiresAt, publication, bucketPublication }) => {
+        const p = prefix === undefined ? publication : bucketPublication;
+        return inbox
           ? [
               {
                 publicKey,
@@ -65,8 +66,8 @@ export const scan = internalQuery({
                 ...(p && { state: p.state, validUntil: p.validUntil, keyId: p.envelope.keyId }),
               },
             ]
-          : [],
-      ),
+          : [];
+      }),
     };
   },
 });
@@ -133,10 +134,16 @@ export const commit = internalMutation({
         !validEnvelope(e)
       )
         return false;
-      patches.push({ id: row._id, publication: { generation, state, validUntil, envelope: e } });
+      patches.push({
+        id: row._id,
+        entry:
+          prefix === undefined
+            ? { publication: { slot: patches.length, state, validUntil, envelope: e } }
+            : { bucketPublication: { generation, state, validUntil, envelope: e } },
+      });
       byKey.delete(publicKey);
     }
-    for (const { id, publication } of patches) await ctx.db.patch(id, { publication });
+    for (const { id, entry } of patches) await ctx.db.patch(id, entry);
     const depth = prefix?.length ?? head?.depth ?? 0;
     if (prefix !== undefined) {
       const existing = await ctx.db
@@ -159,6 +166,9 @@ export const commit = internalMutation({
       appSlug,
       generation,
       observedAt,
+      ...(prefix === undefined
+        ? { v1Generation: generation, pages: Math.ceil(entries.length / pageSize) }
+        : { v1Generation: head?.v1Generation ?? head?.generation ?? 0, pages: head?.pages ?? 1 }),
       depth: Math.max(depth, head?.depth ?? 0),
       pending: changes || !!head?.pending,
     };
@@ -178,7 +188,7 @@ export const signalled = internalMutation({
   },
 });
 
-/** v1 whole-feed page: the first 128 receipts by expiry, in pages of 16. */
+/** v1 whole-feed page: the last v1 commit's entries, in pages of 16. */
 export const page = internalQuery({
   args: { appSlug: v.string(), generation: v.optional(v.number()), page: v.number() },
   returns: v.union(
@@ -191,15 +201,22 @@ export const page = internalQuery({
   ),
   handler: async (ctx, args) => {
     const head = await feedHead(ctx, args.appSlug);
-    const generation = head?.generation ?? 0;
-    const now = Date.now();
-    const all = published(await activeFollows(ctx, args.appSlug, now), now).slice(0, capacity);
-    const pages = Math.max(1, Math.ceil(all.length / pageSize));
+    // Bucket commits advance `generation`; 1.8.0 needs the revision its entries were sealed at.
+    const generation = head?.v1Generation ?? head?.generation ?? 0;
+    const pages = head?.pages ?? 1;
     if (args.page >= pages || (args.generation !== undefined && args.generation !== generation))
       return null;
+    const now = Date.now();
+    const rows = await activeFollows(ctx, args.appSlug, now);
+    const envelopes = rows
+      .flatMap(({ publication: p }) =>
+        p && p.validUntil > now && Math.floor(p.slot / pageSize) === args.page ? [p] : [],
+      )
+      .sort((a, b) => a.slot - b.slot)
+      .map((p) => p.envelope);
     return {
       generation,
-      envelopes: all.slice(args.page * pageSize, (args.page + 1) * pageSize).map((p) => p.envelope),
+      envelopes,
       next: args.page + 1 < pages ? generation + "-" + (args.page + 1) : null,
     };
   },
@@ -213,7 +230,7 @@ export const depth = internalQuery({
 
 /**
  * One bucket at the readers' depth: its live envelopes and enough dummies for `slots`.
- * `null` when the bucket is at another depth or its last bucket commit no longer covers it.
+ * `null` when the bucket is at another depth or has not been committed at it.
  */
 export const bucketPage = internalQuery({
   args: { appSlug: v.string(), bucket },
@@ -228,11 +245,9 @@ export const bucketPage = internalQuery({
       )
       .unique();
     const now = Date.now();
+    if (!doc) return null;
     const real = published(await bucketFollows(ctx, appSlug, prefix, now), now);
-    // A later v1 commit resealed these receipts without new dummies; serving both would tell them apart.
-    if (!doc || real.some((p) => p.generation !== doc.generation)) return null;
-    return [...real, ...doc.dummies.slice(real.length).map((envelope) => ({ envelope }))]
-      .map((p) => p.envelope)
-      .sort((a, b) => (a.enc < b.enc ? -1 : 1));
+    // `enc` is ephemeral, so this order changes on every reseal and a slot tracks nothing.
+    return [...real, ...doc.dummies.slice(real.length)].sort((a, b) => (a.enc < b.enc ? -1 : 1));
   },
 });

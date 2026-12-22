@@ -1032,11 +1032,8 @@ describe("private receipt", () => {
     expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
   });
 
-  it("pads each bucket to 64 slots and moves readers to a deeper bucket past the v1 cap", async () => {
-    expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
-      0, 1, 3, 3,
-    ]);
-    const { backend, devices, revoke } = await publisherSetup(140);
+  // Commits buckets the way the per-bucket publisher will, with real-shaped synthetic entries.
+  function bucketPublisher(backend: Awaited<ReturnType<typeof publisherSetup>>["backend"]) {
     const post = async (operation: string, body?: unknown) =>
       backend.fetch("/v1/publisher/xenon/" + operation, {
         method: "POST",
@@ -1058,6 +1055,26 @@ describe("private receipt", () => {
       const body = { generation, observedAt: Date.now(), changes: true, bucket, dummies, entries };
       return { scan, status: (await post("commit", body)).status };
     }
+    return { post, commit, real };
+  }
+
+  it("keeps the v1 snapshot at its own generation across bucket commits", async () => {
+    const { run, page, backend } = await publisherSetup(17);
+    await run();
+    const first = await page();
+    const { commit } = bucketPublisher(backend);
+    expect((await commit("")).status).toBe(200);
+    // Xenon 1.8.0 accepts an entry only when its revision equals the page generation.
+    expect(await page()).toEqual(first);
+    expect((await backend.fetch(root + "/updates/" + first.next)).status).toBe(200);
+  });
+
+  it("pads each bucket to 64 slots and moves readers to a deeper bucket past the v1 cap", async () => {
+    expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
+      0, 1, 3, 3,
+    ]);
+    const { backend, devices, revoke } = await publisherSetup(140);
+    const { post, commit, real } = bucketPublisher(backend);
     const read = (bucket: string, headers?: HeadersInit) =>
       backend.fetch(root + "/buckets/p" + bucket, { headers });
     const bucketOf = (publicKey: string) =>
@@ -1068,7 +1085,7 @@ describe("private receipt", () => {
         .padStart(8, "0")
         .slice(0, 3);
 
-    // The v1 whole feed stops at its cap: no snapshot, and the first 128 receipts still serve.
+    // The v1 whole feed stops at its cap.
     expect((await post("scan")).status).toBe(400);
     expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 0 });
     const shallow = await commit("");
@@ -1094,14 +1111,12 @@ describe("private receipt", () => {
       served += mine.length;
     }
     expect(served).toBe(140);
-    const v1 = [];
-    for (let page = 0, next = ""; page < 8; page++) {
-      const body = await (await backend.fetch(root + "/updates" + next)).json();
-      v1.push(...body.envelopes);
-      next = body.next ? "/" + body.next : "";
-      expect(!!body.next).toBe(page < 7);
-    }
-    expect(v1).toHaveLength(128);
+    // Bucket commits leave the v1 snapshot alone: still the empty generation 0.
+    expect(await (await backend.fetch(root + "/updates")).json()).toEqual({
+      generation: 0,
+      envelopes: [],
+      next: null,
+    });
 
     // A commit rewrites only its own bucket; a revoked receipt's slot becomes a dummy.
     const etag = (bucket: string) => pages.get(bucket)!.headers.get("etag")!;

@@ -20,10 +20,16 @@ export const envelope = v.object({
   enc: v.string(),
   ciphertext: v.string(),
 });
+// The v1 whole-feed entry, sealed at the v1 snapshot's generation.
 export const publication = v.object({
-  // Legacy v1 position; pages now order envelopes by `enc`.
-  slot: v.optional(v.number()),
-  generation: v.optional(v.number()),
+  slot: v.number(),
+  state: v.string(),
+  validUntil: v.number(),
+  envelope,
+});
+// The bucket entry, kept apart so v1 pages never mix revisions.
+export const bucketPublication = v.object({
+  generation: v.number(),
   state: v.string(),
   validUntil: v.number(),
   envelope,
@@ -100,9 +106,7 @@ export function bucketFollows(
     .take(bucketReadLimit);
 }
 
-/** Live envelopes in a random order that changes on every reseal, since `enc` is ephemeral. */
+/** Live bucket envelopes. */
 export function published(rows: Doc<"feedbackFollows">[], now: number) {
-  return rows
-    .flatMap(({ publication: p }) => (p && p.validUntil > now ? [p] : []))
-    .sort((a, b) => (a.envelope.enc < b.envelope.enc ? -1 : 1));
+  return rows.flatMap(({ bucketPublication: p }) => (p && p.validUntil > now ? [p.envelope] : []));
 }

@@ -1,4 +1,4 @@
-import { envelope, publication } from "./lib/feed";
+import { bucketPublication, envelope, publication } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
@@ -80,8 +80,9 @@ export default defineSchema({
   feedbackFeeds: defineTable({
     appSlug: v.string(),
     generation: v.number(),
-    // Legacy v1 page count; pages are now counted when served.
-    pages: v.optional(v.number()),
+    // The v1 snapshot: its generation (absent: `generation`) and page count.
+    v1Generation: v.optional(v.number()),
+    pages: v.number(),
     // Bucket depth readers fetch at; set by the first commit at a new depth.
     depth: v.optional(v.number()),
     pending: v.boolean(),
@@ -99,6 +100,7 @@ export default defineSchema({
 
   feedbackFollows: defineTable({
     publication: v.optional(publication),
+    bucketPublication: v.optional(bucketPublication),
     appSlug: v.string(),
     requestId: v.string(),
     reportId: v.id("feedbackReports"),
