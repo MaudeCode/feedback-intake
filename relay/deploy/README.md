@@ -8,7 +8,7 @@ One small Linux host runs the [relay](../../docs/background-updates.md) unchange
 | `SIGNAL_HOST:9443` on `TS_IP`  | tailnet        | POST `/v1/signal`                                     |
 | `SIGNAL_HOST:10443` on `TS_IP` | tailnet        | GET `/metrics`                                        |
 
-Caddy matches the raw request URI, so queries and case or encoding variants get 404. Bodies over 1 KB get 413. Caddy's admin API and all logs are off, and forwarding headers are stripped.
+Caddy matches the raw request URI, so queries and case or encoding variants get 404. Device bodies over 1 KB and signal bodies over 16 KB get 413. Caddy's admin API and all logs are off, and forwarding headers are stripped.
 
 ## Host
 
