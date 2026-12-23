@@ -1114,6 +1114,32 @@ describe("private receipt", () => {
     await check(7, "accepted");
   });
 
+  it("corrects a stored report when its merge also carries another ticket's note", async () => {
+    const { run, evidence, backend } = await publisherSetup();
+    const stage = async () => {
+      await run();
+      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+      return JSON.parse(scan.receipts[0].state!).events.at(-1).stage;
+    };
+    const { links } = evidence;
+    evidence.links = [];
+    expect(await stage()).toBe("ticketCreated");
+    evidence.links = links;
+    const sibling = {
+      ...evidence.changes[0],
+      anchors: ["note-" + "2".repeat(32)],
+      builds: [],
+    };
+    evidence.changes.unshift(sibling);
+    expect(await stage()).toBe("available");
+    sibling.state = "removed";
+    evidence.changes[1].builds = [];
+    expect(await stage()).toBe("fixReady");
+    // The same pull request at another commit is a different merge.
+    sibling.commit = "d".repeat(40);
+    expect(await stage()).toBe("ticketCreated");
+  });
+
   it("suppresses ambiguous release and merge claims", async () => {
     const { run, evidence, backend } = await publisherSetup();
     const change = evidence.changes[0];
