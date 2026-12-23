@@ -65,13 +65,15 @@ the service to apply a change.
 The job accepts only the pinned inbox and exact report identity. Missing,
 cleared, withdrawn or inaccessible outcomes return to accepted. Only promotion
 and confirmed duplication can advance to work or a fix. A completed target
-needs a unique present merge. Each channel also needs one active verified
-build, a publication date, version, build number, SHA and matching hosted
-anchor. Reopening, reassignment, reverts and withdrawn builds supersede the
-previous observation. An older lifecycle revision, transient error or stale
-evidence aborts the batch. Access loss clears current claims on reconciliation;
-withdrawal and access loss reach the publisher as Kanvil triggers. An entry
-stays valid until its receipt expires or a newer generation replaces it.
+needs a unique present merge, whose `changes` hold one record per changelog
+fragment; the link's `anchor` picks the target's own. Each channel also needs
+one active verified build, a publication date, version, build number, SHA and
+matching hosted anchor. Reopening, reassignment, reverts and withdrawn builds
+supersede the previous observation. An older lifecycle revision, transient
+error or stale evidence aborts the batch. Access loss clears current claims on
+reconciliation; withdrawal and access loss reach the publisher as Kanvil
+triggers. An entry stays valid until its receipt expires or a newer generation
+replaces it.
 
 ## Buckets
 

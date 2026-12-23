@@ -62,22 +62,18 @@ function releases(e: Evidence, id: string, now: number): Channel[] | null {
   if (links.length !== 1) return null;
   const { pr, commit, anchor } = links[0];
   if (!Number.isSafeInteger(pr) || pr <= 0 || !sha.test(commit) || !sha.test(e.main)) return null;
-  const matches = e.changes.filter((c) => c.commit === commit || c.pr === pr);
-  const change = matches[0];
+  // One merge has a record per changelog fragment; the link's note names the target's own.
+  const merge = e.changes.filter((c) => c.commit === commit || c.pr === pr);
+  const own = merge.filter((c) => c.anchors.includes(anchor));
+  const change = own[0];
   if (
-    matches.length !== 1 ||
-    change.pr !== pr ||
-    change.commit !== commit ||
+    merge.some((c) => c.pr !== pr || c.commit !== commit) ||
+    own.length !== 1 ||
     change.state !== "present"
   )
     return null;
   const channels: Channel[] = [];
-  if (
-    e.consistent !== true ||
-    !note.test(anchor) ||
-    change.anchors.filter((a) => a === anchor).length !== 1
-  )
-    return channels;
+  if (e.consistent !== true || !note.test(anchor)) return channels;
   for (const channel of ["testflight", "store"] as const) {
     const live = change.builds.filter((b) => b.channel === channel && b.available === true);
     if (live.length !== 1) continue;
