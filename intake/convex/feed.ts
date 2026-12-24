@@ -75,6 +75,7 @@ export const scan = internalQuery({
 /**
  * Replaces one bucket at the current target depth and its `slots` dummies; the first commit
  * at a new depth moves readers to it. `changes` marks the bucket for a wake until `signalled`.
+ * An entry's `expiresAt` is the one scanned; its `validUntil` becomes the receipt's expiry.
  */
 export const commit = internalMutation({
   args: {
@@ -124,17 +125,17 @@ export const commit = internalMutation({
         state.length > 2000 ||
         !Number.isSafeInteger(validUntil) ||
         validUntil <= now ||
-        validUntil > expiresAt ||
         !validEnvelope(e)
       )
         return false;
       patches.push({
         id: row._id,
+        expiresAt: validUntil,
         bucketPublication: { generation, state, validUntil, envelope: e },
       });
       byKey.delete(publicKey);
     }
-    for (const { id, bucketPublication } of patches) await ctx.db.patch(id, { bucketPublication });
+    for (const { id, ...patch } of patches) await ctx.db.patch(id, patch);
     const depth = prefix.length;
     const existing = await storedBucket(ctx, appSlug, prefix);
     const alerted = changes ? generation : existing?.alerted;

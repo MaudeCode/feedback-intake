@@ -370,7 +370,8 @@ export const submit = internalMutation({
         payloadHash: args.payloadHash,
         publicKey: follow.publicKey,
         verifier: follow.verifier,
-        expiresAt: args.now + 90 * day,
+        // Never, until the publisher commits a final status.
+        expiresAt: Number.MAX_SAFE_INTEGER,
         bucket: await bucketKey(follow.publicKey),
       });
     }
