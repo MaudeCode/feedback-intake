@@ -57,18 +57,38 @@ the service to apply a change.
   on fresh origin/main and reconciled releases. Bind this snapshot to `appSlug`
   and `observedAt` (Unix milliseconds when verified). Never re-date stale data.
   Add private `links` from verified delivery records, each with a destination
-  ticket UUID `targetId`, numeric `pr`, exact merge SHA `commit` and public
-  release note `anchor`. Keep links off the public site. An empty array allows
-  ordinary progress without fix claims. Neither upstream alone binds these
-  identities. Never infer a mapping from a title, ticket status or note text.
+  ticket UUID `targetId`, numeric `pr`, exact merge SHA `commit`, changelog
+  `fragment` file name such as `XEN-123.json` and public release note `anchor`,
+  which is `null` when that fragment skipped its note. Each `changes` record
+  names its own `fragment`. Keep links off the public site. An empty array allows
+  ordinary progress without fix claims. Add private `finished`, the target IDs
+  whose tickets were done without an app change. Neither upstream alone binds
+  these identities. Never infer a mapping or a finished target from a title,
+  ticket status or note text. A link without `fragment` is matched by its
+  `anchor`, and evidence without `finished` resolves nothing.
 
 The job accepts only the pinned inbox and exact report identity. Missing,
 cleared, withdrawn or inaccessible outcomes return to accepted. Only promotion
 and confirmed duplication can advance to work or a fix. A completed target
-needs a unique present merge, whose `changes` hold one record per changelog
-fragment; the link's `anchor` picks the target's own. Each channel also needs
-one active verified build, a publication date, version, build number, SHA and
-matching hosted anchor. Reopening, reassignment, reverts and withdrawn builds
+needs one unique merge, whose `changes` hold one record per changelog fragment;
+the link's `fragment` picks the target's own. That record is `present` and holds
+the link's `anchor`, or is `skipped` with no anchors when the link's is `null`.
+Each channel also needs one active verified build with a publication date,
+version, build number and SHA. For a present change, the build and the hosted
+page must also list the link's anchor.
+
+A release omits `note` when there is none to point at: the change skipped its
+note, or its build lists no anchors at all because it was published before notes
+carried them. The second needs a link with a `fragment`. A build that lists other
+anchors but not the link's own proves nothing.
+
+A completed target in `finished` with no link becomes `resolved`, with no
+channels and no reason. Any link rules that out, even one that proves no
+release. A completed target with neither keeps its ticket stage. Clients that
+predate `resolved` and releases without a note ignore a snapshot holding either
+and keep the last status they showed.
+
+Reopening, reassignment, reverts and withdrawn builds
 supersede the previous observation. An older lifecycle revision, transient
 error or stale evidence aborts the batch. Access loss clears current claims on
 reconciliation; withdrawal and access loss reach the publisher as Kanvil
@@ -175,8 +195,8 @@ relay already took, which answer 409, and sends the rest. Then it POSTs
 still pending when the depth grows goes with its bucket; those devices see
 the change on their next foreground refresh. A repeated generation after a
 lost response is safe. Only a newly reached
-`ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix` or
-`available` milestone wakes devices. `closedWithoutFix` always carries its
+`ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix`,
+`resolved` or `available` milestone wakes devices. `closedWithoutFix` always carries its
 reason; a target cancelled after promotion closes with `no_action`. `fixReady`
 stays in the feed without a wake, so fix alerts wait until an update is
 available. Other changes reach devices on their next refresh.
@@ -211,8 +231,8 @@ generation as its authenticated revision. ASCII spaces pad the message to 3056 b
 sealing. The payload is UTF-8 JSON with `expiresAt` in Unix milliseconds and
 ordered `events` matching [FeedbackMilestone](../swift/Sources/FeedbackIntakeClient/FeedbackFeed.swift).
 The [synthetic fixture](../intake/tests/feed-v1.json) contains disposable keys,
-their 24-bit bucket prefixes and a third-generation snapshot after a
-same-version beta rebuild.
+their 24-bit bucket prefixes and a third-generation snapshot: `resolved`, then
+a release without a note, then a rebuild with one.
 
 Distribute the next pin before rotating the key and key ID together. Retain
 the old pin until every receipt sealed under it has expired or been resealed. Never rewind the generation counter.

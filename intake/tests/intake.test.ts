@@ -823,6 +823,12 @@ describe("private receipt", () => {
       const encs = new Set(follows.map((f) => f.bucketPublication?.envelope.enc));
       return (await page()).envelopes.filter((e: { enc: string }) => encs.has(e.enc)).length;
     };
+    /** The first receipt's current milestone. */
+    const latest = async () =>
+      JSON.parse(
+        (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).receipts[0]
+          .state!,
+      ).events.at(-1);
     const key = publicKey.export({ format: "jwk" });
     const pin = Buffer.concat([
       Buffer.from([4]),
@@ -833,6 +839,7 @@ describe("private receipt", () => {
       run,
       page,
       sealed,
+      latest,
       devices,
       signals,
       control,
@@ -1013,15 +1020,10 @@ describe("private receipt", () => {
   }, 20_000);
 
   it("wakes devices only when a report gains a milestone the app alerts on", async () => {
-    const { run, backend, outcomes, signals, control, build } = await publisherSetup();
+    const { run, backend, outcomes, signals, control, build, latest } = await publisherSetup();
     const [outcome] = outcomes.values();
     const set = (next: Partial<Outcome>) =>
       Object.assign(outcome, { targetId: undefined, progress: undefined, ...next }).revision++;
-    const latest = async () =>
-      JSON.parse(
-        (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).receipts[0]
-          .state!,
-      ).events.at(-1);
     build.available = false;
     await run();
     expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
@@ -1139,17 +1141,105 @@ describe("private receipt", () => {
   });
 
   it("suppresses ambiguous release and merge claims", async () => {
-    const { run, evidence, backend } = await publisherSetup();
+    const { run, evidence, latest } = await publisherSetup();
     const change = evidence.changes[0];
     change.builds.push({ ...change.builds[0], number: "43" });
     await run();
-    const latest = async () =>
-      JSON.parse(
-        (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).receipts[0]
-          .state!,
-      ).events.at(-1);
     expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
     evidence.links.push({ ...evidence.links[0], pr: 3 });
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+  });
+
+  it("publishes a skipped note's release without a note, only from its own fragment's record", async () => {
+    const { run, evidence, build, signals, latest } = await publisherSetup();
+    const release = { channel: "testflight", version: "1.2.0", build: "42" };
+    const [link] = evidence.links;
+    const [noted] = evidence.changes;
+    // One merge carries a fragment with a note and one that skipped its note.
+    noted.fragment = link.fragment = "XEN-1.json";
+    evidence.changes.push({
+      ...noted,
+      fragment: "XEN-2.json",
+      state: "skipped",
+      anchors: [],
+      builds: [{ ...build, anchors: [], hostedAnchors: [] }],
+    });
+    await run();
+    expect(await latest()).toEqual({
+      stage: "available",
+      channels: [{ ...release, note: link.anchor }],
+    });
+    evidence.links = [{ ...link, fragment: "XEN-2.json", anchor: null }];
+    const available = { stage: "available", channels: [release] };
+    await run();
+    await run();
+    expect(await latest()).toEqual(available);
+    expect(signals).toEqual([1, 2].map(wakeAll));
+
+    const proven = structuredClone(evidence);
+    const refusals: [string, (skipped: Evidence["changes"][number]) => unknown][] = [
+      ["ticketCreated", (c) => (c.state = "present")],
+      ["ticketCreated", (c) => (c.state = "removed")],
+      ["ticketCreated", (c) => (c.state = "ambiguous")],
+      ["ticketCreated", (c) => (c.anchors = [link.anchor!])],
+      ["ticketCreated", (c) => evidence.changes.push(c)],
+      ["ticketCreated", () => delete evidence.links[0].fragment],
+      ["fixReady", (c) => (c.builds[0].available = false)],
+      ["fixReady", (c) => (c.builds[0].sha = "unverified")],
+      ["fixReady", (c) => (c.builds[0].publishedAt = new Date(now + 1).toISOString())],
+      ["fixReady", () => (evidence.consistent = false)],
+    ];
+    for (const [stage, change] of refusals) {
+      Object.assign(evidence, structuredClone(proven));
+      change(evidence.changes[1]);
+      await run();
+      expect(await latest(), String(change)).toEqual({ stage, channels: [] });
+    }
+    Object.assign(evidence, proven);
+    await run();
+    expect(await latest()).toEqual(available);
+  });
+
+  it("publishes a fix from before note anchors without a note, never past another build's notes", async () => {
+    const { run, evidence, build, latest } = await publisherSetup();
+    const [link] = evidence.links;
+    build.anchors = build.hostedAnchors = [];
+    // Without a fragment, a build has to name the link's note.
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+    evidence.changes[0].fragment = link.fragment = "XEN-1.json";
+    await run();
+    expect(await latest()).toEqual({
+      stage: "available",
+      channels: [{ channel: "testflight", version: "1.2.0", build: "42" }],
+    });
+    build.anchors = ["note-" + "2".repeat(32)];
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+  });
+
+  it("resolves a finished ticket that needs no app change, and wakes once", async () => {
+    const { run, evidence, outcomes, signals, latest } = await publisherSetup();
+    const [outcome] = outcomes.values();
+    const { links } = evidence;
+    evidence.links = [];
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+    evidence.finished = [outcome.targetId!];
+    await run();
+    await run();
+    expect(await latest()).toEqual({ stage: "resolved", channels: [] });
+    outcome.progress = "open";
+    outcome.revision++;
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+    expect(signals).toEqual([1, 2, 3].map(wakeAll));
+    // A link means an app change, even one whose merge proves nothing.
+    outcome.progress = "done";
+    outcome.revision++;
+    evidence.links = links;
+    evidence.changes[0].state = "removed";
     await run();
     expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
   });

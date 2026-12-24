@@ -15,10 +15,21 @@ export type Evidence = {
   observedAt: number;
   main: string;
   consistent: boolean;
-  links: { targetId: string; pr: number; commit: string; anchor: string }[];
+  // `fragment` is the changelog fragment's file name, such as XEN-123.json. A link that names one
+  // finds its own record by it, and has a null `anchor` when that fragment skipped its note.
+  links: {
+    targetId: string;
+    pr: number;
+    commit: string;
+    fragment?: string;
+    anchor: string | null;
+  }[];
+  // Targets whose tickets were done without an app change.
+  finished?: string[];
   changes: {
     commit: string;
     pr: number | null;
+    fragment?: string;
     state: string;
     anchors: string[];
     builds: Build[];
@@ -39,6 +50,7 @@ type Stage =
   | "inProgress"
   | "fixReady"
   | "available"
+  | "resolved"
   | "closedWithoutFix";
 // Xenon alerts on these stages only; others reach devices on their next refresh.
 // `fixReady` waits for `available`, so followers hear about a fix they can install.
@@ -48,8 +60,9 @@ const wakes = new Set<Stage>([
   "inProgress",
   "closedWithoutFix",
   "available",
+  "resolved",
 ]);
-type Channel = Pick<Build, "channel" | "version"> & { build: string; note: string };
+type Channel = Pick<Build, "channel" | "version"> & { build: string; note?: string };
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
 // `outcome` is the lifecycle this history last reconciled, so a run reads only changed ones.
 type History = { revision: number; events: Event[]; outcome?: Outcome };
@@ -60,20 +73,28 @@ export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 function releases(e: Evidence, id: string, now: number): Channel[] | null {
   const links = e.links.filter((l) => l.targetId === id);
   if (links.length !== 1) return null;
-  const { pr, commit, anchor } = links[0];
+  const { pr, commit, fragment, anchor } = links[0];
   if (!Number.isSafeInteger(pr) || pr <= 0 || !sha.test(commit) || !sha.test(e.main)) return null;
-  // One merge has a record per changelog fragment; the link's note names the target's own.
+  // One merge has a record per changelog fragment; the link's fragment, or without one its note,
+  // names the target's own.
   const merge = e.changes.filter((c) => c.commit === commit || c.pr === pr);
-  const own = merge.filter((c) => c.anchors.includes(anchor));
+  const own = merge.filter((c) =>
+    fragment === undefined
+      ? anchor !== null && c.anchors.includes(anchor)
+      : c.fragment === fragment,
+  );
   const change = own[0];
   if (
     merge.some((c) => c.pr !== pr || c.commit !== commit) ||
     own.length !== 1 ||
-    change.state !== "present"
+    // Only a skipped note leaves a link without an anchor.
+    (anchor === null
+      ? change.state !== "skipped" || change.anchors.length > 0
+      : change.state !== "present" || !change.anchors.includes(anchor))
   )
     return null;
   const channels: Channel[] = [];
-  if (e.consistent !== true || !note.test(anchor)) return channels;
+  if (e.consistent !== true || (anchor !== null && !note.test(anchor))) return channels;
   for (const channel of ["testflight", "store"] as const) {
     const live = change.builds.filter((b) => b.channel === channel && b.available === true);
     if (live.length !== 1) continue;
@@ -85,12 +106,20 @@ function releases(e: Evidence, id: string, now: number): Channel[] | null {
       !/^\d{1,12}(?:\.\d{1,8}){0,2}$/u.test(b.number) ||
       !sha.test(b.sha) ||
       !b.publishedAt ||
-      !(Date.parse(b.publishedAt) <= now) ||
-      b.anchors.filter((a) => a === anchor).length !== 1 ||
-      b.hostedAnchors.filter((a) => a === anchor).length !== 1
+      !(Date.parse(b.publishedAt) <= now)
     )
       continue;
-    channels.push({ channel, version: b.version, build: b.number, note: anchor });
+    const release: Channel = { channel, version: b.version, build: b.number };
+    if (anchor !== null) {
+      const named = [b.anchors, b.hostedAnchors].every(
+        (list) => list.filter((a) => a === anchor).length === 1,
+      );
+      // A build that lists no notes at all was published before notes carried anchors.
+      const unlisted = b.anchors.length + b.hostedAnchors.length === 0;
+      if (named) release.note = anchor;
+      else if (fragment === undefined || !unlisted) continue;
+    }
+    channels.push(release);
   }
   return channels;
 }
@@ -118,6 +147,9 @@ function milestone(outcome: Outcome | null, e: Evidence): Event {
   if (progress === "done") {
     const channels = releases(e, targetId, e.observedAt);
     if (channels) return { stage: channels.length ? "available" : "fixReady", channels };
+    // A link means an app change, so its target waits for a release instead.
+    if (e.finished?.includes(targetId) && !e.links.some((l) => l.targetId === targetId))
+      return simple("resolved");
   }
   return simple(disposition === "promoted" ? "ticketCreated" : "confirmedExisting");
 }
