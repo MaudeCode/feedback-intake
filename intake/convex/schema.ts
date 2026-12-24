@@ -87,11 +87,6 @@ export default defineSchema({
     observedAt: v.number(),
     // Kanvil's opaque feedback-outcomes cursor, saved after a run's commits.
     outcomeCursor: v.optional(v.string()),
-    // Retired whole-feed fields: optional only so rows written before FBK-21 still validate.
-    v1Generation: v.optional(v.any()),
-    pages: v.optional(v.any()),
-    pending: v.optional(v.any()),
-    wake: v.optional(v.any()),
   }).index("by_app", ["appSlug"]),
 
   // Dummy envelopes padding each bucket page to `slots`, replaced on every bucket commit.
@@ -106,8 +101,6 @@ export default defineSchema({
   }).index("by_bucket", ["appSlug", "depth", "prefix"]),
 
   feedbackFollows: defineTable({
-    // Retired whole-feed entry: optional only so rows written before FBK-21 still validate.
-    publication: v.optional(v.any()),
     bucketPublication: v.optional(bucketPublication),
     appSlug: v.string(),
     requestId: v.string(),

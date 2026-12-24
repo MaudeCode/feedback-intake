@@ -981,15 +981,13 @@ describe("private receipt", () => {
 
   it("splits a wake past 512 buckets into signals a retry repeats, never one for all", async () => {
     const { run, backend, signals, control } = await publisherSetup(0);
-    // A head written before FBK-21, already at depth 10: 1024 buckets, 513 of them alerting.
+    // A head already at depth 10: 1024 buckets, 513 of them alerting.
     await backend.run((ctx) =>
       ctx.db.insert("feedbackFeeds", {
         appSlug: "xenon",
         generation: 0,
         observedAt: 0,
         depth: 10,
-        pages: 1,
-        pending: false,
       }),
     );
     const dummies = [];
@@ -1271,41 +1269,6 @@ describe("private receipt", () => {
     await backend.run((ctx) => ctx.db.patch(row._id, { bucket: undefined }));
     await backend.mutation(internal.cleanup.prune, {});
     expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
-  });
-
-  it("clears the retired whole-feed fields from every stored feed and follow", async () => {
-    const { backend, submit } = await setup();
-    expect((await submit(makeReport({ follow: followRequest().follow }))).status).toBe(202);
-    const feed = { appSlug: "xenon", generation: 7, observedAt: now, outcomeCursor: "cursor" };
-    await backend.run(async (ctx) => {
-      const { _id, _creationTime, ...follow } = (await ctx.db.query("feedbackFollows").unique())!;
-      await ctx.db.delete(_id);
-      // More rows than one page of the mutation holds.
-      for (let i = 0; i < 101; i++)
-        await ctx.db.insert("feedbackFollows", { ...follow, expiresAt: now + i, publication: {} });
-      await ctx.db.insert("feedbackFeeds", {
-        ...feed,
-        v1Generation: 3,
-        pages: [],
-        pending: null,
-        wake: false,
-      });
-    });
-    const stored = () =>
-      backend.run(async (ctx) => ({
-        feeds: await ctx.db.query("feedbackFeeds").collect(),
-        follows: await ctx.db.query("feedbackFollows").collect(),
-      }));
-    const before = await stored();
-    const expected = {
-      feeds: [{ ...feed, _id: before.feeds[0]._id, _creationTime: before.feeds[0]._creationTime }],
-      follows: before.follows.map(({ publication: _publication, ...follow }) => follow),
-    };
-    for (let run = 0; run < 2; run++) {
-      await backend.mutation(internal.cleanup.clearRetiredFeedFields, {});
-      await backend.finishAllScheduledFunctions(vi.runAllTimers);
-      expect(await stored()).toStrictEqual(expected);
-    }
   });
 
   it("serves one anonymous depth and refuses the bridge credential for publication", async () => {

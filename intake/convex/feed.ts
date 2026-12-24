@@ -134,8 +134,7 @@ export const commit = internalMutation({
       });
       byKey.delete(publicKey);
     }
-    for (const { id, bucketPublication } of patches)
-      await ctx.db.patch(id, { bucketPublication, publication: undefined });
+    for (const { id, bucketPublication } of patches) await ctx.db.patch(id, { bucketPublication });
     const depth = prefix.length;
     const existing = await storedBucket(ctx, appSlug, prefix);
     const alerted = changes ? generation : existing?.alerted;
