@@ -199,35 +199,3 @@ export const prune = internalMutation({
     return { deleted: deletedCount };
   },
 });
-
-const retiredFeedFields = {
-  feedbackFeeds: ["v1Generation", "pages", "pending", "wake"],
-  feedbackFollows: ["publication"],
-};
-
-/**
- * One-off for FBK-22: run once with `{}`, then delete it with the fields it clears.
- * Pages through `feedbackFeeds`, then `feedbackFollows`; running it again changes nothing.
- */
-export const clearRetiredFeedFields = internalMutation({
-  args: {
-    table: v.optional(v.union(v.literal("feedbackFeeds"), v.literal("feedbackFollows"))),
-    cursor: v.optional(v.string()),
-  },
-  returns: v.null(),
-  handler: async (ctx, { table = "feedbackFeeds", cursor = null }) => {
-    const { page, isDone, continueCursor } = await ctx.db
-      .query(table)
-      .paginate({ cursor, numItems: batchSize });
-    for (const row of page) {
-      const stale = retiredFeedFields[table].filter((field) => field in row);
-      if (stale.length)
-        await ctx.db.patch(row._id, Object.fromEntries(stale.map((field) => [field, undefined])));
-    }
-    const next = !isDone
-      ? { table, cursor: continueCursor }
-      : table === "feedbackFeeds" && { table: "feedbackFollows" as const };
-    if (next) await ctx.scheduler.runAfter(0, internal.cleanup.clearRetiredFeedFields, next);
-    return null;
-  },
-});
