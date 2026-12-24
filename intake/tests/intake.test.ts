@@ -7,6 +7,7 @@ import {
   generateKeyPairSync,
   createHmac,
   createECDH,
+  type ECDH,
   createHash,
   randomBytes,
   randomUUID,
@@ -661,6 +662,30 @@ function followRequest() {
   };
 }
 
+type SealedUpdate = { keyId: string; enc: string; ciphertext: string };
+
+/** Opens a sealed update as its follower's device does; throws for any other envelope. */
+async function openUpdate(key: ECDH, pin: string, { keyId, enc, ciphertext }: SealedUpdate) {
+  const suite = new CipherSuite({
+    kem: new DhkemP256HkdfSha256(),
+    kdf: new HkdfSha256(),
+    aead: new Aes256Gcm(),
+  });
+  const message = await suite.open(
+    {
+      recipientKey: await suite.kem.deserializePrivateKey(
+        Buffer.from(key.getPrivateKey().toString("hex").padStart(64, "0"), "hex"),
+      ),
+      senderPublicKey: await suite.kem.deserializePublicKey(Buffer.from(pin, "base64")),
+      info: Buffer.from(`feedback-update/v1\nxenon\n${keyId}`),
+      enc: Buffer.from(enc, "base64"),
+    },
+    Buffer.from(ciphertext, "base64"),
+  );
+  const { revision, payload } = JSON.parse(Buffer.from(message).toString());
+  return { revision, payload: JSON.parse(Buffer.from(payload, "base64").toString()) };
+}
+
 describe("private receipt", () => {
   const root = "/v1/apps/xenon";
   // A run's first signal is its generation × 32768; at depth 0 it names the one bucket, "".
@@ -914,38 +939,14 @@ describe("private receipt", () => {
       expect(envelope.ciphertext).toHaveLength(4096);
     }
 
-    const suite = new CipherSuite({
-      kem: new DhkemP256HkdfSha256(),
-      kdf: new HkdfSha256(),
-      aead: new Aes256Gcm(),
-    });
     for (const { key } of devices) {
-      const recipientKey = await suite.kem.deserializePrivateKey(
-        Buffer.from(key.getPrivateKey().toString("hex").padStart(64, "0"), "hex"),
-      );
-      const senderPublicKey = await suite.kem.deserializePublicKey(Buffer.from(pin, "base64"));
       const matches = await Promise.allSettled(
-        snapshot.envelopes.map((item: { enc: string; ciphertext: string }) =>
-          suite.open(
-            {
-              recipientKey,
-              senderPublicKey,
-              info: Buffer.from("feedback-update/v1\nxenon\nfirst"),
-              enc: Buffer.from(item.enc, "base64"),
-            },
-            Buffer.from(item.ciphertext, "base64"),
-          ),
-        ),
+        snapshot.envelopes.map((item: SealedUpdate) => openUpdate(key, pin, item)),
       );
-      const opened = matches.flatMap((m) =>
-        m.status === "fulfilled"
-          ? [JSON.parse(Buffer.from(m.value as ArrayBuffer).toString())]
-          : [],
-      );
+      const opened = matches.flatMap((m) => (m.status === "fulfilled" ? [m.value] : []));
       expect(opened).toHaveLength(1);
       expect(opened[0].revision).toBe(3);
-      const payload = JSON.parse(Buffer.from(opened[0].payload, "base64").toString());
-      expect(payload.events).toMatchObject([
+      expect(opened[0].payload.events).toMatchObject([
         { stage: "accepted" },
         { channels: [{ build: "42" }] },
         { channels: [{ build: "43" }] },
@@ -1060,7 +1061,9 @@ describe("private receipt", () => {
   });
 
   it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
-    const { run, devices, control, sealed, revoke, build, backend } = await publisherSetup(2);
+    const feed = await publisherSetup(2);
+    const { run, devices, control, sealed, revoke, build, evidence } = feed;
+    vi.setSystemTime((evidence.observedAt = now + 100 * day));
     await run();
     expect(await sealed()).toBe(2);
     control.beforeCommit = async () => {
@@ -1069,13 +1072,111 @@ describe("private receipt", () => {
     build.available = false;
     await expect(run()).rejects.toThrow("Intake unavailable");
     expect(await sealed()).toBe(1);
-    const [{ expiresAt }] = (
-      await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })
-    ).receipts;
+    // The refused commit changed neither the kept receipt nor its envelope.
+    const [expiresAt] = await validity(feed);
+    expect(expiresAt).toBe(now + 190 * day);
     vi.setSystemTime(expiresAt - 1);
     expect(await sealed()).toBe(1);
     vi.setSystemTime(expiresAt);
     expect(await sealed()).toBe(0);
+  });
+
+  /** Each receipt's validity, once its row, its envelope and its sealed payload agree on it. */
+  async function validity({ backend, devices, pin }: Awaited<ReturnType<typeof publisherSetup>>) {
+    const rows = await backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+    for (const { publicKey, expiresAt, bucketPublication } of rows) {
+      const { key } = devices.find((d) => d.follow.publicKey === publicKey)!;
+      const { envelope, validUntil } = bucketPublication!;
+      const { payload } = await openUpdate(key, pin, envelope);
+      expect([validUntil, payload.expiresAt]).toEqual([expiresAt, expiresAt]);
+    }
+    return rows.map((row) => row.expiresAt);
+  }
+
+  it("keeps an open report's updates going, then expires it 90 days after its fix", async () => {
+    const feed = await publisherSetup();
+    const { run, outcomes, evidence, build, latest, sealed, backend } = feed;
+    const [outcome] = outcomes.values();
+    const at = (days: number) => vi.setSystemTime((evidence.observedAt = now + days * day));
+    outcome.progress = "open";
+    await run();
+    expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER]);
+
+    at(200);
+    await backend.mutation(internal.cleanup.prune, {});
+    outcome.progress = "done";
+    outcome.revision++;
+    await run();
+    expect((await latest()).stage).toBe("available");
+    expect(await validity(feed)).toEqual([now + 290 * day]);
+    // Neither the same evidence nor a rebuild of the same fix restarts the 90 days.
+    at(230);
+    await run();
+    build.number = "43";
+    await run();
+    expect((await latest()).channels[0].build).toBe("43");
+    expect(await validity(feed)).toEqual([now + 290 * day]);
+
+    // The page and the sweep both keep the receipt until its expiry and both drop it then.
+    vi.setSystemTime(now + 289 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await sealed()).toBe(1);
+    vi.setSystemTime(now + 290 * day);
+    expect(await sealed()).toBe(0);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await validity(feed)).toEqual([]);
+  });
+
+  it("starts the 90 days at each final status and stops them when a report reopens", async () => {
+    const feed = await publisherSetup();
+    const { run, outcomes, evidence, latest } = feed;
+    const [outcome] = outcomes.values();
+    evidence.links = [];
+    evidence.finished = [outcome.targetId!];
+    const open = Number.MAX_SAFE_INTEGER;
+    const steps: [number, Partial<Outcome>, string, number][] = [
+      [0, { progress: "done" }, "resolved", now + 90 * day],
+      [80, { progress: "in_progress" }, "inProgress", open],
+      [200, { progress: "cancelled" }, "closedWithoutFix", now + 290 * day],
+      [210, { progress: "done" }, "resolved", now + 300 * day],
+      [220, { progress: "open" }, "ticketCreated", open],
+    ];
+    for (const [days, next, stage, expiresAt] of steps) {
+      vi.setSystemTime((evidence.observedAt = now + days * day));
+      Object.assign(outcome, next).revision++;
+      await run();
+      expect((await latest()).stage).toBe(stage);
+      expect(await validity(feed), stage).toEqual([expiresAt]);
+    }
+  });
+
+  it("extends receipts issued under the 90-day rule on the first run, with no wake or event", async () => {
+    const feed = await publisherSetup(2);
+    const { run, outcomes, evidence, signals, backend } = feed;
+    const [, closed] = outcomes.values();
+    [...outcomes.values()][0].progress = "open";
+    Object.assign(closed, { disposition: "closed", reason: "no_action", targetId: undefined });
+    await run();
+    const follows = () => backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+    const events = async () =>
+      (await follows()).map((f) => JSON.parse(f.bucketPublication!.state).events);
+    const before = await events();
+    // What the old rule stored: 90 days from admission, and no record of the final status's time.
+    await backend.run(async (ctx) => {
+      for (const { _id, bucketPublication: p } of await ctx.db.query("feedbackFollows").collect()) {
+        const { closedAt: _, ...state } = JSON.parse(p!.state);
+        const validUntil = now + 90 * day;
+        await ctx.db.patch(_id, {
+          expiresAt: validUntil,
+          bucketPublication: { ...p!, state: JSON.stringify(state), validUntil },
+        });
+      }
+    });
+    vi.setSystemTime((evidence.observedAt = now + 89 * day));
+    await run();
+    expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER, now + 179 * day]);
+    expect(await events()).toEqual(before);
+    expect(signals).toEqual([wakeAll(1)]);
   });
 
   it("publishes newer corrections for reopening, reversion, reassignment and access loss", async () => {
@@ -1312,6 +1413,9 @@ describe("private receipt", () => {
       0, 1, 3, 3,
     ]);
     const { backend, devices, revoke } = await publisherSetup(140);
+    // Open receipts older than 90 days still count toward the depth.
+    vi.setSystemTime(now + 200 * day);
+    await backend.mutation(internal.cleanup.prune, {});
     const { commit, real } = bucketPublisher(backend);
     const read = (bucket: string, headers?: HeadersInit) =>
       backend.fetch(root + "/buckets/p" + bucket, { headers });
@@ -1434,7 +1538,7 @@ describe("private receipt", () => {
     expect((await rows()).map((row) => row.publicKey)).toEqual([b.follow.publicKey]);
   });
 
-  it("expires inactive receipts and refuses a stale submission after pruning", async () => {
+  it("never queues a late retry twice, whether its receipt is live or expired", async () => {
     const { backend, submit, rows, ack } = await setup();
     const report = makeReport({ follow: followRequest().follow });
     const first = await submit(report);
@@ -1442,8 +1546,14 @@ describe("private receipt", () => {
     expect((await ack((await first.json()).reportId, inbox)).status).toBe(200);
     vi.setSystemTime(now + 91 * day);
     await backend.mutation(internal.cleanup.prune, {});
+    expect(await (await submit(report)).json()).toMatchObject({ follow: "accepted" });
+    const [{ _id }] = await rows();
+    await backend.run((ctx) => ctx.db.patch(_id, { expiresAt: now + 91 * day }));
+    expect((await submit(report)).status).toBe(409);
+    await backend.mutation(internal.cleanup.prune, {});
     expect(await rows()).toEqual([]);
     expect((await submit(report)).status).toBe(409);
+    expect(await backend.query(internal.feedback.listPending, { limit: 1 })).toEqual([]);
   });
 
   it("refuses the attestation identity as a recipient", async () => {

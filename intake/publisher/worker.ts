@@ -237,9 +237,8 @@ export async function publish(
         state,
         events,
         alert: alerts,
+        validUntil,
       } = reconcile(receipt.state, outcomes.get(inbox.ticketId)!, evidence);
-      // Entries stay valid until the receipt expires or a newer generation replaces them.
-      const validUntil = expiresAt;
       changes ||= state !== receipt.state;
       alert ||= !!alerts;
       renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;

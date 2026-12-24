@@ -62,10 +62,14 @@ const wakes = new Set<Stage>([
   "available",
   "resolved",
 ]);
+// A receipt expires this long after its report reached one of these stages, and never before.
+const finals = new Set<Stage>(["available", "closedWithoutFix", "resolved"]);
+const retention = 90 * 24 * 60 * 60 * 1000;
 type Channel = Pick<Build, "channel" | "version"> & { build: string; note?: string };
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
 // `outcome` is the lifecycle this history last reconciled, so a run reads only changed ones.
-type History = { revision: number; events: Event[]; outcome?: Outcome };
+// `closedAt` is when the current stage was reached, kept only while that stage is final.
+type History = { revision: number; events: Event[]; outcome?: Outcome; closedAt?: number };
 const sha = /^[a-f0-9]{40}$/u;
 const note = /^note-[a-f0-9]{32}$/u;
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -169,7 +173,12 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
     history.outcome = outcome;
   } else delete history.outcome;
   const current = milestone(outcome, e);
-  const reached = JSON.stringify(history.events.at(-1)) !== JSON.stringify(current);
+  const last = history.events.at(-1);
+  const reached = JSON.stringify(last) !== JSON.stringify(current);
+  // A new build of the same fix keeps the time. A history from before `closedAt` starts now.
+  if (!finals.has(current.stage)) delete history.closedAt;
+  else if (history.closedAt === undefined || last?.stage !== current.stage)
+    history.closedAt = e.observedAt;
   if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
@@ -180,7 +189,10 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
     state = JSON.stringify(history);
   }
   const alert = reached && wakes.has(current.stage);
-  return { state, events: history.events, alert };
+  // Intake stores the same value for a receipt whose report has not been published yet.
+  const validUntil =
+    history.closedAt === undefined ? Number.MAX_SAFE_INTEGER : history.closedAt + retention;
+  return { state, events: history.events, alert, validUntil };
 }
 
 /** The outcome a receipt's state was last reconciled with, if it kept one. */

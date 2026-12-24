@@ -92,8 +92,8 @@ Reopening, reassignment, reverts and withdrawn builds
 supersede the previous observation. An older lifecycle revision, transient
 error or stale evidence aborts the batch. Access loss clears current claims on
 reconciliation; withdrawal and access loss reach the publisher as Kanvil
-triggers. An entry stays valid until its receipt expires or a newer generation
-replaces it.
+triggers. An entry stays valid until its receipt [expires](#receipt-expiry) or a
+newer generation replaces it.
 
 ## Buckets
 
@@ -145,10 +145,10 @@ depth before signalling. A bucket scan answers `committed: false` until then.
 
 Each run, the publisher scans every bucket at the depth, reads the outcomes
 that changed (see below), and commits only the buckets whose receipts changed,
-need resealing under a new key, or are not yet committed at the depth, empty
-ones included. A commit with `changes` marks its bucket alerted at the commit's
-generation, and a scan of that bucket answers `alert: true` until POST
-`signalled` carries that generation or a later one.
+need resealing under a new key or with a new expiry, or are not yet committed at
+the depth, empty ones included. A commit with `changes` marks its bucket alerted
+at the commit's generation, and a scan of that bucket answers `alert: true` until
+POST `signalled` carries that generation or a later one.
 
 ### Guarantee and residual risks
 
@@ -201,9 +201,34 @@ reason; a target cancelled after promotion closes with `no_action`. `fixReady`
 stays in the feed without a wake, so fix alerts wait until an update is
 available. Other changes reach devices on their next refresh.
 
-The receipt row holds the last four observations, lifecycle revision and
-one padded envelope. No target or build SHA enters the history. Revocation
-deletes the row and expiry excludes it immediately at origin. The ordinary
+### Receipt expiry
+
+A receipt does not expire while its report is open. `available`,
+`closedWithoutFix` and `resolved` are final: the receipt expires 90 days after
+the evidence that first showed the current one. The same evidence again, or a new
+build of the same fix, keeps that time. Another final status starts the 90 days
+again, and a report that reopens before they end stops expiring.
+
+The publisher decides this on each run and sends it as each entry's `validUntil`.
+The commit stores that value as the receipt's `expiresAt` in the transaction that
+stores the envelope sealed with it, so the receipt, the envelope and the sweep
+agree. An open receipt holds 9007199254740991, the largest safe integer, so
+`expiresAt` stays a number for every reader. A new expiry alone reseals the entry
+and wakes nobody.
+
+A receipt from when all receipts expired 90 days after admission takes this rule
+on the first run. If its report is already final, its 90 days start at that run.
+Deploy intake before the publisher: an older intake refuses a commit that extends
+a receipt.
+
+Open receipts count toward the depth for as long as they live, so buckets stay at
+about 32 receipts, well below the 256 a read stops at.
+
+### Stored data
+
+The receipt row holds the last four observations, lifecycle revision, the time
+its final status was reached and one padded envelope. No target or build SHA
+enters the history. Revocation deletes the row and expiry excludes it immediately at origin. The ordinary
 receipt sweep removes expired rows. No old snapshot archive exists.
 Cached ciphertext can survive removal for the cache lifetime and copies
 already downloaded cannot be recalled. Ciphertexts expire with their receipt. Audience size,
