@@ -4,6 +4,8 @@ import Foundation
 public struct FeedbackMilestone: Codable, Equatable, Sendable {
     public enum Stage: String, Codable, Sendable {
         case accepted, ticketCreated, confirmedExisting, inProgress, fixReady, available, closedWithoutFix
+        /// The issue is finished and needed no app update.
+        case resolved
     }
 
     public enum Reason: String, Codable, Sendable {
@@ -15,7 +17,8 @@ public struct FeedbackMilestone: Codable, Equatable, Sendable {
         public let channel: Channel
         public let version: String
         public let build: String
-        public let note: String
+        /// The release note's anchor. Nil when the fix shipped without a note of its own.
+        public let note: String?
     }
 
     public let stage: Stage
@@ -29,7 +32,7 @@ public struct FeedbackMilestone: Codable, Equatable, Sendable {
         channels.allSatisfy {
             $0.version.wholeMatch(of: /[0-9]{1,8}\.[0-9]{1,8}(\.[0-9]{1,8})?/) != nil &&
             $0.build.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,8}){0,2}/) != nil &&
-            $0.note.wholeMatch(of: /note-[0-9a-f]{32}/) != nil
+            ($0.note.map { $0.wholeMatch(of: /note-[0-9a-f]{32}/) != nil } ?? true)
         }
     }
 }

@@ -583,7 +583,8 @@ extension FeedbackIntakeClientTests {
             XCTAssertNil(matched[index].match(first, publishers: pins, now: now.addingTimeInterval(3600)))
             XCTAssertEqual(matched[index].revision, 1)
             let events = try XCTUnwrap(matched[index].match(first, publishers: pins, now: now))
-            XCTAssertEqual(events.map(\.stage), [.accepted, .available, .available, .available])
+            XCTAssertEqual(events.map(\.stage.rawValue), ["accepted", "resolved", "available", "available"])
+            XCTAssertEqual(events.flatMap(\.channels).map { $0.note as String? }, [nil, "note-" + String(repeating: "1", count: 32)])
             XCTAssertEqual(matched[index].revision, 3)
         }
         var stranger = try FeedbackUpdateReader(privateKey: P256.KeyAgreement.PrivateKey().rawRepresentation, appId: "xenon", after: 0)
@@ -616,6 +617,57 @@ extension FeedbackIntakeClientTests {
             XCTAssertFalse(request.httpShouldHandleCookies)
             XCTAssertNil(request.httpBody)
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        }
+    }
+}
+
+extension FeedbackIntakeClientTests {
+    func testMilestonesAcceptAMissingNoteAndResolvedButNothingMalformed() async throws {
+        let publisher = P256.KeyAgreement.PrivateKey(), recipient = P256.KeyAgreement.PrivateKey()
+        /// The event as the app would encode it again, or nil when the snapshot is ignored.
+        func received(_ event: String) async throws -> NSDictionary? {
+            let snapshot = Data(#"{"expiresAt":1800000001000,"events":[\#(event)]}"#.utf8)
+            let message = Data(#"{"revision":1,"payload":"\#(snapshot.base64EncodedString())"}"#.utf8)
+            var sender = try HPKE.Sender(
+                recipientKey: recipient.publicKey, ciphersuite: .P256_SHA256_AES_GCM_256,
+                info: Data("feedback-update/v1\nxenon\nfirst".utf8), authenticatedBy: publisher
+            )
+            let sealed = try sender.seal(message + Data(repeating: 0x20, count: 3056 - message.count))
+            let envelope: [String: Any] = [
+                "version": 1, "keyId": "first", "enc": sender.encapsulatedKey.base64EncodedString(),
+                "ciphertext": sealed.base64EncodedString(),
+            ]
+            let page = try JSONSerialization.data(withJSONObject: ["bucket": "", "envelopes": Array(repeating: envelope, count: 64)])
+            let (client, _) = followClient(RecordedTransport([
+                { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
+            ]))
+            var reader = try FeedbackUpdateReader(privateKey: recipient.rawRepresentation, appId: "xenon", after: 0)
+            let buckets = try await client.feedbackBuckets(for: [reader])
+            let events = reader.match(
+                buckets, publishers: ["first": publisher.publicKey.x963Representation], now: Date(timeIntervalSince1970: 1_800_000_000)
+            )
+            return try events.map { try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode($0[0])) as? NSDictionary) }
+        }
+        let release = #""channel":"testflight","version":"1.2.0","build":"42""#
+        let note = "note-" + String(repeating: "1", count: 32)
+        for event in [
+            #"{"stage":"available","channels":[{\#(release),"note":"\#(note)"}]}"#,
+            #"{"stage":"available","channels":[{\#(release)}]}"#,
+            #"{"stage":"resolved","channels":[]}"#,
+        ] {
+            let sent = try JSONSerialization.jsonObject(with: Data(event.utf8)) as? NSDictionary
+            let decoded = try await received(event)
+            XCTAssertEqual(decoded, sent, event)
+        }
+        for event in [
+            #"{"stage":"available","channels":[{\#(release),"note":"note-1"}]}"#,
+            #"{"stage":"available","channels":[{\#(release),"note":""}]}"#,
+            #"{"stage":"available","channels":[]}"#,
+            #"{"stage":"resolved","channels":[{\#(release)}]}"#,
+            #"{"stage":"resolved","reason":"no_action","channels":[]}"#,
+        ] {
+            let decoded = try await received(event)
+            XCTAssertNil(decoded, event)
         }
     }
 }
