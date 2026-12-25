@@ -1127,6 +1127,58 @@ describe("private receipt", () => {
     expect(await validity(feed)).toEqual([]);
   });
 
+  it.each([
+    ["testflight", "store"],
+    ["store", "testflight"],
+  ] as const)(
+    "expires a fix on %s only once it has also been on %s for 90 days, when both are live",
+    async (first, second) => {
+      const feed = await publisherSetup();
+      const { run, evidence, build, latest, sealed, signals, backend } = feed;
+      const at = (days: number) => vi.setSystemTime((evidence.observedAt = now + days * day));
+      const [fix] = evidence.changes;
+      fix.builds = [{ ...build, channel: first }];
+      await run();
+      expect(await validity(feed)).toEqual([now + 90 * day]);
+
+      // The second channel goes live with another change: the 90 days stop, with no event or wake.
+      at(80);
+      const before = await latest();
+      const other = { commit: "e".repeat(40), pr: 9, anchors: ["note-" + "2".repeat(32)] };
+      evidence.changes.push({
+        ...other,
+        state: "present",
+        builds: [
+          { ...build, channel: second, anchors: other.anchors, hostedAnchors: other.anchors },
+        ],
+      });
+      await run();
+      expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER]);
+      expect(await latest()).toEqual(before);
+      expect(signals).toEqual([wakeAll(1)]);
+
+      // Past the first channel's 90 days the receipt still gets the second channel's update.
+      at(200);
+      await backend.mutation(internal.cleanup.prune, {});
+      fix.builds.push({ ...build, channel: second });
+      await run();
+      expect((await latest()).channels).toHaveLength(2);
+      expect(signals).toEqual([1, 3].map(wakeAll));
+      expect(await validity(feed)).toEqual([now + 290 * day]);
+      // Neither the same evidence nor a rebuild of the same fix restarts the 90 days.
+      at(230);
+      await run();
+      fix.builds[1].number = "43";
+      await run();
+      expect(await validity(feed)).toEqual([now + 290 * day]);
+
+      vi.setSystemTime(now + 290 * day);
+      expect(await sealed()).toBe(0);
+      await backend.mutation(internal.cleanup.prune, {});
+      expect(await validity(feed)).toEqual([]);
+    },
+  );
+
   it("starts the 90 days at each final status and stops them when a report reopens", async () => {
     const feed = await publisherSetup();
     const { run, outcomes, evidence, latest } = feed;

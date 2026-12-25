@@ -62,13 +62,12 @@ const wakes = new Set<Stage>([
   "available",
   "resolved",
 ]);
-// A receipt expires this long after its report reached one of these stages, and never before.
-const finals = new Set<Stage>(["available", "closedWithoutFix", "resolved"]);
+// A receipt expires this long after its report was settled, and never before.
 const retention = 90 * 24 * 60 * 60 * 1000;
 type Channel = Pick<Build, "channel" | "version"> & { build: string; note?: string };
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
 // `outcome` is the lifecycle this history last reconciled, so a run reads only changed ones.
-// `closedAt` is when the current stage was reached, kept only while that stage is final.
+// `closedAt` is when the current stage settled the report, kept only while it does.
 type History = { revision: number; events: Event[]; outcome?: Outcome; closedAt?: number };
 const sha = /^[a-f0-9]{40}$/u;
 const note = /^note-[a-f0-9]{32}$/u;
@@ -158,6 +157,14 @@ function milestone(outcome: Outcome | null, e: Evidence): Event {
   return simple(disposition === "promoted" ? "ticketCreated" : "confirmedExisting");
 }
 
+/** Whether a milestone settles its report for everyone, on whichever channel they installed from. */
+function settled({ stage, channels }: Event, e: Evidence): boolean {
+  if (stage !== "available") return stage === "closedWithoutFix" || stage === "resolved";
+  const fixed = new Set(channels.map((c) => c.channel));
+  // A channel is live once any change has an available build on it.
+  return e.changes.every((c) => c.builds.every((b) => !b.available || fixed.has(b.channel)));
+}
+
 export function reconcile(previous: string | undefined, outcome: Outcome | null, e: Evidence) {
   const history: History = previous
     ? JSON.parse(previous)
@@ -176,7 +183,7 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
   const last = history.events.at(-1);
   const reached = JSON.stringify(last) !== JSON.stringify(current);
   // A new build of the same fix keeps the time. A history from before `closedAt` starts now.
-  if (!finals.has(current.stage)) delete history.closedAt;
+  if (!settled(current, e)) delete history.closedAt;
   else if (history.closedAt === undefined || last?.stage !== current.stage)
     history.closedAt = e.observedAt;
   if (reached) history.events.push(current);

@@ -203,11 +203,18 @@ available. Other changes reach devices on their next refresh.
 
 ### Receipt expiry
 
-A receipt does not expire while its report is open. `available`,
-`closedWithoutFix` and `resolved` are final: the receipt expires 90 days after
-the evidence that first showed the current one. The same evidence again, or a new
-build of the same fix, keeps that time. Another final status starts the 90 days
-again, and a report that reopens before they end stops expiring.
+A receipt does not expire while its report is open. `closedWithoutFix` and
+`resolved` are final, and so is `available` once its `channels` include every
+live channel: the receipt expires 90 days after the evidence that first showed
+the current one as final. The same evidence again, or a new build of the same
+fix, keeps that time. Another final status starts the 90 days again, and a report
+that reopens before they end stops expiring.
+
+A channel is live when any change in the evidence has an `available` build on it.
+The service does not know which channel a device uses, so a fix that is only on
+TestFlight does not expire while the App Store is live without it. A channel that
+goes live without the fix stops a running 90 days, and they start again when it
+has the fix.
 
 The publisher decides this on each run and sends it as each entry's `validUntil`.
 The commit stores that value as the receipt's `expiresAt` in the transaction that
