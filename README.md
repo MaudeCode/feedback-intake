@@ -56,9 +56,10 @@ revocation verifier and expiry. The operator acknowledgement adds the exact Inbo
 project and ticket IDs. The bridge sees only a request for that identity.
 Report, file and diagnostic retention stays unchanged. Undelivered receipts are
 discarded with abandoned reports. Any other receipt lives as long as its report is
-open. It expires 90 days after the report reaches a final status, and stops expiring if
-the report reopens before then. Expiry stops sealing immediately and the regular sweep
-purges rows. Revoking a receipt deletes it at once, whatever its age.
+open. It expires 90 days after the report reaches a final status, which for a fix means
+it is on every channel the app is live on. It stops expiring if the report reopens or a
+channel goes live without the fix before then. Expiry stops sealing immediately and the
+regular sweep purges rows. Revoking a receipt deletes it at once, whatever its age.
 
 Call `revokeFollow(requestId:)` to send the secret only in the HTTPS JSON body at
 `POST /v1/apps/{appId}/follow/revoke`. Intake hashes it before the database mutation,
