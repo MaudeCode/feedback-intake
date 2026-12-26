@@ -1,10 +1,19 @@
 import { createHmac, createPrivateKey, createPublicKey } from "node:crypto";
-import { dummyFeedbackUpdate, sealFeedbackUpdate, slots } from "./updates.ts";
+import {
+  appIdPattern,
+  maxCursorLength,
+  maximumDepth,
+  maxSignalBuckets,
+  slots,
+} from "./contract.ts";
+import { dummyFeedbackUpdate, sealFeedbackUpdate } from "./updates.ts";
 import { cachedOutcome, reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
 import type { internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
 type Scan = FunctionReturnType<typeof internal.feed.scan>;
+const signalsPerGeneration = Math.ceil(2 ** maximumDepth / maxSignalBuckets);
+
 export type Config = {
   appSlug: string;
   inboxId: string;
@@ -70,7 +79,7 @@ export async function publish(
       throw new Error("Invalid service origin");
   }
   if (
-    !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(appSlug) ||
+    !appIdPattern.test(appSlug) ||
     !uuid.test(inboxId) ||
     !/^[A-Za-z0-9.-]{1,255}$/u.test(app) ||
     !/^[a-f0-9]{64}$/u.test(c.signalKey) ||
@@ -89,7 +98,7 @@ export async function publish(
       headers: { authorization: "Bearer " + token, "content-type": "application/json" },
       ...(body !== undefined && { method: "POST", body: JSON.stringify(body) }),
     });
-  async function intake(operation: string, body: unknown = {}) {
+  async function intakeRequest(operation: string, body: unknown) {
     const res = await request(
       c.intake + "/v1/publisher/" + appSlug + "/" + operation,
       c.publisherToken,
@@ -99,27 +108,22 @@ export async function publish(
       await res.body?.cancel();
       throw new Error("Intake unavailable");
     }
+    return res;
+  }
+  async function intake(operation: string, body: unknown) {
+    const res = await intakeRequest(operation, body);
     await res.body?.cancel();
   }
-  const scan = async (bucket: string) => {
-    const res = await request(c.intake + "/v1/publisher/" + appSlug + "/scan", c.publisherToken, {
-      bucket,
-    });
-    if (res.status !== 200) {
-      await res.body?.cancel();
-      throw new Error("Intake unavailable");
-    }
-    return boundedJSON<Scan>(res, 1024 * 1024);
-  };
+  const scan = async (bucket: string) =>
+    boundedJSON<Scan>(await intakeRequest("scan", { bucket }), 1024 * 1024);
   const head = await scan("");
-  // A signal names at most 512 buckets, so a larger wake goes out in sorted chunks. Chunk `i`
-  // signals generation × 32768 + i: 2^24 buckets make at most 32768 chunks, chunks rise within
-  // a run, and a retry at the same generation repeats them, which the relay answers with 409.
+  // Reserve enough sequences for every bucket at maximum depth. Sorted chunks repeat
+  // the same sequences on retry, which the relay answers with 409.
   async function wake(generation: number, buckets: string[]) {
     buckets.sort();
-    for (let i = 0; i * 512 < buckets.length; i++) {
-      const prefixes = buckets.slice(i * 512, (i + 1) * 512);
-      const sequence = generation * 32768 + i;
+    for (let i = 0; i * maxSignalBuckets < buckets.length; i++) {
+      const prefixes = buckets.slice(i * maxSignalBuckets, (i + 1) * maxSignalBuckets);
+      const sequence = generation * signalsPerGeneration + i;
       const mac = createHmac("sha256", Buffer.from(c.signalKey, "hex"))
         .update(["v2", app, sequence, ...prefixes].join("\n"))
         .digest("hex");
@@ -199,7 +203,7 @@ export async function publish(
         !Array.isArray(list?.items) ||
         typeof list.cursor !== "string" ||
         !list.cursor ||
-        list.cursor.length > 1024 ||
+        list.cursor.length > maxCursorLength ||
         typeof list.hasMore !== "boolean"
       )
         throw new Error("Invalid change list");

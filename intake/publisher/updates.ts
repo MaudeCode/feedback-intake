@@ -1,8 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
-
-export const slots = 64;
-const plaintextBytes = 3056;
+import { ciphertextBytes, keyIdPattern, paddedPlaintextBytes } from "./contract.ts";
 
 type Receipt = {
   appSlug: string;
@@ -33,7 +31,7 @@ export async function sealFeedbackUpdate(
     revision < 1 ||
     revision > 0xffffffff ||
     payload.length > 4096 ||
-    !/^[A-Za-z0-9_-]{1,32}$/u.test(publisher.keyId) ||
+    !keyIdPattern.test(publisher.keyId) ||
     !publisher.key?.privateKey
   )
     throw new Error("Invalid feedback update");
@@ -43,8 +41,8 @@ export async function sealFeedbackUpdate(
   const info = Buffer.from(`feedback-update/v1\n${receipt.appSlug}\n${publisher.keyId}`);
   const message = JSON.stringify({ revision, payload: Buffer.from(payload).toString("base64") });
   // ASCII JSON whitespace keeps v1 readable and hides revision and history lengths.
-  if (message.length > plaintextBytes) throw new Error("Update exceeds feed budget");
-  const plaintext = Buffer.from(message.padEnd(plaintextBytes));
+  if (message.length > paddedPlaintextBytes) throw new Error("Update exceeds feed budget");
+  const plaintext = Buffer.from(message.padEnd(paddedPlaintextBytes));
   const { enc, ct } = await suite.seal(
     { recipientPublicKey, senderKey: publisher.key, info },
     plaintext,
@@ -64,7 +62,6 @@ export async function dummyFeedbackUpdate(keyId: string) {
     version: 1 as const,
     keyId,
     enc: Buffer.from(await suite.kem.serializePublicKey(publicKey)).toString("base64"),
-    // Include the 16-byte AES-GCM tag.
-    ciphertext: randomBytes(plaintextBytes + 16).toString("base64"),
+    ciphertext: randomBytes(ciphertextBytes).toString("base64"),
   };
 }

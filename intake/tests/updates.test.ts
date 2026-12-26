@@ -1,7 +1,9 @@
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { createECDH } from "node:crypto";
 import { expect, it } from "vitest";
-import { bucketKey, maximumDepth } from "../convex/lib/feed";
+import { appIdPattern } from "../convex/lib/apps";
+import * as convex from "../convex/lib/feed";
+import * as publisher from "../publisher/contract";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../publisher/updates";
 import feed from "./feed-v1.json";
 import fixture from "./update-v1.json";
@@ -12,6 +14,20 @@ const suite = new CipherSuite({
   aead: new Aes256Gcm(),
 });
 const pair = (n: number) => suite.kem.deriveKeyPair(new Uint8Array(32).fill(n));
+
+it("keeps the publisher and Convex feed wire contracts in sync", () => {
+  expect(publisher.appIdPattern).toEqual(appIdPattern);
+  expect(publisher.keyIdPattern).toEqual(convex.keyIdPattern);
+  expect(publisher.slots).toBe(convex.slots);
+  expect(publisher.maximumDepth).toBe(convex.maximumDepth);
+  expect(publisher.maxCursorLength).toBe(convex.maxCursorLength);
+  expect(publisher.neverExpires).toBe(convex.neverExpires);
+  expect(publisher.paddedPlaintextBytes).toBe(convex.paddedPlaintextBytes);
+  expect(publisher.ciphertextBytes).toBe(convex.ciphertextBytes);
+  expect(Buffer.alloc(publisher.ciphertextBytes).toString("base64").length).toBe(
+    convex.ciphertextBase64Length,
+  );
+});
 
 it("reproduces the CryptoKit v1 fixture and opens a fresh authenticated update", async () => {
   const recipient = await pair(1),
@@ -91,8 +107,8 @@ it("derives the shared fixture's bucket prefixes from each receipt's raw public 
     feed.keys.map(async (key) => {
       const ecdh = createECDH("prime256v1");
       ecdh.setPrivateKey(Buffer.from(key, "base64"));
-      const bits = (await bucketKey(ecdh.getPublicKey().toString("base64url"))).toString(2);
-      return bits.padStart(32, "0").slice(0, maximumDepth);
+      const bits = (await convex.bucketKey(ecdh.getPublicKey().toString("base64url"))).toString(2);
+      return bits.padStart(32, "0").slice(0, convex.maximumDepth);
     }),
   );
   expect(prefixes).toEqual(feed.prefixes);

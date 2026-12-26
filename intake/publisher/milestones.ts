@@ -1,3 +1,5 @@
+import { neverExpires } from "./contract.ts";
+
 // Input from the restricted feedback-outcome route and distribution.mjs fixes.
 // The private target-to-merge binding never appears in the public release data.
 type Build = {
@@ -197,8 +199,7 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
   }
   const alert = reached && wakes.has(current.stage);
   // Intake stores the same value for a receipt whose report has not been published yet.
-  const validUntil =
-    history.closedAt === undefined ? Number.MAX_SAFE_INTEGER : history.closedAt + retention;
+  const validUntil = history.closedAt === undefined ? neverExpires : history.closedAt + retention;
   return { state, events: history.events, alert, validUntil };
 }
 
