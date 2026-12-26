@@ -17,6 +17,16 @@
       "multiline": true,
       "patterns": ["let\\s+(\\w+)\\s*=\\s*try JSONDecoder\\(\\)\\.decode\\(FeedbackAcceptedResponse\\.self,[^\\n]+\\)\\s+[^\\n]*JSONEncoder\\(\\)\\.encode\\(\\1\\)"],
       "message": "test-audit vacuous: check the server's decision on the delivery result"
+    },
+    "heavy-feed-seeding": {
+      "paths": ["intake/tests/"],
+      "multiline": true,
+      "patterns": ["\\bawait\\s+\\w+\\.mutation\\(\\s*internal\\.feed\\.commit\\b"],
+      "message": "test-audit heavy: seed bucket fixtures in one backend.run transaction. Exercise feed.commit only when testing publication.",
+      "nearby": {
+        "lines": 4,
+        "pattern": "\\bfor\\s*\\(.*\\bof\\s+\\w+\\.entries\\("
+      }
     }
   }
 }

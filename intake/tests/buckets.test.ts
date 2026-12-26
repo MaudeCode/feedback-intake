@@ -1,0 +1,187 @@
+import { describe, expect, it, vi } from "vitest";
+import { depthFor } from "../convex/lib/feed";
+import { dummyFeedbackUpdate } from "../convex/lib/updates";
+import { createHash } from "node:crypto";
+import { internal } from "../convex/_generated/api";
+import { createBackend, type Backend, now, operatorToken } from "./intakeFixture";
+import { root, day, setupFollow } from "./followFixture";
+import { publisherSetup } from "./publisherFixture";
+
+describe("feed buckets", () => {
+  const bucketOf = (publicKey: string, depth: number) =>
+    createHash("sha256")
+      .update(Buffer.from(publicKey, "base64url"))
+      .digest()[0]
+      .toString(2)
+      .padStart(8, "0")
+      .slice(0, depth);
+
+  it("reseals and wakes only the bucket whose report changed", async () => {
+    const { run, backend, devices, outcomes, signals, control } = await publisherSetup(140);
+    const buckets = ["000", "001", "010", "011", "100", "101", "110", "111"];
+    await run();
+    expect(signals).toEqual([{ app: "app.example", generation: 8 * 32768, prefixes: buckets }]);
+    const read = (bucket: string, headers?: HeadersInit) =>
+      backend.fetch(root + "/buckets/p" + bucket, { headers });
+    const etags = new Map<string, string>();
+    for (const bucket of buckets) {
+      const response = await read(bucket);
+      expect((await response.json()).envelopes).toHaveLength(64);
+      etags.set(bucket, response.headers.get("etag")!);
+    }
+
+    const home = bucketOf(devices[0].follow.publicKey, 3);
+    const [outcome] = outcomes.values();
+    Object.assign(outcome, { progress: "in_progress" }).revision++;
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    control.relay = 202;
+    await run();
+    const wake = { app: "app.example", generation: 9 * 32768, prefixes: [home] };
+    expect(signals.slice(1)).toEqual([wake, wake]);
+    for (const bucket of buckets)
+      expect((await read(bucket, { "if-none-match": etags.get(bucket)! })).status).toBe(
+        bucket === home ? 200 : 304,
+      );
+  });
+
+  // Commits buckets the way the publisher does, with real-shaped synthetic entries.
+  function bucketPublisher(backend: Backend) {
+    const post = async (operation: string, body?: unknown) =>
+      backend.fetch("/v1/publisher/xenon/" + operation, {
+        method: "POST",
+        headers: { authorization: "Bearer publisher" },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+    const real = new Map<string, string>();
+    async function commit(bucket: string) {
+      const scan = await (await post("scan", { bucket })).json();
+      const entries = [];
+      for (const { publicKey, inbox, expiresAt } of scan.receipts) {
+        const envelope = await dummyFeedbackUpdate("first");
+        real.set(envelope.enc, bucket);
+        entries.push({ publicKey, inbox, expiresAt, state: "{}", validUntil: expiresAt, envelope });
+      }
+      const dummies = [];
+      for (let i = 0; i < 64; i++) dummies.push(await dummyFeedbackUpdate("first"));
+      const generation = scan.generation + 1;
+      const body = { generation, observedAt: Date.now(), changes: true, bucket, dummies, entries };
+      return { scan, status: (await post("commit", body)).status };
+    }
+    return { commit, real, post };
+  }
+
+  it("pads each bucket to 64 slots and moves readers to a deeper bucket as receipts grow", async () => {
+    expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
+      0, 1, 3, 3,
+    ]);
+    const { backend, devices, revoke } = await publisherSetup(140);
+    // Open receipts older than 90 days still count toward the depth.
+    vi.setSystemTime(now + 200 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    const { commit, real } = bucketPublisher(backend);
+    const read = (bucket: string, headers?: HeadersInit) =>
+      backend.fetch(root + "/buckets/p" + bucket, { headers });
+
+    expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 0 });
+    const shallow = await commit("");
+    expect([shallow.scan.depth, shallow.scan.receipts, shallow.status]).toEqual([3, [], 409]);
+    const buckets = ["000", "001", "010", "011", "100", "101", "110", "111"];
+    expect((await commit("000")).status).toBe(200);
+    expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 3 });
+    expect((await read("")).status).toBe(409);
+    expect((await read("001")).status).toBe(409);
+    for (const bucket of buckets.slice(1)) expect((await commit(bucket)).status).toBe(200);
+
+    const pages = new Map<string, Response>();
+    for (const bucket of buckets) pages.set(bucket, await read(bucket));
+    let served = 0;
+    for (const [bucket, response] of pages) {
+      expect(response.headers.get("cache-control")).toBe("public, max-age=60, must-revalidate");
+      const { envelopes } = await response.json();
+      expect(envelopes).toHaveLength(64);
+      const mine = envelopes.filter((e: { enc: string }) => real.get(e.enc) === bucket);
+      expect(mine.length).toBe(
+        devices.filter((d) => bucketOf(d.follow.publicKey, 3) === bucket).length,
+      );
+      served += mine.length;
+    }
+    expect(served).toBe(140);
+
+    // A commit rewrites only its own bucket; a revoked receipt's slot becomes a dummy.
+    const etag = (bucket: string) => pages.get(bucket)!.headers.get("etag")!;
+    expect((await read("001", { "if-none-match": etag("001") })).status).toBe(304);
+    const target = devices[0];
+    const home = bucketOf(target.follow.publicKey, 3);
+    const other = buckets.find((b) => b !== home)!;
+    expect((await commit(home)).status).toBe(200);
+    expect((await read(other, { "if-none-match": etag(other) })).status).toBe(304);
+    expect((await read(home, { "if-none-match": etag(home) })).status).toBe(200);
+    expect((await revoke(target.secret)).status).toBe(200);
+    const after = (await (await read(home)).json()).envelopes;
+    expect(after).toHaveLength(64);
+
+    // Follows stored before bucket keys gain one from the cleanup cron.
+    const [row] = await backend.run((ctx) => ctx.db.query("feedbackFollows").take(1));
+    await backend.run((ctx) => ctx.db.patch(row._id, { bucket: undefined }));
+    await backend.mutation(internal.cleanup.prune, {});
+    expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
+  });
+
+  it("serves anonymous bucket depth only for enabled apps", async () => {
+    const { backend } = await setupFollow();
+    const path = root + "/buckets";
+    const page = await backend.fetch(path);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")).toContain("public, max-age=60");
+    expect(await page.json()).toEqual({ depth: 0 });
+    for (const headers of [{ cookie: "a=b" }, { authorization: "Bearer secret" }] as HeadersInit[])
+      expect((await backend.fetch(path, { headers })).status).toBe(400);
+    expect((await backend.fetch(path + "?id=1")).status).toBe(400);
+
+    const disabled = await setupFollow(false);
+    expect((await disabled.backend.fetch(path)).status).toBe(404);
+  });
+
+  it("authenticates a hyphenated publisher with a padded uppercase digest", async () => {
+    const backend = createBackend();
+    const app = { appId: "example-app", allowFollowing: true };
+    vi.stubEnv("INTAKE_APPS_JSON", JSON.stringify([app]));
+    const scan = (token: string) =>
+      backend.fetch("/v1/publisher/example-app/scan", {
+        method: "POST",
+        headers: { authorization: "Bearer " + token },
+        body: JSON.stringify({ bucket: "" }),
+      });
+    const digest = createHash("sha256").update("publisher").digest("hex");
+    vi.stubEnv("FEEDBACK_PUBLISHER_EXAMPLE_APP", `  ${digest.toUpperCase()}  `);
+    expect((await scan(operatorToken)).status).toBe(401);
+    expect((await scan("publisher")).status).toBe(200);
+
+    // A second app using the same environment name must never share the credential.
+    vi.stubEnv("INTAKE_APPS_JSON", JSON.stringify([app, { ...app, appId: "example_app" }]));
+    expect((await scan("publisher")).status).toBe(401);
+  });
+
+  it("rejects unknown publisher operations and bodies above 960 KiB", async () => {
+    const { backend } = await publisherSetup();
+    const { post } = bucketPublisher(backend);
+    const scan = { bucket: "" };
+    expect((await post("unknown", scan)).status).toBe(404);
+    const padding = "x".repeat(960 * 1024 - JSON.stringify({ ...scan, padding: "" }).length);
+    expect((await post("scan", { ...scan, padding: padding + "x" })).status).toBe(413);
+    expect((await post("scan", { ...scan, padding })).status).toBe(200);
+  });
+
+  it("retains the last accepted publisher cursor when the next exceeds 1024 characters", async () => {
+    const { backend, run } = await publisherSetup();
+    await run();
+    const { post } = bucketPublisher(backend);
+    const scan = async () => (await post("scan", { bucket: "" })).json();
+    const { generation } = await scan();
+    const cursor = "c".repeat(1024);
+    expect((await post("cursor", { generation, cursor })).status).toBe(200);
+    expect((await post("cursor", { generation, cursor: cursor + "x" })).status).toBe(400);
+    expect((await scan()).cursor).toBe(cursor);
+  });
+});
