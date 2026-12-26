@@ -15,7 +15,8 @@ export type UploadFile = {
   contentType: OutputType | "application/json" | "text/plain";
   bytes: number;
   sha256: string;
-  data: Buffer;
+  // Released on upload. Legacy receipts still need the attachment description.
+  data?: Buffer;
 };
 export type Outcome =
   | { index: number; kept: UploadFile }

@@ -362,8 +362,6 @@ async function deliverBatch(
         ? ["user-report", "unverified", `from-${payload.client.platform}`, "from-testflight"]
         : ["user-report", tierLabel(report.tier), `from-${payload.client.platform}`];
       const ticketDescription = description(report, outcomes, source.appId);
-      // The upload queue now owns the buffers. Keep only metadata for read-back.
-      outcomes.length = 0;
       const expectedFiles: Omit<UploadFile, "data">[] = [];
       const response = await request(`${project}/tickets`, source.kanvilIntakeKey, {
         requestId: payload.requestId,
@@ -410,10 +408,12 @@ async function deliverBatch(
         }>;
         if (!Array.isArray(existing)) throw new Error();
         const present = new Set(existing.map((file) => file.name));
-        while (kept.length) {
-          const { data, ...file } = kept.shift()!;
+        for (const item of kept) {
+          const { data, ...file } = item;
+          delete item.data;
           if (tf) expectedFiles.push(file);
           if (present.has(file.name)) continue;
+          if (!data) throw new Error("Missing upload data");
           const uploaded = await request(
             files,
             source.kanvilIntakeKey,
