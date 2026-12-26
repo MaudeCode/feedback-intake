@@ -1,4 +1,4 @@
-import { bytesEqual } from "./crypto";
+import { bytesEqual, bytesToHex } from "./crypto";
 
 /**
  * A strict reader for the DER this intake meets: the X.509 certificates of an App Attest chain and ECDSA signatures.
@@ -49,8 +49,6 @@ export function children(node: Node): Node[] {
 }
 
 const sequence = 0x30;
-const hex = (bytes: Uint8Array) =>
-  Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 // Object identifiers, as the hex of their encoded content.
 const signatureHashes: Record<string, "SHA-256" | "SHA-384"> = {
@@ -113,7 +111,8 @@ function time(node: Node | undefined): number {
 export function parseCertificate(bytes: Uint8Array): Certificate {
   const [tbs, algorithm, signature, ...extra] = children(parse(bytes, sequence));
   if (!tbs || tbs.tag !== sequence || !algorithm || extra.length > 0) throw new Error("der");
-  const signatureHash = signatureHashes[hex(children(algorithm)[0]?.value ?? new Uint8Array())];
+  const signatureHash =
+    signatureHashes[bytesToHex(children(algorithm)[0]?.value ?? new Uint8Array())];
   const fields = children(tbs);
   // `[0] version` is absent only from a v1 certificate, which has no extensions and so cannot be a chain member here.
   const [version, , , issuer, validity, subject, spki, ...optional] = fields;
@@ -122,8 +121,9 @@ export function parseCertificate(bytes: Uint8Array): Certificate {
   const [notBefore, notAfter] = children(validity);
   const [keyAlgorithm, point] = children(spki);
   const [keyType, curveId] = keyAlgorithm ? children(keyAlgorithm) : [];
-  const curve = curves[hex(curveId?.value ?? new Uint8Array())];
-  if (hex(keyType?.value ?? new Uint8Array()) !== ecPublicKey || !curve) throw new Error("der");
+  const curve = curves[bytesToHex(curveId?.value ?? new Uint8Array())];
+  if (bytesToHex(keyType?.value ?? new Uint8Array()) !== ecPublicKey || !curve)
+    throw new Error("der");
   const extensions = new Map<string, Uint8Array>();
   const wrapper = optional.find((node) => node.tag === 0xa3);
   for (const extension of wrapper ? children(parse(wrapper.value, sequence)) : []) {
@@ -133,10 +133,10 @@ export function parseCertificate(bytes: Uint8Array): Certificate {
       id?.tag !== 0x06 ||
       value?.tag !== 0x04 ||
       parts.length < 2 ||
-      extensions.has(hex(id.value))
+      extensions.has(bytesToHex(id.value))
     )
       throw new Error("der");
-    extensions.set(hex(id.value), value.value);
+    extensions.set(bytesToHex(id.value), value.value);
   }
   const constraints = extensions.get(basicConstraints);
   const authority = constraints ? children(parse(constraints, sequence))[0] : undefined;

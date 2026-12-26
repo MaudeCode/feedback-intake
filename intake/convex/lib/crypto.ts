@@ -35,11 +35,24 @@ export async function sha256(value: string | Uint8Array): Promise<string> {
   return bytesToBase64Url(await sha256Bytes(value));
 }
 
+export const sha256HexPattern = /^[0-9a-f]{64}$/u;
+
+export function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** Lowercase hex, the form `shasum -a 256` prints for operator-provisioned secrets. */
 export async function sha256Hex(value: string | Uint8Array): Promise<string> {
-  return Array.from(await sha256Bytes(value), (byte) => byte.toString(16).padStart(2, "0")).join(
-    "",
-  );
+  return bytesToHex(await sha256Bytes(value));
+}
+
+export async function verifySha256Token(
+  token: string | null | undefined,
+  expectedHash: string | undefined,
+): Promise<boolean> {
+  const expected = expectedHash?.trim().toLowerCase();
+  if (!token || !expected || !sha256HexPattern.test(expected)) return false;
+  return timingSafeEqual(await sha256Hex(token), expected);
 }
 
 /** Lowercase hex HMAC-SHA256 using Web Crypto. */
@@ -52,7 +65,7 @@ export async function hmacSha256Hex(secret: string, data: Uint8Array): Promise<s
     ["sign"],
   );
   const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, Uint8Array.from(data)));
-  return Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(signature);
 }
 
 export function timingSafeEqual(left: string, right: string): boolean {

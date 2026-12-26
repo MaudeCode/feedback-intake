@@ -1,3 +1,5 @@
+import { asObject } from "./feedback";
+
 const appIdPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ascAppIdPattern = /^[0-9]{1,32}$/;
 const bundleIdPattern = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
@@ -29,8 +31,8 @@ export type AppDefinition = {
 };
 
 function parseTestFlightConfig(raw: unknown): TestFlightAppConfig | undefined {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const entry = raw as Record<string, unknown>;
+  const entry = asObject(raw);
+  if (!entry) return undefined;
   const appStoreConnectAppId =
     typeof entry.appStoreConnectAppId === "string" ? entry.appStoreConnectAppId.trim() : "";
   const bundleId = typeof entry.bundleId === "string" ? entry.bundleId.trim() : "";
@@ -75,8 +77,8 @@ export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, 
   }
   if (!Array.isArray(parsed)) return apps;
   for (const item of parsed) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
-    const entry = item as Record<string, unknown>;
+    const entry = asObject(item);
+    if (!entry) continue;
     const appId = typeof entry.appId === "string" ? entry.appId.trim() : "";
     if (!appIdPattern.test(appId) || apps.has(appId)) continue;
     const rawAppleIds = entry.appleAppIds;
@@ -112,15 +114,17 @@ export function isTestFlightGloballyDisabled(
   return env.TESTFLIGHT_INTAKE_DISABLED?.trim() === "1";
 }
 
+export function appEnvName(prefix: string, appId: string): string {
+  return `${prefix}_${appId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+}
+
 export function resolveTestFlightConfig(
   app: AppDefinition | null,
   env: Record<string, string | undefined> = process.env,
 ): ResolvedTestFlightConfig | null {
   if (!app?.testflight?.enabled) return null;
   const { appStoreConnectAppId, bundleId, webhookSecretEnv, webhookSecret } = app.testflight;
-  const defaultEnvName = `TESTFLIGHT_WEBHOOK_SECRET_${app.appId
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, "_")}`;
+  const defaultEnvName = appEnvName("TESTFLIGHT_WEBHOOK_SECRET", app.appId);
   const resolvedSecret =
     (webhookSecretEnv ? env[webhookSecretEnv]?.trim() : undefined) ||
     webhookSecret ||

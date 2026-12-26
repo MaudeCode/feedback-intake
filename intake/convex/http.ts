@@ -1,8 +1,10 @@
-import { httpRouter } from "convex/server";
+import { httpRouter, type FunctionArgs } from "convex/server";
 
 import { internal } from "./_generated/api";
 import { httpAction } from "./_generated/server";
 import {
+  appEnvName,
+  configuredApps,
   isAnonymousReport,
   isTestFlightGloballyDisabled,
   resolveApp,
@@ -17,19 +19,23 @@ import {
   sha256,
   sha256Bytes,
   sha256Hex,
-  timingSafeEqual,
+  verifySha256Token,
 } from "./lib/crypto";
 import {
+  asObject,
+  isDeliveryFailureStage,
   matchesAttachmentType,
   maximumDiagnosticReportBytes,
   maximumFeedbackBytes,
   operatorAccess,
+  parseAckVerification,
   parseFeedbackReport,
   parseFollow,
   record,
   splitFeedbackDiagnostics,
   withoutInstallId,
 } from "./lib/feedback";
+import { parseJsonBody, readBoundedBody, readBoundedJson } from "./lib/streams";
 
 import {
   deterministicRequestId,
@@ -71,31 +77,19 @@ function pathParts(request: Request): string[] {
   }
 }
 
-async function readBounded(
+async function readJsonRequest(
   request: Request,
   maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  const reader = request.body?.getReader();
-  if (!reader) return new Uint8Array(0);
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
+  invalid: string,
+  options: { allowEmpty?: boolean; headers?: Record<string, string> } = {},
+) {
+  const body = await readBoundedJson(request, maxBytes, options);
+  if (body.ok) return body;
+  return json(
+    400,
+    { error: body.reason === "too_large" ? "body_too_large" : invalid },
+    options.headers,
+  );
 }
 
 async function readExactly(
@@ -172,9 +166,7 @@ async function authenticateAssertion(
   const storedKey = await ctx.runQuery(internal.attest.key, { appSlug, keyId });
   if (!storedKey) return null;
   const pathname = new URL(request.url).pathname;
-  const bodyHash = bytesToBase64Url(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.from(rawBody))),
-  );
+  const bodyHash = await sha256(rawBody);
   const clientData = `POST\n${pathname}\n${bodyHash}`;
   const counter = await verifyAssertion({
     assertion: assertionBytes,
@@ -221,13 +213,9 @@ http.route({
     if (!app) return json(404, { error: "not_found" }, headers);
 
     if (parts.length === 5 && parts[3] === "follow" && parts[4] === "revoke") {
-      const raw = await readBounded(request, 128);
-      let secret: unknown;
-      try {
-        secret = record(JSON.parse(new TextDecoder().decode(raw ?? undefined)), ["secret"])?.secret;
-      } catch {
-        return json(400, { error: "invalid_request" });
-      }
+      const body = await readJsonRequest(request, 128, "invalid_request");
+      if (body instanceof Response) return body;
+      const secret = record(body.value, ["secret"])?.secret;
       if (typeof secret !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(secret))
         return json(400, { error: "invalid_request" });
       await ctx.runMutation(internal.feedback.revokeFollow, {
@@ -259,15 +247,9 @@ http.route({
 
     if (parts.length === 5 && parts[3] === "attest" && parts[4] === "register") {
       if (!app.appleAppIds.length) return json(404, { error: "not_found" });
-      const raw = await readBounded(request, 64 * 1024);
-      if (!raw) return json(400, { error: "body_too_large" });
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(raw));
-      } catch {
-        return json(400, { error: "invalid_attestation" });
-      }
-      const fields = record(parsed, ["keyId", "challenge", "attestation"]);
+      const body = await readJsonRequest(request, 64 * 1024, "invalid_attestation");
+      if (body instanceof Response) return body;
+      const fields = record(body.value, ["keyId", "challenge", "attestation"]);
       if (
         !fields ||
         typeof fields.keyId !== "string" ||
@@ -310,18 +292,15 @@ http.route({
     }
 
     if (isFeedback) {
-      const raw = await readBounded(
+      const body = await readJsonRequest(
         request,
         maximumFeedbackBytes + maximumDiagnosticReportBytes + 64,
+        "invalid_feedback",
+        { headers },
       );
-      if (!raw) return json(400, { error: "body_too_large" }, headers);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(raw));
-      } catch {
-        return json(400, { error: "invalid_feedback" }, headers);
-      }
-      const split = splitFeedbackDiagnostics(parsed);
+      if (body instanceof Response) return body;
+      const { raw } = body;
+      const split = splitFeedbackDiagnostics(body.value);
       if (
         !split ||
         (split.diagnostics
@@ -424,7 +403,7 @@ http.route({
       }
       const tfConfig = resolveTestFlightConfig(app);
       if (!tfConfig) return json(404, { error: "not_found" });
-      const raw = await readBounded(request, maximumTestFlightWebhookBytes);
+      const raw = await readBoundedBody(request, maximumTestFlightWebhookBytes);
       if (!raw) return json(400, { error: "body_too_large" });
       const signatureValid = await verifyAppleWebhookSignature(
         raw,
@@ -432,13 +411,9 @@ http.route({
         tfConfig.webhookSecret,
       );
       if (!signatureValid) return json(401, { error: "unauthorized" });
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(raw));
-      } catch {
-        return json(400, { error: "invalid_webhook" });
-      }
-      const event = parseAppleWebhookEvent(parsed);
+      const body = parseJsonBody(raw);
+      if (!body.ok) return json(400, { error: "invalid_webhook" });
+      const event = parseAppleWebhookEvent(body.value);
       if (event.kind === "invalid") return json(400, { error: "invalid_webhook" });
       if (event.kind === "unsupported") return json(400, { error: "unsupported_event" });
       if (event.kind === "ping") {
@@ -626,85 +601,6 @@ http.route({
 });
 
 const ticketKeyPattern = /^[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,9}$/u;
-const failureStages = new Set([
-  "sanitization",
-  "ticket_creation",
-  "attachment_transfer",
-  "verification",
-  "acknowledgement",
-  "apple_fetch",
-  "apple_cleanup",
-]);
-
-type AckVerification = {
-  ticketId: string;
-  kanvilProjectId: string;
-  verifiedAt: number;
-  attachments: Array<{
-    name: string;
-    contentType: string;
-    bytes: number;
-    sha256: string;
-  }>;
-  crashLogStatus: "attached" | "absent" | "not_applicable";
-};
-
-function parseAckVerification(value: unknown): AckVerification | null | undefined {
-  if (value === undefined) return undefined;
-  const fields = record(value, [
-    "ticketId",
-    "kanvilProjectId",
-    "verifiedAt",
-    "attachments",
-    "crashLogStatus",
-  ]);
-  if (!fields) return null;
-  const crashLogStatus = fields.crashLogStatus;
-  if (
-    typeof fields.ticketId !== "string" ||
-    typeof fields.kanvilProjectId !== "string" ||
-    typeof fields.verifiedAt !== "number" ||
-    !Number.isSafeInteger(fields.verifiedAt) ||
-    !Array.isArray(fields.attachments) ||
-    (crashLogStatus !== "attached" &&
-      crashLogStatus !== "absent" &&
-      crashLogStatus !== "not_applicable")
-  ) {
-    return null;
-  }
-  const attachments: Array<{
-    name: string;
-    contentType: string;
-    bytes: number;
-    sha256: string;
-  }> = [];
-  for (const item of fields.attachments) {
-    const entry = record(item, ["name", "contentType", "bytes", "sha256"]);
-    if (
-      !entry ||
-      typeof entry.name !== "string" ||
-      typeof entry.contentType !== "string" ||
-      typeof entry.bytes !== "number" ||
-      !Number.isSafeInteger(entry.bytes) ||
-      typeof entry.sha256 !== "string"
-    ) {
-      return null;
-    }
-    attachments.push({
-      name: entry.name,
-      contentType: entry.contentType,
-      bytes: entry.bytes,
-      sha256: entry.sha256,
-    });
-  }
-  return {
-    ticketId: fields.ticketId,
-    kanvilProjectId: fields.kanvilProjectId,
-    verifiedAt: fields.verifiedAt,
-    attachments,
-    crashLogStatus,
-  };
-}
 
 http.route({
   pathPrefix: "/v1/feedback/",
@@ -717,43 +613,22 @@ http.route({
     if (parts.length !== 4 || !reportId) return json(404, { error: "not_found" });
 
     if (parts[3] === "defer") {
-      const raw = await readBounded(request, 4_096);
-      let failureStage:
-        | "sanitization"
-        | "ticket_creation"
-        | "attachment_transfer"
-        | "verification"
-        | "acknowledgement"
-        | "apple_fetch"
-        | "apple_cleanup"
-        | undefined;
-      if (raw && raw.byteLength > 0) {
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(raw)) as { failureStage?: unknown };
-          if (typeof parsed.failureStage === "string" && failureStages.has(parsed.failureStage)) {
-            failureStage = parsed.failureStage as typeof failureStage;
-          }
-        } catch {
-          return json(400, { error: "invalid_request" });
-        }
-      }
+      const body = await readJsonRequest(request, 4_096, "invalid_request", { allowEmpty: true });
+      if (body instanceof Response) return body;
+      if (body.value === null) return json(400, { error: "invalid_request" });
+      const stage = asObject(body.value)?.failureStage;
       const found = await ctx.runMutation(internal.feedback.deferDelivery, {
         reportId,
-        failureStage,
+        failureStage: isDeliveryFailureStage(stage) ? stage : undefined,
         now: Date.now(),
       });
       return found ? new Response(null, { status: 204 }) : json(404, { error: "not_found" });
     }
 
     if (parts[3] === "ack") {
-      const raw = await readBounded(request, 16_384);
-      let body: unknown;
-      try {
-        body = JSON.parse(raw ? new TextDecoder().decode(raw) : "");
-      } catch {
-        // Answered below as invalid_ticket_key.
-      }
-      const fields = record(body, ["ticketKey", "verification", "inbox"]);
+      const body = await readJsonRequest(request, 16_384, "invalid_ticket_key");
+      if (body instanceof Response) return body;
+      const fields = record(body.value, ["ticketKey", "verification", "inbox"]);
       const ticketKey = fields?.ticketKey;
       if (typeof ticketKey !== "string" || !ticketKeyPattern.test(ticketKey)) {
         return json(400, { error: "invalid_ticket_key" });
@@ -836,34 +711,51 @@ http.route({
   method: "POST",
   handler: httpAction(async (ctx, request) => {
     const [, , appSlug, operation] = pathParts(request);
-    if (!resolveApp(appSlug)?.allowFollowing) return json(404, {});
-    const expected = process.env["FEEDBACK_PUBLISHER_" + appSlug.toUpperCase()];
-    const token = bearer(request);
-    if (!expected || !token || !timingSafeEqual(await sha256Hex(token), expected))
+    const apps = configuredApps();
+    if (!apps.get(appSlug)?.allowFollowing) return json(404, {});
+    const publisherEnv = appEnvName("FEEDBACK_PUBLISHER", appSlug);
+    // Hyphens and underscores map to the same key. Never share a publisher credential.
+    for (const app of apps.values()) {
+      if (
+        app.allowFollowing &&
+        app.appId !== appSlug &&
+        appEnvName("FEEDBACK_PUBLISHER", app.appId) === publisherEnv
+      )
+        return json(401, {});
+    }
+    if (!(await verifySha256Token(bearer(request), process.env[publisherEnv])))
       return json(401, {});
     const headers = { "cache-control": "no-store" };
     if (!["scan", "commit", "signalled", "cursor"].includes(operation)) return json(404, {});
-    const bytes = await readBounded(request, 960 * 1024);
-    if (!bytes) return json(413, {});
+    const parsed = await readBoundedJson(request, 960 * 1024, { allowEmpty: true });
+    if (!parsed.ok) return json(parsed.reason === "too_large" ? 413 : 400, {});
+    const body = asObject(parsed.value);
+    if (!body) return json(400, {});
     try {
-      const body = bytes.length ? JSON.parse(new TextDecoder().decode(bytes)) : {};
       // `{ "bucket": "01" }` scans one bucket.
-      if (operation === "scan")
+      if (operation === "scan") {
+        if (typeof body.bucket !== "string") return json(400, {});
         return json(
           200,
           await ctx.runQuery(internal.feed.scan, { appSlug, bucket: body.bucket }),
           headers,
         );
+      }
+      if (typeof body.generation !== "number") return json(400, {});
       if (operation === "signalled") {
         await ctx.runMutation(internal.feed.signalled, { appSlug, generation: body.generation });
       } else if (operation === "cursor") {
+        if (body.cursor !== undefined && typeof body.cursor !== "string") return json(400, {});
         await ctx.runMutation(internal.feed.cursor, {
           appSlug,
           generation: body.generation,
           cursor: body.cursor,
         });
-      } else if (!(await ctx.runMutation(internal.feed.commit, { ...body, appSlug })))
-        return json(409, {});
+      } else {
+        // The mutation validates the complete commit payload against its Convex schema.
+        const args = { ...body, appSlug } as FunctionArgs<typeof internal.feed.commit>;
+        if (!(await ctx.runMutation(internal.feed.commit, args))) return json(409, {});
+      }
       return json(200, {}, headers);
     } catch {
       return json(400, {});
