@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Identifies one app's routes on the centralized feedback intake.
 public struct FeedbackEndpoint: Equatable, Sendable {
@@ -63,13 +64,43 @@ public struct FeedbackEndpoint: Equatable, Sendable {
     }
 }
 
-private final class FeedbackRedirectPolicy: NSObject, URLSessionTaskDelegate {
+private class FeedbackRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         // Never forward signed report bodies, upload credentials or revocation secrets.
         completionHandler(nil)
+    }
+}
+
+// Each task owns its buffer. URLSession delivers its callbacks on a serial delegate queue.
+private final class FeedbackPageDelegate: FeedbackRedirectPolicy, URLSessionDataDelegate, @unchecked Sendable {
+    private let completion: CheckedContinuation<(Data, HTTPURLResponse), Error>
+    private var page: Data? = Data()
+
+    init(_ completion: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let count = page?.count else { return }
+        guard data.count <= FeedbackBuckets.pageLimit - count else {
+            page = nil
+            dataTask.cancel()
+            return
+        }
+        page?.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        // Refusal takes precedence over the cancellation it triggered.
+        guard let page else { return completion.resume(throwing: FeedbackRefusal.invalid) }
+        if let error { return completion.resume(throwing: error) }
+        guard let http = task.response as? HTTPURLResponse else {
+            return completion.resume(throwing: URLError(.badServerResponse))
+        }
+        completion.resume(returning: (page, http))
     }
 }
 
@@ -88,23 +119,31 @@ public struct FeedbackClient: Sendable {
         self.transport = transport
     }
 
-    public static let defaultTransport: Transport = { request in
-        if request.httpMethod == "GET" {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCredentialStorage = nil
-            configuration.urlCache = nil
-            let session = URLSession(configuration: configuration, delegate: FeedbackRedirectPolicy(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < FeedbackBuckets.pageLimit else { throw FeedbackRefusal.invalid }
-                data.append(byte)
+    private static let getTransport = makeGETTransport(configuration: .ephemeral)
+
+    static func makeGETTransport(configuration: URLSessionConfiguration) -> Transport {
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration)
+        return { request in
+            let active = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { completion in
+                    let task = session.dataTask(with: request)
+                    task.delegate = FeedbackPageDelegate(completion)
+                    active.withLock { $0 = task }
+                    // Cancellation may already have run before the delegate was installed.
+                    if Task.isCancelled { task.cancel() } else { task.resume() }
+                }
+            } onCancel: {
+                active.withLock { $0 }?.cancel()
             }
-            return (data, http)
         }
+    }
+
+    public static let defaultTransport: Transport = { request in
+        if request.httpMethod == "GET" { return try await getTransport(request) }
         let (data, response) = try await URLSession.shared.data(for: request, delegate: FeedbackRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

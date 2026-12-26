@@ -61,6 +61,25 @@ private final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendabl
     }
 }
 
+private final class BucketPageProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["X-Task-ID": String(task!.taskIdentifier)]
+        )!
+        client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: Data(repeating: 1, count: FeedbackBuckets.pageLimit - 1))
+        client!.urlProtocol(self, didLoad: url.path == "/overflow" ? Data([2, 3]) : Data([2]))
+        client!.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class RecordedTransport: @unchecked Sendable {
     private let lock = NSLock()
     private var handlers: [(URLRequest) throws -> (Data, Int, [String: String])]
@@ -686,6 +705,25 @@ extension FeedbackIntakeClientTests {
 extension FeedbackIntakeClientTests {
     private func bucketPage(_ bucket: String, envelopes: [[String: Any]]) throws -> Data {
         try JSONSerialization.data(withJSONObject: ["bucket": bucket, "envelopes": envelopes], options: .withoutEscapingSlashes)
+    }
+
+    func testDefaultGETTransportReusesSessionAndBoundsChunkedPages() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BucketPageProtocol.self]
+        let get = FeedbackClient.makeGETTransport(configuration: configuration)
+        let request = URLRequest(url: URL(string: "https://intake.example.com/page")!)
+        let (page, first) = try await get(request)
+        XCTAssertEqual(page, Data(repeating: 1, count: FeedbackBuckets.pageLimit - 1) + Data([2]))
+        do {
+            _ = try await get(URLRequest(url: URL(string: "https://intake.example.com/overflow")!))
+            XCTFail("Expected refusal one byte above the page limit")
+        } catch let refusal as FeedbackRefusal {
+            XCTAssertEqual(refusal, .invalid)
+        }
+        // Task identifiers are unique within a session, even across a cancelled transfer.
+        let (next, last) = try await get(request)
+        XCTAssertEqual(next, page)
+        XCTAssertNotEqual(first.value(forHTTPHeaderField: "X-Task-ID"), last.value(forHTTPHeaderField: "X-Task-ID"))
     }
 
     func testBucketResponseLimitsAndUnsolicitedRevalidation() async throws {
