@@ -9,7 +9,11 @@ Run one instance of `ghcr.io/maudecode/feedback-relay` per dedicated writable SQ
 | WAKE_KEY_FILE    | Mounted file containing an independent 32-byte random encryption key as lowercase hex                                                                                 |
 | WAKE_CONFIG_FILE | Mounted JSON array of app configurations as described below                                                                                                           |
 
+Optional `WAKE_MAX_SUBSCRIPTIONS` sets a positive integer limit per app across both environments (default 100,000). At capacity, new registrations receive 503. Existing owners can still renew, refresh or unsubscribe, and signals continue. Lowering the cap leaves existing subscriptions in place.
+
 Each app has a unique `topic` (bundle identifier, also the API app name), independent `signalKey` (32 random bytes as lowercase hex) and nonempty `providers` array. Each entry contains `environment` (sandbox or production, once each at most), `team`, `keyId` (Apple's ten-character identifiers) and `signingKey` (P-256 private PEM from the APNs key). Use topic- and environment-scoped credentials. The provider host is fixed by environment. The synthetic configuration in [the image smoke test](../relay/smoke.ts) uses a disposable signing key.
+
+An app in `apps.json` may set `minPrefixLength` (integer 0–24, default 0). Register and refresh return 400 if any prefix is shorter. Leave it **unset for Xenon at every feed depth**. Shipped clients shorten prefixes, sometimes to `""`, to fit the 16-prefix limit. Refusing them silently stops feedback pushes. Only raise the minimum once Xenon guarantees that length and all older builds that widen prefixes are out of use.
 
 Terminate HTTPS on a dedicated ingress. Expose only the three subscription paths publicly. Restrict signal and monitoring to internal callers. Bound ingress concurrency and registration volume, disable access logs, request tracing, header/body capture and transport analytics at every hop, and strip forwarding headers. Keep Node debugging, diagnostic dumps and HTTP instrumentation off. Do not log raw errors from APNs. The relay emits no request logs and uses only fixed startup errors. GET `/healthz` gives 200 when healthy. GET `/metrics` returns process-wide counts of accepted sends, invalid devices, scheduled retries and final failures, without labels. Neither APNs acceptance nor these counters prove device delivery.
 
@@ -27,7 +31,7 @@ After explicit opt-in, obtain the current APNs token using the platform API. Gen
 
 Check permission locally before refreshing or acting on a wake. Refresh on token change and while opted in before the 30-day lease expires. During rotation retain both capabilities locally until confirmed. If the response is lost, retry refresh with the new capability and current token first, then the old one on 403. For expiry or invalidation, re-register with the latest token only while still opted in. A lost capability cannot reclaim an active token. Wait for expiry. Registration establishes first possession of a token and capability, without independent device attestation. Protect both from disclosure. The server cannot observe OS permission changes directly.
 
-Malformed or unsupported requests receive 4xx. Invalid credentials give 401 and ownership conflicts 403. There is no per-app subscription cap; bound registration volume at ingress. No endpoint reads a subscription or accepts a destination for a send. See [synthetic client examples](../relay/tests/relay.test.ts) for exact requests.
+Malformed or unsupported requests receive 4xx. Invalid credentials give 401 and ownership conflicts 403. Keep ingress rate limits in place even with the subscription cap. No endpoint reads a subscription or accepts a destination for a send. See [synthetic client examples](../relay/tests/relay.test.ts) for exact requests.
 
 ## Publisher protocol
 

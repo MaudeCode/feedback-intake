@@ -1,13 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { openStore, type Store, type Subscription } from "./store.ts";
+import { openStore, pageSize, type Store, type Subscription } from "./store.ts";
 
 export type Route = {
   environment: "sandbox" | "production";
   send: (token: string, expiration: number) => Promise<"sent" | "invalid" | "retry" | "failed">;
 };
 
-export type App = { id: string; signalKey: Buffer; routes: Route[] };
+export type App = { id: string; signalKey: Buffer; routes: Route[]; minPrefixLength?: number };
 
 const minute = 60_000;
 const lifetime = 30 * 24 * 60 * minute;
@@ -15,12 +15,15 @@ export const validSecret = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 // Bucket prefixes are bit strings of a receipt public key's SHA-256, most significant bit first.
-const prefixList = (value: unknown, max: number): value is string[] =>
+const prefixList = (value: unknown, max: number, minLength = 0): value is string[] =>
   Array.isArray(value) &&
   value.length >= 1 &&
   value.length <= max &&
   new Set(value).size === value.length &&
-  value.every((prefix) => typeof prefix === "string" && /^[01]{0,24}$/.test(prefix));
+  value.every(
+    (prefix) =>
+      typeof prefix === "string" && prefix.length >= minLength && /^[01]{0,24}$/.test(prefix),
+  );
 
 function isStale(app: App, sub: Subscription, time: number): boolean {
   return sub.expires <= time || !app.routes.some((route) => route.environment === sub.environment);
@@ -33,6 +36,7 @@ function mutate(
   app: App,
   store: Store,
   now: number,
+  maxSubscriptions: number,
 ) {
   const { environment, token, nextCapability, generation, prefixes } = body;
   const exact = (...keys: string[]) =>
@@ -88,7 +92,7 @@ function mutate(
     (current && current.sub.token === nextCapability) ||
     !/^(?:[0-9a-f]{2}){16,256}$/.test(token) ||
     (nextCapability !== undefined && !validSecret(nextCapability)) ||
-    !prefixList(prefixes, 16)
+    !prefixList(prefixes, 16, app.minPrefixLength)
   )
     return 400;
   if (action === "refresh" && !current) return 403;
@@ -97,6 +101,7 @@ function mutate(
   const holder = live(store.byToken(app.id, environment, token));
   const successor = next === owner ? undefined : live(store.byOwner(app.id, environment, next));
   if ((holder && holder.id !== current?.id) || successor) return 403;
+  if (!current && store.count(app.id) >= maxSubscriptions) return 503;
   const sub: Subscription = {
     last: 0,
     ...current?.sub,
@@ -123,8 +128,11 @@ export function createRelay(options: {
   path: string;
   enabled: boolean;
   now: () => number;
+  maxSubscriptions?: number;
 }) {
-  const { apps, key, path, enabled, now } = options;
+  const { apps, key, path, enabled, now, maxSubscriptions = 100_000 } = options;
+  if (!Number.isSafeInteger(maxSubscriptions) || maxSubscriptions < 1)
+    throw new Error("invalid subscription limit");
   const store = openStore(
     path,
     key,
@@ -142,19 +150,31 @@ export function createRelay(options: {
       throw new Error("storage unavailable");
     }
   }
+  function* pages(app: string, read: Store["all"]) {
+    // Don't chase registrations appended while an APNs batch is in flight.
+    const through = store.lastId(app);
+    let after = 0;
+    while (after < through) {
+      const page = read(app, after, through);
+      if (!page.length) return;
+      yield page;
+      if (page.length < pageSize) return;
+      after = page[page.length - 1].id;
+    }
+  }
   // Expiry needs the sealed rows, so it runs on startup and hourly; lookups also skip expired rows.
-  // ponytail: sweep and drain decrypt every (queued) row in memory; page them if subscriptions reach millions.
   function sweep() {
     const time = now();
     swept = time;
     guard(() => {
       if (!enabled) store.clearQueue();
       for (const app of apps)
-        for (const row of store.all(app.id)) {
-          if (isStale(app, row.sub, time)) store.remove(row.id);
-          else if (!enabled && row.sub.retry)
-            store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
-        }
+        for (const page of pages(app.id, store.all))
+          for (const row of page) {
+            if (isStale(app, row.sub, time)) store.remove(row.id);
+            else if (!enabled && row.sub.retry)
+              store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
+          }
     });
   }
   try {
@@ -186,7 +206,13 @@ export function createRelay(options: {
         const limit = action === "signal" ? 16384 : 2048;
         if (!Number.isSafeInteger(length) || length < 1 || length > limit) return end(413);
         const chunks: Buffer[] = [];
-        for await (const chunk of request) chunks.push(chunk);
+        let received = 0;
+        for await (const chunk of request) {
+          received += chunk.length;
+          if (received > limit) return end(413);
+          chunks.push(chunk);
+        }
+        if (received !== length) return end(400);
         let body;
         try {
           body = JSON.parse(Buffer.concat(chunks).toString());
@@ -199,7 +225,7 @@ export function createRelay(options: {
         try {
           end(
             guard(() => {
-              const result = mutate(action, body, credential, app, store, now());
+              const result = mutate(action, body, credential, app, store, now(), maxSubscriptions);
               // Refused requests leave no trace.
               if (result >= 300) throw new Refused(result);
               return result;
@@ -243,24 +269,25 @@ export function createRelay(options: {
     if (!enabled) return;
     const time = now();
     // One wake per token per window, however many of its buckets changed. A retry waits 15 minutes.
-    const due = store
-      .queued(app.id)
-      .filter((row) => row.sub.last + (row.sub.retry ? 15 : 30) * minute <= time);
-    for (let i = 0; i < due.length && healthy; i += 16) {
-      // Consume the attempt before network I/O. A crash can lose a generic wake,
-      // but cannot replay it or let a concurrent refresh inherit an in-flight send.
-      const batch = guard(() =>
-        due.slice(i, i + 16).flatMap(({ id }) => {
-          const row = store.byId(app.id, id);
-          if (!row) return [];
-          store.dequeue(id);
-          const retry = !!row.sub.retry;
-          const sub = { ...row.sub, last: now(), retry: false };
-          store.rewrite(app.id, { ...row, sub });
-          return [{ id, sub, retry }];
-        }),
-      );
-      await Promise.all(batch.map(({ id, sub, retry }) => deliver(app, id, sub, retry)));
+    for (const page of pages(app.id, store.queued)) {
+      const due = page.filter((row) => row.sub.last + (row.sub.retry ? 15 : 30) * minute <= time);
+      for (let i = 0; i < due.length && healthy; i += 16) {
+        // Consume the attempt before network I/O. A crash can lose a generic wake,
+        // but cannot replay it or let a concurrent refresh inherit an in-flight send.
+        const batch = guard(() =>
+          due.slice(i, i + 16).flatMap(({ id }) => {
+            const row = store.byId(app.id, id);
+            if (!row) return [];
+            store.dequeue(id);
+            const retry = !!row.sub.retry;
+            const sub = { ...row.sub, last: now(), retry: false };
+            store.rewrite(app.id, { ...row, sub });
+            return [{ id, sub, retry }];
+          }),
+        );
+        await Promise.all(batch.map(({ id, sub, retry }) => deliver(app, id, sub, retry)));
+      }
+      if (!healthy) return;
     }
   }
   let busy = false;

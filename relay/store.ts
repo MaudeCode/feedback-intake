@@ -1,6 +1,8 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
+export const pageSize = 512;
+
 export type Subscription = {
   environment: string;
   token: string;
@@ -53,6 +55,16 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
         sub INTEGER NOT NULL REFERENCES subs (id) ON DELETE CASCADE, PRIMARY KEY (tag, sub)) STRICT, WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS prefixes_sub ON prefixes (sub);
       CREATE TABLE IF NOT EXISTS wake (sub INTEGER PRIMARY KEY REFERENCES subs (id) ON DELETE CASCADE) STRICT;
+      -- Avoid counting every row on every refused registration. Temporary counts
+      -- follow inserts, deletes and rollbacks without changing the volume format.
+      CREATE TEMP TABLE totals (app TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT;
+      INSERT INTO totals SELECT app, count(*) FROM subs GROUP BY app;
+      CREATE TEMP TRIGGER added AFTER INSERT ON subs BEGIN
+        INSERT INTO totals VALUES (new.app, 1) ON CONFLICT(app) DO UPDATE SET n=n+1;
+      END;
+      CREATE TEMP TRIGGER removed AFTER DELETE ON subs BEGIN
+        UPDATE totals SET n=n-1 WHERE app=old.app;
+      END;
     `);
     statements = {
       app: db.prepare("INSERT OR REPLACE INTO apps VALUES (?,?)"),
@@ -67,10 +79,14 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       enqueue: db.prepare("INSERT OR IGNORE INTO wake VALUES (?)"),
       enqueuePrefix: db.prepare("INSERT OR IGNORE INTO wake SELECT sub FROM prefixes WHERE tag=?"),
       dequeue: db.prepare("DELETE FROM wake WHERE sub=?"),
+      count: db.prepare("SELECT n FROM totals WHERE app=?"),
+      lastId: db.prepare("SELECT max(id) AS id FROM subs WHERE app=?"),
       queued: db.prepare(
-        "SELECT subs.id,handle,sealed FROM wake JOIN subs ON subs.id=wake.sub WHERE app=?",
+        "SELECT id,handle,sealed FROM wake JOIN subs ON id=wake.sub WHERE app=? AND id>? AND id<=? ORDER BY id LIMIT ?",
       ),
-      all: db.prepare("SELECT id,handle,sealed FROM subs WHERE app=?"),
+      all: db.prepare(
+        "SELECT id,handle,sealed FROM subs WHERE app=? AND id>? AND id<=? ORDER BY id LIMIT ?",
+      ),
     };
   } catch (error) {
     db.close();
@@ -84,6 +100,8 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     const handle = Buffer.from(row.handle as Uint8Array);
     return { id: Number(row.id), handle, sub: open<Subscription>(subAad(app, handle), row.sealed) };
   };
+  const page = (query: typeof s.all) => (app: string, after: number, through: number) =>
+    query.all(app, after, through, pageSize).map((row) => read(app, row)!);
   function rowValues(app: string, handle: Buffer, sub: Subscription) {
     return [
       handle,
@@ -173,8 +191,10 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
           tags.add(tag("prefix", app, bucket.slice(0, depth)).toString("hex"));
       for (const value of tags) s.enqueuePrefix.run(Buffer.from(value, "hex"));
     },
-    queued: (app: string) => s.queued.all(app).map((row) => read(app, row)!),
-    all: (app: string) => s.all.all(app).map((row) => read(app, row)!),
+    count: (app: string) => Number(s.count.get(app)?.n ?? 0),
+    lastId: (app: string) => Number(s.lastId.get(app)?.id ?? 0),
+    queued: page(s.queued),
+    all: page(s.all),
     clearQueue: () => void db.exec("DELETE FROM wake"),
     close() {
       db.close();
