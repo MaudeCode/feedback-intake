@@ -369,11 +369,28 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(device.generatedKeys, ["key-1"])
     }
 
-    func testDiagnosticStoreProjectsAllowlistedFramesAndEnforcesRetention() throws {
+    private func diagnosticDirectory() -> URL {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "FeedbackDiagnosticStoreTests-\(UUID().uuidString)", directoryHint: .isDirectory)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempDir) }
+        return tempDir
+    }
 
+    func testDiagnosticStoreRetainsFractionalSecondsAcrossReload() throws {
+        let directory = diagnosticDirectory()
+        let report = FeedbackDiagnosticReport(
+            kind: .crash, start: "2026-01-01T00:00:00Z", end: "2026-01-01T00:00:00.123Z",
+            build: "1.0", frames: []
+        )
+        let now = Date(timeIntervalSince1970: 1_767_225_601)
+        FeedbackDiagnosticStore(directory: directory).record([report], now: now)
+
+        let recent = FeedbackDiagnosticStore(directory: directory).recent(now: now)
+        XCTAssertEqual(recent.map(\.report), [report])
+        XCTAssertEqual(try XCTUnwrap(recent.first).end.timeIntervalSince1970, 1_767_225_600.123, accuracy: 0.000_001)
+    }
+
+    func testDiagnosticStoreProjectsAllowlistedFramesAndEnforcesRetention() throws {
         let attributedUUID = "11111111-1111-4111-8111-111111111111"
         let backgroundUUID = "22222222-2222-4222-8222-222222222222"
         let stackJSON = """
@@ -426,7 +443,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
         )
         XCTAssertEqual(unsafeBuild.build, "unknown")
 
-        let store = FeedbackDiagnosticStore(directory: tempDir)
+        let store = FeedbackDiagnosticStore(directory: diagnosticDirectory())
         let expired = FeedbackDiagnosticReport(
             kind: .crash,
             start: baseDate.addingTimeInterval(-20 * 86_400).ISO8601Format(),
@@ -724,6 +741,25 @@ extension FeedbackIntakeClientTests {
         let (next, last) = try await get(request)
         XCTAssertEqual(next, page)
         XCTAssertNotEqual(first.value(forHTTPHeaderField: "X-Task-ID"), last.value(forHTTPHeaderField: "X-Task-ID"))
+    }
+
+    func testBucketResponseAllowsOnlyHostCaseDifferences() async throws {
+        let endpoint = FeedbackEndpoint(origin: URL(string: "https://Intake.Example.com")!, appId: "xenon")
+        let expected = "https://intake.example.com/v1/apps/xenon/buckets"
+        for address in [expected, "https://other.example.com/v1/apps/xenon/buckets",
+                        "https://intake.example.com/v1/apps/Xenon/buckets", expected + "?extra"] {
+            let client = FeedbackClient(endpoint: endpoint) { _ in
+                let response = HTTPURLResponse(url: URL(string: address)!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"depth":4}"#.utf8), response)
+            }
+            do {
+                let buckets = try await client.feedbackBuckets(for: [])
+                XCTAssertEqual(address, expected)
+                XCTAssertEqual(buckets.depth, 4)
+            } catch let error as FeedbackRefusal {
+                XCTAssertEqual(error, address == expected ? nil : .unavailable, address)
+            }
+        }
     }
 
     func testBucketResponseLimitsAndUnsolicitedRevalidation() async throws {

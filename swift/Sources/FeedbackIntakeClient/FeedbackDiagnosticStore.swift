@@ -35,6 +35,12 @@ public final class FeedbackDiagnosticStore: Sendable {
         lock.withLock { _ = retain(reports, now: now) }
     }
 
+    private func parseISO8601(_ value: String) -> Date? {
+        // Older Foundation versions require an explicit fractional-seconds style.
+        (try? Date.ISO8601FormatStyle().parse(value))
+            ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+    }
+
     private func retain(_ reports: [FeedbackDiagnosticReport], now: Date) -> [Entry] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         var entries: [String: Entry] = [:]
@@ -44,7 +50,7 @@ public final class FeedbackDiagnosticStore: Sendable {
         for file in files where file.pathExtension == "json" {
             guard let data = try? Data(contentsOf: file) else { continue }
             guard let report = try? decoder.decode(FeedbackDiagnosticReport.self, from: data),
-                  let end = try? Date.ISO8601FormatStyle().parse(report.end),
+                  let end = parseISO8601(report.end),
                   end >= cutoff
             else {
                 try? FileManager.default.removeItem(at: file)
@@ -57,7 +63,7 @@ public final class FeedbackDiagnosticStore: Sendable {
         let existingIDs = Set(entries.keys)
         let encoder = JSONEncoder.feedbackCanonical()
         for report in reports {
-            guard let end = try? Date.ISO8601FormatStyle().parse(report.end),
+            guard let end = parseISO8601(report.end),
                   end >= cutoff,
                   let data = try? encoder.encode(report),
                   data.count + 2 <= Self.maximumBytes
