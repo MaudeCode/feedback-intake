@@ -213,8 +213,12 @@ export async function createRelay(options: {
         if (request.method === "GET" && request.url === "/healthz")
           return stopping ? end(503) : void response.end("ok");
         if (request.method === "GET" && request.url === "/metrics") {
-          response.setHeader("content-type", "application/json");
-          return void response.end(JSON.stringify(metrics));
+          response.setHeader("content-type", "text/plain; version=0.0.4");
+          return void response.end(
+            Object.entries(metrics)
+              .map(([result, n]) => `feedback_relay_wakes_total{result="${result}"} ${n}\n`)
+              .join(""),
+          );
         }
         const action = /^\/v1\/(register|refresh|unsubscribe|signal)$/.exec(request.url ?? "")?.[1];
         if (request.method !== "POST" || !action) return end(404);
@@ -395,5 +399,5 @@ export async function createRelay(options: {
     await running;
     store.close();
   }
-  return { server, tick, retire, close };
+  return { server, tick, retire, close, healthy: () => healthy };
 }

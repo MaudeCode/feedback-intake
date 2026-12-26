@@ -1,0 +1,11 @@
+[Unit]
+Description=Repair the feedback relay host
+[Service]
+Type=oneshot
+# Skipped while install-release holds the lock.
+ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 0 /srv/feedback-relay/.lock /bin/sh /srv/feedback-relay/heal.sh
+Environment=COMPOSE_PROGRESS=quiet
+TimeoutStartSec=15min
+# Log what the script says, not that it ran.
+SyslogLevel=notice
+LogLevelMax=notice

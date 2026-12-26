@@ -26,6 +26,8 @@
 		transport http {
 			max_conns_per_host 32
 			dial_timeout 500ms
+			# A relay that hangs still accepts connections.
+			response_header_timeout 10s
 			# A POST on a connection the old relay just closed would fail.
 			keepalive off
 		}

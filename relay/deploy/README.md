@@ -23,7 +23,7 @@ Caddy matches the raw request URI, so queries and case or encoding variants get 
 
 A release's tag makes the deployer run [`install-release`](../../install-release) from that tag. It pulls the version's image, checks the new files, then installs them with the image's digest as `RELAY_IMAGE` in `.env`. When the pull or a check fails, the running relays are untouched.
 
-It replaces `relay-a`, waits until that one is healthy, then replaces `relay-b`, so one always serves. Caddy keeps running and reloads its settings in place. When something fails on the way, the installer puts the release before it back the same way and exits with an error. `GET /release` keeps the old version, and the deployer doesn't try that release again.
+Then it runs [`heal.sh`](#repairs), which replaces `relay-a`, waits until that one is healthy, then replaces `relay-b`, so one always serves. Caddy keeps running and reloads its settings in place. When something fails on the way, the installer puts the release before it back the same way and exits with an error. `GET /release` keeps the old version, and the deployer doesn't try that release again.
 
 Both versions use the database during a release, and the older one again after a failed release. Every release must therefore leave the database usable by the version before it; `build-image.sh` runs the two together.
 
@@ -33,7 +33,27 @@ These still interrupt the service for a few seconds: a change to `egress.sh` or 
 
 `GET /release` reports the last image that became healthy on both relays to Prometheus, so an alert can compare it with the other services.
 
-To go back one version, run `git checkout <tag> && ./install-release` in a clone on the host. The deployer leaves it there until a newer version is released.
+To go back one version, run `git checkout <tag> && ./install-release` in a clone on the host. The deployer leaves it there until a newer version is released. For 3.3.0 or older, first run `systemctl disable --now feedback-relay-heal.timer`: those installers do not take the lock that keeps it away.
+
+## Repairs
+
+`feedback-relay-heal.timer` runs [`heal.sh`](heal.sh) every minute. It compares the host with the installed files and changes only what differs:
+
+| Problem                                        | Repair                                                |
+| ---------------------------------------------- | ----------------------------------------------------- |
+| A relay lost its storage                       | It exits and Docker restarts it at once               |
+| A relay hangs or is gone                       | Replaces it, one relay at a time                      |
+| Caddy hangs or is gone                         | Replaces it                                           |
+| Firewall rules are missing                     | Runs `feedback-relay-egress.service` again            |
+| Docker or Tailscale stopped working            | Restarts its service                                  |
+| A release was cut off, for example by a reboot | Finishes it, and only then names it in `GET /release` |
+| The kernel panicked                            | The host reboots                                      |
+
+`journalctl -u feedback-relay-heal` lists the repairs. While a relay hangs, Caddy sends new requests to the other one within a second or two; the few it had already passed on get an error after 10 seconds. The timer does nothing while `install-release` runs.
+
+Two problems need a person: a damaged database, because replacing it drops every subscription and the replay protection, and a full disk. The relays then keep restarting.
+
+Before stopping a relay, Caddy or Docker on purpose, run `systemctl stop feedback-relay-heal.timer`. Start it again afterwards; the next release or reboot also does.
 
 ## Operate
 

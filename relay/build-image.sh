@@ -38,10 +38,6 @@ start() {
 previous=${PREVIOUS_RELAY:-ghcr.io/maudecode/feedback-relay:$(
   skopeo list-tags docker://ghcr.io/maudecode/feedback-relay | jq --raw-output '.Tags[]' | sort --version-sort | tail -1
 )}
-# 3.2.1 is the last version that locks the database, and its release stops everything first.
-if [[ "$previous" == *:3.2.1 ]]; then
-  previous=$ref
-fi
 start "$previous"
 docker exec "${relays[0]}" node smoke.ts register
 start "$ref"
@@ -52,5 +48,14 @@ docker stop --signal SIGTERM "${relays[1]}" >/dev/null
 status=$(docker wait "${relays[1]}")
 if [[ "$status" != 0 ]]; then
   echo "relay exited with status $status after SIGTERM, expected 0" >&2
+  exit 1
+fi
+
+# Docker restarts a relay that exits, so one that lost its storage must not keep running.
+start "$ref"
+docker exec "${relays[2]}" node -e 'new (require("node:sqlite").DatabaseSync)("/tmp/db").exec("DROP TABLE subs")'
+status=$(timeout 60 docker wait "${relays[2]}")
+if [[ "$status" != 2 ]]; then
+  echo "relay exited with status $status after its storage failed, expected 2" >&2
   exit 1
 fi

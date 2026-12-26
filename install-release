@@ -12,59 +12,63 @@ unit=feedback-relay-egress.service
 tag=$(git describe --tags --exact-match --match 'v[0-9]*')
 version=ghcr.io/maudecode/feedback-relay:${tag#v}
 
-docker pull --quiet "$version"
+# The repair timer takes this lock too, so it never acts on half an installation.
+exec 9> "$host/.lock"
+flock 9
+
+# The registry or the network can fail for a moment, and the deployer tries each release once.
+for _ in 1 2 3 4 5; do
+  docker pull --quiet "$version" && break
+  sleep 30
+done
 digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$version")
 
 next=$(mktemp -d)
 old=$(mktemp -d)
 trap 'rm -rf "$next" "$old"' EXIT
-cp Caddyfile compose.yaml egress.sh README.md "$unit" "$next"
+cp Caddyfile compose.yaml egress.sh heal.sh README.md ./*.service ./*.timer "$next"
 grep -v '^RELAY_IMAGE=' "$host/.env" > "$next/.env"
 echo "RELAY_IMAGE=$version@${digest#*@}" >> "$next/.env"
 cd "$next"
 sh -n egress.sh
+sh -n heal.sh
 docker compose config --quiet
 caddy=$(docker compose config --images | grep /caddy:)
 docker run --rm --network none --env-file .env --volume "$next/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy" \
   caddy validate --config /etc/caddy/Caddyfile
 
 # The relays never run while their firewall is rebuilt, so a changed filter stops everything first. The volumes stay.
-firewall=start
+firewall=keep
 if ! { cmp -s egress.sh "$host/egress.sh" && cmp -s "$unit" "$units/$unit"; }; then
-  firewall=restart
+  firewall=replace
 fi
 
 # Run the release whose files are in $1.
 apply() {
   set -e
   cd "$1"
-  if [ "$firewall" = restart ]; then
+  if [ "$firewall" = replace ]; then
     docker compose down --remove-orphans
   fi
-  cp Caddyfile compose.yaml egress.sh README.md .env "$host"
-  cp "$unit" "$units"
+  cp Caddyfile compose.yaml egress.sh heal.sh README.md .env "$host"
+  cp ./*.service ./*.timer "$units"
   cd "$host"
   mkdir -p release
   systemctl daemon-reload
   systemctl enable "$unit"
-  systemctl "$firewall" "$unit"
-  if [ "$firewall" = start ]; then
-    for relay in $(docker compose config --services | grep relay); do
-      docker compose up --detach --wait --wait-timeout 120 "$relay"
-      # Caddy checks each relay every second. Let it see this one before the next stops.
-      sleep 3
-    done
+  if [ "$firewall" = replace ]; then
+    systemctl restart "$unit"
+    docker compose up --detach --wait --wait-timeout 120 --remove-orphans
   fi
-  docker compose up --detach --wait --wait-timeout 120 --remove-orphans
-  if [ "$firewall" = start ]; then
-    docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
-  fi
+  ./heal.sh
+  systemctl enable --now feedback-relay-heal.timer
 }
 
-if [ -f "$host/compose.yaml" ]; then
-  (cd "$host" && cp Caddyfile compose.yaml egress.sh README.md .env "$old")
-  cp "$units/$unit" "$old"
-fi
+# Start from the new files, because an earlier release lacks some of them.
+cp ./* .env "$old"
+for file in ./* .env; do
+  cp "$host/$file" "$old" 2> /dev/null || cp "$units/$file" "$old" 2> /dev/null || true
+done
 # Not in a condition, where the shell would ignore set -e.
 set +e
 (apply "$next")
@@ -72,13 +76,11 @@ status=$?
 set -e
 if [ "$status" != 0 ]; then
   echo "$version did not start" >&2
-  if [ -f "$old/compose.yaml" ]; then
+  if [ -f "$host/release/release" ]; then
     (apply "$old")
     echo "The relays run the release before it again" >&2
   fi
   exit 1
 fi
-# Caddy serves this file, so it names only a release that became healthy.
-echo "feedback_relay_image_info{image=\"$version@${digest#*@}\"} 1" > "$host/release/release"
 docker image prune --all --force
 echo "The relays run $version"

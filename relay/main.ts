@@ -46,6 +46,8 @@ async function main() {
     for await (const _ of setInterval(10000, undefined, { signal: stop.signal })) {
       if (stop.signal.aborted) break;
       await relay.tick();
+      // Storage failed and only a new process opens it again. Docker restarts this one.
+      if (!relay.healthy()) throw new Error("relay failed");
     }
   } catch (error) {
     if (!stop.signal.aborted || !(error instanceof Error) || error.name !== "AbortError")
