@@ -361,6 +361,7 @@ export const listPending = internalQuery({
       appId: v.string(),
       tier: tierValidator,
       createdAt: v.number(),
+      testflightReceivedAt: v.optional(v.number()),
       payload: payloadValidator,
       requiresInboxIdentity: v.optional(v.boolean()),
       hasDiagnosticReports: v.optional(v.boolean()),
@@ -385,6 +386,9 @@ export const listPending = internalQuery({
     return await Promise.all(
       reports.map(async (report) => {
         const app = apps.get(report.appSlug) ?? null;
+        const submission = report.testflightSubmissionId
+          ? await ctx.db.get(report.testflightSubmissionId)
+          : null;
         // Only older reports lack the admission decision. Honor accepted receipts
         // even if the app stops accepting new follows before delivery.
         const needsInbox =
@@ -400,6 +404,7 @@ export const listPending = internalQuery({
           appId: report.appSlug,
           tier: report.tier,
           createdAt: report.createdAt,
+          testflightReceivedAt: submission?.receivedAt,
           payload: isAnonymousReport(app, report.tier, report.payload.client.platform)
             ? withoutInstallId(report.payload)
             : report.payload,

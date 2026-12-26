@@ -28,6 +28,7 @@ export type FeedbackReport = {
   tier: "verified" | "unverified";
   publisherId?: string;
   createdAt: number;
+  testflightReceivedAt?: number;
   payload: {
     requestId: string;
     /** Absent for anonymous reports, such as verified Xenon iOS reports and TestFlight imports. */
@@ -96,12 +97,21 @@ export function ticketTitle(title: string): string {
   return `User report: ${Array.from(plain).slice(0, 120).join("").trimEnd()}`;
 }
 
-export function description(report: FeedbackReport, outcomes: Outcome[], appId?: string): string {
+export function description(
+  report: FeedbackReport,
+  outcomes: Outcome[],
+  appId?: string,
+  testflightIdentity: "submission" | "legacy" = "submission",
+): string {
   const { payload } = report;
   const tf = payload.testflight;
+  const useSubmission = tf && testflightIdentity === "submission";
+  const receivedAt = useSubmission
+    ? (report.testflightReceivedAt ?? report.createdAt)
+    : report.createdAt;
   const effectiveTier = tf ? "unverified" : report.tier;
   const metadata: Array<[string, string | undefined]> = [
-    ["Report ID", report.reportId],
+    ["Report ID", useSubmission ? payload.requestId : report.reportId],
     ...(appId ? ([["App", appId]] as Array<[string, string | undefined]>) : []),
     ...(tf
       ? ([
@@ -139,7 +149,7 @@ export function description(report: FeedbackReport, outcomes: Outcome[], appId?:
       : []),
     ["Web version", payload.server.webVersion],
     ["Agent version", payload.server.agentVersion],
-    ["Received at", new Date(report.createdAt).toISOString()],
+    ["Received at", new Date(receivedAt).toISOString()],
     ...(payload.agent
       ? ([
           ["Source", "agent"],
