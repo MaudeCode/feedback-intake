@@ -58,7 +58,11 @@ const ecdsa = (namedCurve: "P-256" | "P-384") =>
   ]) as Promise<CryptoKeyPair>;
 
 /** A root and one intermediate shaped like Apple's: P-384 keys, the root self-signed with SHA-384. */
-export async function createAuthority(at: number, intermediateValidForMs = 365 * day) {
+export async function createAuthority(
+  at: number,
+  intermediateValidForMs = 365 * day,
+  intermediateUsage?: x509.KeyUsageFlags,
+) {
   const [rootKeys, intermediateKeys] = [await ecdsa("P-384"), await ecdsa("P-384")];
   const validity = { notBefore: new Date(at - 365 * day), notAfter: new Date(at + 365 * day) };
   const authority = [new x509.BasicConstraintsExtension(true, undefined, true)];
@@ -77,7 +81,10 @@ export async function createAuthority(at: number, intermediateValidForMs = 365 *
     ...validity,
     notAfter: new Date(at + intermediateValidForMs),
     signingAlgorithm: { name: "ECDSA", hash: "SHA-384" },
-    extensions: authority,
+    extensions:
+      intermediateUsage === undefined
+        ? authority
+        : [...authority, new x509.KeyUsagesExtension(intermediateUsage, true)],
   });
   return { root: new Uint8Array(root.rawData), intermediate, intermediateKeys };
 }
@@ -93,6 +100,7 @@ export type AttestOptions = {
   /** The certificate's validity ends this long after `at`. */
   validForMs?: number;
   initialCounter?: number;
+  leafExtension?: x509.Extension;
 };
 
 /** One install's App Attest key, with the counter its Secure Enclave keeps. */
@@ -129,6 +137,7 @@ export async function createDevice() {
         signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
         // SEQUENCE { [1] { OCTET STRING nonce } }
         extensions: [
+          ...(options.leafExtension ? [options.leafExtension] : []),
           new x509.Extension(
             "1.2.840.113635.100.8.2",
             false,

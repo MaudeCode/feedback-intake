@@ -7,7 +7,12 @@ import {
   resolveApp,
   resolveTestFlightConfig,
 } from "../lib/apps";
-import { verifyAssertion, verifyAttestation } from "../lib/appAttest";
+import {
+  isEnvironmentAllowed,
+  parseKeyId,
+  verifyAssertion,
+  verifyAttestation,
+} from "../lib/appAttest";
 import { appAttestRoot } from "../lib/appAttestRoot";
 import { base64ToBytes, hmacSha256Hex, randomToken, sha256, sha256Hex } from "../lib/crypto";
 import {
@@ -103,18 +108,19 @@ function uploadRefusal(status: "unauthorized" | "expired"): Response {
 
 async function authenticateAssertion(
   ctx: ActionCtx,
-  appSlug: string,
+  app: AppDefinition,
   request: Request,
   rawBody: Uint8Array,
 ): Promise<{ keyId: string; counter: number } | null | undefined> {
-  const keyId = request.headers.get("x-feedback-key-id")?.trim();
+  const keyId = request.headers.get("x-feedback-key-id");
   const assertionHeader = request.headers.get("x-feedback-assertion")?.trim();
-  if (!keyId && !assertionHeader) return undefined;
-  if (!keyId || !assertionHeader) return null;
+  if (keyId === null && assertionHeader === undefined) return undefined;
+  if (!keyId || !assertionHeader || !parseKeyId(keyId)) return null;
   const assertionBytes = base64ToBytes(assertionHeader);
   if (!assertionBytes) return null;
-  const storedKey = await ctx.runQuery(internal.attest.key, { appSlug, keyId });
-  if (!storedKey) return null;
+  const storedKey = await ctx.runQuery(internal.attest.key, { appSlug: app.appId, keyId });
+  if (!storedKey || !isEnvironmentAllowed(storedKey.environment, app.allowDevelopmentAttest))
+    return null;
   const pathname = new URL(request.url).pathname;
   const bodyHash = await sha256(rawBody);
   const clientData = `POST\n${pathname}\n${bodyHash}`;
@@ -207,7 +213,7 @@ async function registerKey(ctx: ActionCtx, request: Request, app: AppDefinition)
   ) {
     return json(400, { error: "invalid_attestation" });
   }
-  const keyIdBytes = base64ToBytes(fields.keyId);
+  const keyIdBytes = parseKeyId(fields.keyId);
   const attestationBytes = base64ToBytes(fields.attestation);
   if (!keyIdBytes || !attestationBytes) return json(400, { error: "invalid_attestation" });
 
@@ -224,6 +230,7 @@ async function registerKey(ctx: ActionCtx, request: Request, app: AppDefinition)
     challenge: fields.challenge,
     keyId: keyIdBytes,
     appIds: app.appleAppIds,
+    allowDevelopmentAttest: app.allowDevelopmentAttest,
     root: rootCertificate(),
     now,
   });
@@ -232,9 +239,7 @@ async function registerKey(ctx: ActionCtx, request: Request, app: AppDefinition)
   await ctx.runMutation(internal.attest.registerKey, {
     appSlug: app.appId,
     keyId: fields.keyId,
-    publicKey: verified.publicKey,
-    environment: verified.environment,
-    appleAppId: verified.appId,
+    ...verified,
     now,
   });
   return json(200, { status: "registered" });
@@ -266,7 +271,7 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
   const report = parseFeedbackReport(plain);
   if (!report) return json(400, { error: "invalid_feedback" }, headers);
 
-  const attested = await authenticateAssertion(ctx, app.appId, request, raw);
+  const attested = await authenticateAssertion(ctx, app, request, raw);
   if (
     attested === null ||
     (split.diagnostics && !attested) ||

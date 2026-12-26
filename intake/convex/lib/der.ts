@@ -18,6 +18,7 @@ function read(bytes: Uint8Array): { node: Node; rest: Uint8Array } {
     if (count < 1 || count > 4 || bytes.length < 2 + count) throw new Error("der");
     length = 0;
     for (let index = 0; index < count; index += 1) length = length * 256 + bytes[2 + index]!;
+    if (bytes[2] === 0 || length < 0x80) throw new Error("der");
     header += count;
   }
   if (bytes.length < header + length) throw new Error("der");
@@ -61,6 +62,16 @@ const curves: Record<string, "P-256" | "P-384"> = {
 };
 const ecPublicKey = "2a8648ce3d0201";
 const basicConstraints = "551d13";
+const keyUsage = "551d0f";
+export const nonceExtension = "2a864886f763640802"; // Apple nonce, 1.2.840.113635.100.8.2
+const knownCriticalExtensions = new Set([
+  basicConstraints,
+  keyUsage,
+  "551d25", // extended key usage
+  "551d0e", // subject key identifier
+  "551d23", // authority key identifier
+  nonceExtension,
+]);
 
 export type Certificate = {
   /** The signed bytes: the raw TBSCertificate. */
@@ -77,13 +88,28 @@ export type Certificate = {
   /** The uncompressed EC point. */
   publicKey: Uint8Array;
   isCertificateAuthority: boolean;
+  /** Undefined if the certificate has no Key Usage extension. */
+  canSignCertificates: boolean | undefined;
   /** Each extension's value, keyed by the hex of its object identifier. */
   extensions: Map<string, Uint8Array>;
 };
 
-function bitString(node: Node | undefined): Uint8Array {
-  if (node?.tag !== 0x03 || node.value[0] !== 0) throw new Error("der");
+function bitString(node: Node | undefined, allowUnusedBits = false): Uint8Array {
+  if (node?.tag !== 0x03 || node.value.length < 2) throw new Error("der");
+  const unused = node.value[0]!;
+  if (unused > (allowUnusedBits ? 7 : 0) || (node.value.at(-1)! & ((1 << unused) - 1)) !== 0)
+    throw new Error("der");
   return node.value.subarray(1);
+}
+
+function derBoolean(node: Node): boolean {
+  if (
+    node.tag !== 0x01 ||
+    node.value.length !== 1 ||
+    (node.value[0] !== 0 && node.value[0] !== 0xff)
+  )
+    throw new Error("der");
+  return node.value[0] === 0xff;
 }
 
 /** `YYMMDDHHMMSSZ` (UTCTime) or `YYYYMMDDHHMMSSZ` (GeneralizedTime), as RFC 5280 writes validity. */
@@ -110,13 +136,22 @@ function time(node: Node | undefined): number {
 
 export function parseCertificate(bytes: Uint8Array): Certificate {
   const [tbs, algorithm, signature, ...extra] = children(parse(bytes, sequence));
-  if (!tbs || tbs.tag !== sequence || !algorithm || extra.length > 0) throw new Error("der");
-  const signatureHash =
-    signatureHashes[bytesToHex(children(algorithm)[0]?.value ?? new Uint8Array())];
-  const fields = children(tbs);
-  // `[0] version` is absent only from a v1 certificate, which has no extensions and so cannot be a chain member here.
-  const [version, , , issuer, validity, subject, spki, ...optional] = fields;
-  if (version?.tag !== 0xa0 || !issuer || !validity || !subject || !spki || !signatureHash)
+  if (tbs?.tag !== sequence || algorithm?.tag !== sequence || extra.length > 0)
+    throw new Error("der");
+  // ECDSA AlgorithmIdentifiers contain only the OID, without parameters.
+  const signatureHash = signatureHashes[bytesToHex(parse(algorithm.value, 0x06).value)];
+  const [version, , signedAlgorithm, issuer, validity, subject, spki, ...optional] = children(tbs);
+  if (
+    version?.tag !== 0xa0 ||
+    !bytesEqual(parse(version.value, 0x02).value, Uint8Array.of(2)) ||
+    !signedAlgorithm ||
+    !bytesEqual(signedAlgorithm.raw, algorithm.raw) ||
+    !issuer ||
+    !validity ||
+    !subject ||
+    !spki ||
+    !signatureHash
+  )
     throw new Error("der");
   const [notBefore, notAfter] = children(validity);
   const [keyAlgorithm, point] = children(spki);
@@ -125,21 +160,26 @@ export function parseCertificate(bytes: Uint8Array): Certificate {
   if (bytesToHex(keyType?.value ?? new Uint8Array()) !== ecPublicKey || !curve)
     throw new Error("der");
   const extensions = new Map<string, Uint8Array>();
-  const wrapper = optional.find((node) => node.tag === 0xa3);
+  const [wrapper, ...other] = optional.filter((node) => node.tag === 0xa3);
+  if (other.length) throw new Error("der");
   for (const extension of wrapper ? children(parse(wrapper.value, sequence)) : []) {
     const parts = children(extension);
     const [id, value] = [parts[0], parts.at(-1)];
-    if (
-      id?.tag !== 0x06 ||
-      value?.tag !== 0x04 ||
-      parts.length < 2 ||
-      extensions.has(bytesToHex(id.value))
-    )
+    if (extension.tag !== sequence || id?.tag !== 0x06 || value?.tag !== 0x04 || parts.length > 3)
       throw new Error("der");
-    extensions.set(bytesToHex(id.value), value.value);
+    const oid = bytesToHex(id.value);
+    const critical = parts.length === 3 && derBoolean(parts[1]!);
+    if (extensions.has(oid) || (critical && !knownCriticalExtensions.has(oid)))
+      throw new Error("der");
+    extensions.set(oid, value.value);
   }
   const constraints = extensions.get(basicConstraints);
   const authority = constraints ? children(parse(constraints, sequence))[0] : undefined;
+  const usage = extensions.get(keyUsage);
+  // RFC 5280 numbers the bits from the most significant bit. keyCertSign is bit 5.
+  const canSignCertificates = usage
+    ? (bitString(parse(usage, 0x03), true)[0]! & 0x04) !== 0
+    : undefined;
   return {
     tbs: tbs.raw,
     signatureHash,
@@ -151,7 +191,8 @@ export function parseCertificate(bytes: Uint8Array): Certificate {
     spki: spki.raw,
     curve,
     publicKey: bitString(point),
-    isCertificateAuthority: authority?.tag === 0x01 && authority.value[0] === 0xff,
+    isCertificateAuthority: authority?.tag === 0x01 && derBoolean(authority),
+    canSignCertificates,
     extensions,
   };
 }
@@ -162,10 +203,13 @@ export function rawEcdsaSignature(der: Uint8Array, size: number): Uint8Array<Arr
   if (integers.length !== 2) throw new Error("der");
   const raw = new Uint8Array(size * 2);
   for (const [index, integer] of integers.entries()) {
-    if (integer.tag !== 0x02) throw new Error("der");
     let digits = integer.value;
+    if (integer.tag !== 0x02 || !digits.length || digits[0]! >= 0x80) throw new Error("der");
     // A positive integer whose top bit is set carries one leading zero.
-    while (digits.length > size && digits[0] === 0) digits = digits.subarray(1);
+    if (digits[0] === 0) {
+      if (digits.length === 1 || digits[1]! < 0x80) throw new Error("der");
+      digits = digits.subarray(1);
+    }
     if (digits.length > size) throw new Error("der");
     raw.set(digits, size * (index + 1) - digits.length);
   }
@@ -183,6 +227,7 @@ export async function issuedBy(
 ): Promise<boolean> {
   if (
     !issuer.isCertificateAuthority ||
+    issuer.canSignCertificates === false ||
     !bytesEqual(certificate.issuer, issuer.subject) ||
     [certificate, issuer].some(
       (each) => now + clockSkewMs < each.notBefore || now - clockSkewMs > each.notAfter,
