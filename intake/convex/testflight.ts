@@ -10,6 +10,7 @@ import {
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
 import { isTestFlightGloballyDisabled, resolveApp, resolveTestFlightConfig } from "./lib/apps";
+import { consumeBudget } from "./lib/budget";
 import {
   attachmentTypeValidator,
   payloadValidator,
@@ -23,6 +24,7 @@ import {
 } from "./lib/storage";
 import { retryDelayMs } from "./lib/testflight";
 
+const day = 24 * 60 * 60 * 1_000;
 const actionLeaseMs = 5 * 60 * 1_000;
 const sweepBatchSize = 50;
 
@@ -95,10 +97,13 @@ export const receiveWebhook = internalMutation({
     eventId: v.string(),
     now: v.number(),
   },
-  returns: v.object({
-    status: v.union(v.literal("accepted"), v.literal("duplicate")),
-    testflightId: v.id("testflightSubmissions"),
-  }),
+  returns: v.union(
+    v.object({
+      status: v.union(v.literal("accepted"), v.literal("duplicate")),
+      testflightId: v.id("testflightSubmissions"),
+    }),
+    v.object({ status: v.literal("rate_limited"), retryAfterMs: v.number() }),
+  ),
   handler: async (ctx, args) => {
     const existing = await ctx.db
       .query("testflightSubmissions")
@@ -112,6 +117,13 @@ export const receiveWebhook = internalMutation({
     if (existing) {
       return { status: "duplicate" as const, testflightId: existing._id };
     }
+    // "all" is also a valid app slug. Keep its window distinct from the shared one.
+    const appKey = args.appSlug === "all" ? "app:all" : args.appSlug;
+    const budget = await consumeBudget(ctx, args.now, [
+      { key: `testflight:${appKey}:global`, windowMs: day, limit: 200 },
+      { key: "testflight:all:global", windowMs: day, limit: 500 },
+    ]);
+    if (!budget.ok) return { status: "rate_limited" as const, retryAfterMs: budget.retryAfterMs };
     const testflightId = await ctx.db.insert("testflightSubmissions", {
       appSlug: args.appSlug,
       submissionType: args.submissionType,

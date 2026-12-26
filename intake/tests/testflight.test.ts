@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
+import { downloadTestFlightScreenshot } from "../convex/lib/appleApi";
 import { redactCrashLog, sanitizeComment } from "../convex/lib/testflight";
 import schema from "../convex/schema";
 
@@ -30,7 +31,11 @@ const pngBytes = Buffer.concat([
   Buffer.from("synthetic-testflight-screenshot-payload"),
 ]);
 
-function appsConfig(options?: { xenonEnabled?: boolean; leonidaEnabled?: boolean }) {
+function appsConfig(options?: {
+  xenonEnabled?: boolean;
+  leonidaEnabled?: boolean;
+  webhookSecret?: string;
+}) {
   return JSON.stringify([
     {
       appId: "xenon",
@@ -41,6 +46,7 @@ function appsConfig(options?: { xenonEnabled?: boolean; leonidaEnabled?: boolean
         appStoreConnectAppId: xenonAscAppId,
         bundleId: xenonBundleId,
         webhookSecretEnv: "TESTFLIGHT_WEBHOOK_SECRET_XENON",
+        webhookSecret: options?.webhookSecret,
       },
     },
     {
@@ -68,8 +74,9 @@ function webhookEvent(
     | "webhookPingCreated"
     | "appStoreVersionAppVersionStateUpdated",
   submissionId?: string,
-  eventId: string = randomUUID(),
+  timestamp?: number,
 ) {
+  const eventId = randomUUID();
   if (eventType === "webhookPingCreated") {
     return JSON.stringify({
       data: {
@@ -97,7 +104,9 @@ function webhookEvent(
     data: {
       type: eventType,
       id: eventId,
-      attributes: { timestamp: "2026-12-16T12:00:00Z" },
+      attributes: {
+        timestamp: timestamp === undefined ? undefined : new Date(timestamp).toISOString(),
+      },
       relationships: {
         instance: {
           data: {
@@ -484,6 +493,64 @@ function setup(...submissions: FakeAppleSubmission[]) {
 }
 
 describe("TestFlight webhooks", () => {
+  it.each([
+    ["testflight:xenon:global", 198, "xenon"],
+    ["testflight:all:global", 498, "leonida"],
+  ] as const)(
+    "limits new deliveries at %s and allows retries after reset",
+    async (key, attempts, app) => {
+      const { backend, post } = setup();
+      await backend.run(({ db }) =>
+        db.insert("rateLimits", { key, attempts, windowStartedAt: now - day + 1_001 }),
+      );
+      const event = (id: string) => webhookEvent("betaFeedbackCrashSubmissionCreated", id);
+      expect((await post(event("first"))).status).toBe(202);
+      expect(await (await post(event("first"))).json()).toMatchObject({ status: "duplicate" });
+      expect((await post(event("last"), app)).status).toBe(202);
+      const retry = event("retry");
+      const limited = await post(retry, app);
+      expect(limited.status).toBe(429);
+      expect(await limited.json()).toEqual({ error: "rate_limited" });
+      expect(limited.headers.get("retry-after")).toBe("2");
+      expect((await post(event("first"))).status).toBe(202);
+      expect(
+        await backend.run(({ db }) => db.system.query("_scheduled_functions").collect()),
+      ).toHaveLength(2);
+      vi.setSystemTime(now + 1_001);
+      expect(await (await post(retry, app)).json()).toMatchObject({ status: "accepted" });
+    },
+  );
+
+  it.each([
+    ["stale", now - 7 * day - 1, now - 7 * day],
+    ["future", now + 300_001, now + 300_000],
+  ] as const)(
+    "refuses a %s timestamp but accepts the exact boundary",
+    async (_, outside, boundary) => {
+      const { post, state } = setup();
+      const event = (at: number) =>
+        webhookEvent("betaFeedbackCrashSubmissionCreated", crash.id, at);
+      const denied = await post(event(outside));
+      expect(denied.status).toBe(401);
+      expect(await denied.json()).toEqual({ error: "unauthorized" });
+      expect(await state()).toBeNull();
+      expect((await post(event(boundary))).status).toBe(202);
+      expect(await state()).toMatchObject({ submissionId: crash.id });
+    },
+  );
+
+  it("requires an environment secret even for a signed event without a timestamp", async () => {
+    const { post, state } = setup();
+    vi.stubEnv("INTAKE_APPS_JSON", appsConfig({ webhookSecret: xenonWebhookSecret }));
+    vi.stubEnv("TESTFLIGHT_WEBHOOK_SECRET_XENON", undefined);
+    const event = webhookEvent("betaFeedbackCrashSubmissionCreated", crash.id);
+    expect((await post(event)).status).toBe(404);
+    expect(await state()).toBeNull();
+    vi.stubEnv("TESTFLIGHT_WEBHOOK_SECRET_XENON", xenonWebhookSecret);
+    expect((await post(event)).status).toBe(202);
+    expect(await state()).toMatchObject({ submissionId: crash.id });
+  });
+
   it("accepts a signed ping without enqueuing intake", async () => {
     const { post, state, signal } = setup();
     expect((await post(webhookEvent("webhookPingCreated"))).status).toBe(200);
@@ -683,6 +750,37 @@ describe("TestFlight retrieval", () => {
     },
   );
 
+  it.each([
+    "127.0.0.1",
+    "[::1]",
+    "localhost",
+    "localhost.",
+    "printer",
+    "printer.local",
+    "app.localhost",
+  ])("refuses screenshot host %s before fetching", async (host) => {
+    const { apple } = setup(shot);
+    expect(await downloadTestFlightScreenshot("https://" + host + "/image")).toEqual({
+      status: "error",
+      code: "invalid_screenshot_url",
+    });
+    expect(apple.calls).toEqual([]);
+    expect(await downloadTestFlightScreenshot(screenshotSignedUrl)).toMatchObject({ status: "ok" });
+  });
+
+  it("downloads unlisted public screenshots and logs only the hostname", async () => {
+    setup(shot);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await downloadTestFlightScreenshot(screenshotSignedUrl)).toMatchObject({
+        status: "ok",
+      });
+      expect(warning.mock.calls).toEqual([["apple-cdn.example"]]);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("marks a missing crash log absent only after Apple confirms it", async () => {
     const { submit, drain, pending } = setup(crash);
     await submit(crash);
@@ -796,9 +894,9 @@ describe("TestFlight retrieval", () => {
     // A single-label domain requires the supplied address even in a crash log.
     const testerEmail = "tester+tag@local";
     const text =
-      "Contact TESTER+tag@local https://cdn.example/file?sig=private Bearer abcdefgh eyJ12345678.abcdefgh.ijklmnop";
+      "Contact TESTER+tag@local or other@example.org https://cdn.example/file?sig=private Bearer abcdefgh eyJ12345678.abcdefgh.ijklmnop";
     const expected =
-      "Contact [REDACTED_EMAIL] [REDACTED_URL] Bearer [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]";
+      "Contact [REDACTED_EMAIL] or [REDACTED_EMAIL] [REDACTED_URL] Bearer [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]";
     expect(sanitizeComment(text, testerEmail)).toBe(expected);
     expect(redactCrashLog(text, [testerEmail])).toBe(expected);
   });
@@ -1080,9 +1178,8 @@ describe("TestFlight recovery", () => {
   ] as const)(
     "defers TestFlight assets at the %s limit and retries without leaking bytes",
     async (limit, type, lastError) => {
-      const backend = convexTest(schema, modules);
-      const apple = createFakeAppleApi([{ ...asset, type }]);
-      vi.stubGlobal("fetch", apple.fetchMock);
+      const item = { ...asset, type };
+      const { backend, apple, submit, state: submission } = setup(item);
       vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", limit === "disabled" ? "1" : "0");
       const bytes =
         type === "crash" ? Buffer.byteLength("💥 [REDACTED_EMAIL]") : 2 * pngBytes.length;
@@ -1105,14 +1202,8 @@ describe("TestFlight recovery", () => {
         }
         return db.insert("feedbackAttachmentUsage", { storedBytes });
       });
-      const { testflightId } = await backend.mutation(internal.testflight.receiveWebhook, {
-        appSlug: "xenon",
-        submissionType: type,
-        submissionId: "asset",
-        requestId: "req",
-        eventId: "event",
-        now,
-      });
+      await submit(item);
+      const testflightId = (await submission())!._id;
       const state = () =>
         backend.run(async ({ db }) => ({
           submission: await db.get(testflightId),
@@ -1147,16 +1238,9 @@ describe("TestFlight recovery", () => {
   );
 
   it("discards a partial TestFlight upload on lease recovery and ignores the old worker's failure", async () => {
-    const backend = convexTest(schema, modules);
-    const apple = createFakeAppleApi([asset]);
-    const { testflightId } = await backend.mutation(internal.testflight.receiveWebhook, {
-      appSlug: "xenon",
-      submissionType: asset.type,
-      submissionId: asset.id,
-      requestId: "req",
-      eventId: "event",
-      now,
-    });
+    const { backend, apple, submit, state } = setup(asset);
+    await submit(asset);
+    const testflightId = (await state())!._id;
     const baseFetch = apple.fetchMock.getMockImplementation()!;
     let downloads = 0;
     apple.fetchMock.mockImplementation(async (input, init) => {
@@ -1167,7 +1251,6 @@ describe("TestFlight recovery", () => {
       }
       return baseFetch(input, init);
     });
-    vi.stubGlobal("fetch", apple.fetchMock);
     vi.runOnlyPendingTimers();
     await backend.finishInProgressScheduledFunctions();
     expect(await backend.run(({ db }) => db.get(testflightId))).toMatchObject({
@@ -1186,7 +1269,8 @@ describe("TestFlight recovery", () => {
     expect(
       await backend.run(({ db }) => db.query("feedbackAttachmentUsage").unique()),
     ).toMatchObject({ storedBytes: bytes });
-    expect(await backend.run(({ db }) => db.query("rateLimits").collect())).toMatchObject([
+    const budgets = await backend.run(({ db }) => db.query("rateLimits").collect());
+    expect(budgets.filter((row) => row.key.startsWith("feedback-bytes:"))).toMatchObject([
       { attempts: bytes },
       { attempts: bytes },
     ]);

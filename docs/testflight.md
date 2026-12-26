@@ -4,10 +4,16 @@ Automatic intake for Apple TestFlight screenshot and crash feedback across enrol
 
 ## Architecture
 
-1. **Webhook ingress (`intake/convex/http.ts`)** — `POST https://<deployment>.convex.site/v1/apps/<appSlug>/testflight` verifies `x-apple-signature` (`hmacsha256=<hex>`) against the bounded raw body (64 KiB max) using that app's configured webhook secret. Signed `webhookPingCreated` events return `200` with no side effects. Valid `betaFeedbackScreenshotSubmissionCreated` and `betaFeedbackCrashSubmissionCreated` events persist a deduplicated `testflightSubmissions` record before returning `202`.
+1. **Webhook ingress (`intake/convex/http/public.ts`)** — `POST https://<deployment>.convex.site/v1/apps/<appSlug>/testflight` verifies `x-apple-signature` (`hmacsha256=<hex>`) against the bounded raw body (64 KiB max) using that app's configured webhook secret. Signed `webhookPingCreated` events return `200` with no side effects. Valid `betaFeedbackScreenshotSubmissionCreated` and `betaFeedbackCrashSubmissionCreated` events persist a deduplicated `testflightSubmissions` record before returning `202`.
 2. **Async Apple fetch & ownership verification (`intake/convex/testflightActions.ts`)** — Authenticates to App Store Connect API using server-side ES256 JWT credentials, fetches the submission and its related build (`?include=app,preReleaseVersion`), independently confirms both the numeric `appStoreConnectAppId` and `bundleId`, downloads screenshots into Convex storage, or fetches and redacts crash logs (recording confirmed 404/empty absence without mistaking retrieval failures for absence). Tester emails, tester IDs, installation/device identifiers, credentials, and signed asset URLs are never persisted or exported.
 3. **Quarantined Kanvil delivery & read-back (`bridge/bridge.ts`)** — The existing outbound bridge pulls pending reports for each app, sanitizes screenshots in the isolated no-egress sanitizer container, creates one quarantined `user-report` ticket per `(appSlug, submissionType, submissionId)` via deterministic `requestId`, uploads screenshots and redacted `testflight-crash-log.txt`, verifies the Kanvil delivery receipt and attachment list, and sends a verified `/ack`. TestFlight reports are labeled `unverified` and `from-testflight` (never App Attest verified) and carry explicit quarantine and non-consent provenance notices.
 4. **Verified Apple cleanup (`intake/convex/testflightActions.ts`)** — Only a verified `/ack` transitions the submission to `cleanup_pending` and deletes the single matching Apple submission (`DELETE /v1/betaFeedback.../{id}`), followed by a fresh `GET` read to confirm `404`/`410` absence. Ambiguous deletes, 5xx errors, or interrupted runs retry independently with exponential backoff (1m -> 2m -> 5m -> 15m -> 30m -> 60m) and a 5-minute lease-recovery cron sweep.
+
+## Webhook admission and screenshot hosts
+
+A signed submission older than seven days or more than five minutes ahead of the server clock returns `401`. Submissions without a timestamp are still accepted. New submissions share fixed 24-hour windows of 200 per app and 500 across apps. A duplicate returns `202` without using another slot. A full window returns `429` with `Retry-After` in seconds and leaves the submission eligible for retry.
+
+Screenshot downloads require HTTPS and reject IP literals and local names before fetching. Until a real screenshot confirms the CDN host, intake accepts other public hosts and logs only the hostname when it falls outside the expected Apple domains and configured API host.
 
 ## Secret references
 
@@ -42,7 +48,7 @@ Enrolling a new app requires configuration only—no code changes:
    ]
    ```
 
-2. **Set the per-app signing secret** in Convex:
+2. **Set the per-app signing secret** in Convex. Use the variable named by `webhookSecretEnv` or the default `TESTFLIGHT_WEBHOOK_SECRET_<APP>`. Inline `webhookSecret` values in `INTAKE_APPS_JSON` are ignored.
 
    ```sh
    npx convex env set TESTFLIGHT_WEBHOOK_SECRET_XENON "$(op read 'op://<vault>/testflight-webhook-xenon/signing-secret')"

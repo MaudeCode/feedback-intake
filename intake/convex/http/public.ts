@@ -181,6 +181,17 @@ async function revokeFollow(ctx: ActionCtx, request: Request, app: AppDefinition
   return json(200, { status: "revoked" });
 }
 
+function rateLimited(retryAfterMs: number, headers?: Record<string, string>) {
+  return json(
+    429,
+    { error: "rate_limited" },
+    {
+      ...headers,
+      "retry-after": String(Math.ceil(retryAfterMs / 1_000)),
+    },
+  );
+}
+
 async function issueChallenge(ctx: ActionCtx, request: Request, app: AppDefinition) {
   if (!app.appleAppIds.length) return json(404, { error: "not_found" });
   const challenge = randomToken(32);
@@ -190,13 +201,7 @@ async function issueChallenge(ctx: ActionCtx, request: Request, app: AppDefiniti
     ...(await clientAddress(request)),
     now: Date.now(),
   });
-  if (issued.status === "rate_limited") {
-    return json(
-      429,
-      { error: "rate_limited" },
-      { "retry-after": String(Math.ceil(issued.retryAfterMs / 1_000)) },
-    );
-  }
+  if (issued.status === "rate_limited") return rateLimited(issued.retryAfterMs);
   return json(200, { challenge, expiresAt: issued.expiresAt });
 }
 
@@ -340,11 +345,7 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
     case "idempotency_conflict":
       return json(409, { error: "idempotency_conflict" }, headers);
     case "rate_limited":
-      return json(
-        429,
-        { error: "rate_limited" },
-        { ...headers, "retry-after": String(Math.ceil(result.retryAfterMs / 1_000)) },
-      );
+      return rateLimited(result.retryAfterMs, headers);
     case "unauthorized":
       return json(401, { error: "unauthorized" }, headers);
   }
@@ -372,6 +373,13 @@ async function receiveWebhook(ctx: ActionCtx, request: Request, app: AppDefiniti
   if (event.kind === "ping") {
     return json(200, { status: "ok", eventType: "webhookPingCreated" });
   }
+  const now = Date.now();
+  if (event.eventTimestamp) {
+    const ageMs = now - Date.parse(event.eventTimestamp);
+    if (ageMs > 7 * 24 * 60 * 60 * 1_000 || ageMs < -5 * 60 * 1_000) {
+      return json(401, { error: "unauthorized" });
+    }
+  }
   const requestId = await deterministicRequestId(
     app.appId,
     event.submissionType,
@@ -383,8 +391,9 @@ async function receiveWebhook(ctx: ActionCtx, request: Request, app: AppDefiniti
     submissionId: event.submissionId,
     requestId,
     eventId: event.eventId,
-    now: Date.now(),
+    now,
   });
+  if (received.status === "rate_limited") return rateLimited(received.retryAfterMs);
   return json(202, {
     status: received.status,
     submissionType: event.submissionType,
