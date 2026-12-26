@@ -107,9 +107,9 @@ private struct PendingReceipt: Codable {
         }
     }
 
-    func submission(_ payload: FeedbackSubmissionPayload) throws -> Data {
+    func submission(_ payload: FeedbackSubmissionPayload) throws -> Data? {
         let data = payload.encoded()
-        guard data.feedbackSHA256 == fingerprint else { throw FeedbackRefusal.conflict }
+        guard data.feedbackSHA256 == fingerprint else { return nil }
         guard let privateKey, let secret else { return data }
         let key = try P256.KeyAgreement.PrivateKey(rawRepresentation: privateKey)
         return try JSONEncoder.feedbackCanonical().encode(FollowingSubmission(
@@ -149,10 +149,20 @@ extension FeedbackClient {
                 try store.insertIfAbsent(JSONEncoder().encode(pending), for: key)
             }
             guard let pending = try receipt(key, in: store) else { throw FeedbackRefusal.unavailable }
-            return await deliver(body: try pending.submission(payload), attachments: attachments, attestor: attestor,
-                                 previouslyUnconfirmed: previouslyUnconfirmed, following: pending.privateKey != nil)
-        } catch FeedbackRefusal.conflict {
-            return .conflict
+            guard let body = try pending.submission(payload) else { return .conflict }
+            let outcome = await deliver(body: body, attachments: attachments, attestor: attestor,
+                                        previouslyUnconfirmed: previouslyUnconfirmed, following: pending.privateKey != nil)
+            switch outcome {
+            case .confirmed(let confirmation) where confirmation.follow == .accepted:
+                break
+            case .confirmed, .refused(_, unconfirmed: false):
+                try? store.remove(key)
+            case .unconfirmed, .conflict, .refused(_, unconfirmed: true):
+                break
+            }
+            return outcome
+        } catch let refusal as FeedbackRefusal {
+            return .refused(refusal, unconfirmed: previouslyUnconfirmed)
         } catch {
             return .unconfirmed(error)
         }

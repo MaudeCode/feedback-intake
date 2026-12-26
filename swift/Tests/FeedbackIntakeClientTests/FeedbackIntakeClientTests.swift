@@ -56,7 +56,7 @@ private final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendabl
     func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
         lock.withLock {
             assertedHashes.append(clientDataHash)
-            return Data("assertion-\(keyId)".utf8)
+            return Data(String(assertedHashes.count).utf8)
         }
     }
 }
@@ -405,6 +405,63 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(device.generatedKeys, ["key-1"])
     }
 
+    @available(macOS 15.4, iOS 18.4, *)
+    func testConcurrentDeliveriesRegisterOnceAndSubmitInCounterOrder() async throws {
+        let queue = DispatchQueue(label: "concurrent-deliveries")
+        for registered in [false, true] {
+            let device = FakeDeviceAttestation()
+            let store = InMemoryKeyStore()
+            let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon")!
+            let key = "feedbackAttestKey.xenon.intake.example.com"
+            if registered { store.set("existing", forKey: key) }
+
+            // The serial executor lets the other send run up to its first suspension
+            // before resuming a held challenge or accepting the first signed POST.
+            var counters: [Int] = []
+            let server = RecordedTransport(Array(repeating: { request in
+                switch request.url?.path {
+                case endpoint.challengePath: return (Data(#"{"challenge":"challenge"}"#.utf8), 200, [:])
+                case endpoint.registerPath: return (Data(), 200, [:])
+                default:
+                    let assertion = try XCTUnwrap(request.value(forHTTPHeaderField: FeedbackAttestor.assertionHeader))
+                    let bytes = try XCTUnwrap(Data(base64Encoded: assertion))
+                    let counter = try XCTUnwrap(Int(String(decoding: bytes, as: UTF8.self)))
+                    let stale = counter <= (counters.last ?? 0)
+                    counters.append(counter)
+                    return (Data(#"{"reportId":"accepted"}"#.utf8), stale ? 401 : 202, [:])
+                }
+            }, count: 6))
+            let client = FeedbackClient(endpoint: endpoint) { request in
+                if request.url?.path == endpoint.challengePath ||
+                    request.value(forHTTPHeaderField: FeedbackAttestor.assertionHeader) == Data("1".utf8).base64EncodedString() {
+                    await withCheckedContinuation { continuation in
+                        queue.async { continuation.resume() }
+                    }
+                }
+                return try await server.call(request)
+            }
+            let attestor = FeedbackAttestor(device: device, client: client, keyStore: store)
+            queue.suspend()
+            let deliveries = ["first", "second"].map { body in
+                Task(executorPreference: queue) {
+                    await client.deliver(body: Data(body.utf8), attachments: [], attestor: attestor)
+                }
+            }
+            queue.resume()
+            for task in deliveries {
+                let outcome = await task.value
+                guard case .confirmed = outcome else {
+                    XCTFail("Unexpected delivery: \(outcome)")
+                    continue
+                }
+            }
+            XCTAssertEqual(device.generatedKeys.count, registered ? 0 : 1)
+            XCTAssertEqual(server.requests.filter { $0.url?.path == endpoint.registerPath }.count, registered ? 0 : 1)
+            XCTAssertEqual(counters, [1, 2])
+            XCTAssertEqual(store.string(forKey: key), registered ? "existing" : "key-1")
+        }
+    }
+
     func testUnverifiedForgetsKeyAndRateLimitParsesRetryAfter() async throws {
         let device = FakeDeviceAttestation()
         let keyStore = InMemoryKeyStore()
@@ -536,6 +593,7 @@ private final class ReceiptVault: FeedbackKeychainItems, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var reads = 0
+    var isEmpty: Bool { lock.withLock { values.isEmpty } }
     var readCount: Int { lock.withLock { reads } }
     func read(_ key: String) -> Data? {
         lock.withLock {
@@ -629,6 +687,82 @@ extension FeedbackIntakeClientTests {
         XCTAssertEqual(result.droppedAttachments, 1)
     }
 
+    func testPreSubmissionRefusalsPreservePriorUncertainty() async throws {
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "Draft", body: "Detail", client: .init())
+        let cases: [(String, Int, FeedbackRefusal, Bool)] = [
+            ("OPTIONS", 503, .unavailable, false), ("OPTIONS", 429, .rateLimited(seconds: 60), true),
+            ("OPTIONS", 409, .conflict, false),
+            ("challenge", 429, .rateLimited(seconds: 60), false), ("challenge", 503, .unavailable, true),
+        ]
+        for (stage, status, reason, unresolved) in cases {
+            let store = ReceiptVault()
+            let transport = RecordedTransport([
+                { request in
+                    if stage == "OPTIONS" { XCTAssertEqual(request.httpMethod, "OPTIONS") }
+                    else { XCTAssertEqual(request.url?.lastPathComponent, "challenge") }
+                    return (Data(), status, ["Retry-After": "60"])
+                },
+                { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+                { _ in (Data(#"{"challenge":"retry"}"#.utf8), 200, [:]) },
+                { _ in (Data(), 200, [:]) },
+                { _ in (Data(#"{"reportId":"retry","follow":"accepted"}"#.utf8), 202, [:]) },
+            ])
+            let (client, attestor) = makeClient(transport: transport, preAttested: false)
+            let outcome = stage == "OPTIONS"
+                ? await client.deliverFollowing(payload, attachments: [], attestor: attestor,
+                                                previouslyUnconfirmed: unresolved, store: store)
+                : await client.deliver(body: payload.encoded(), attachments: [], attestor: attestor,
+                                       previouslyUnconfirmed: unresolved)
+            guard case .refused(let refusal, let unconfirmed) = outcome else {
+                XCTFail("\(stage) HTTP \(status) returned \(outcome)")
+                continue
+            }
+            XCTAssertEqual(refusal, reason)
+            XCTAssertEqual(unconfirmed, unresolved)
+            XCTAssertEqual(transport.requests.count, 1)
+            XCTAssertTrue(store.isEmpty)
+            guard case .confirmed = await client.deliverFollowing(
+                payload, attachments: [], attestor: attestor, previouslyUnconfirmed: unresolved,
+                store: store, now: { Date(timeIntervalSince1970: 1_800_000_000) }
+            ) else { return XCTFail("A refused preflight must allow the next submission") }
+        }
+    }
+
+    func testRefusedDraftRenegotiatesReceiptUnlessAdmissionIsUncertain() async throws {
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "Draft", body: "Detail", client: .init())
+        let store = ReceiptVault()
+        let transport = RecordedTransport([
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in (Data(), 429, [:]) },
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in throw URLError(.timedOut) },
+            { _ in (Data(), 503, [:]) },
+            { _ in (Data(#"{"reportId":"recovered","follow":"accepted"}"#.utf8), 202, [:]) },
+        ])
+        let (client, attestor) = makeClient(transport: transport)
+        func send(_ time: TimeInterval, retry: Bool = false) async -> FeedbackDeliveryOutcome {
+            await client.deliverFollowing(payload, attachments: [], attestor: attestor,
+                previouslyUnconfirmed: retry, store: store, now: { Date(timeIntervalSince1970: time) })
+        }
+        guard case .refused(.rateLimited, unconfirmed: false) = await send(1_800_000_000) else {
+            return XCTFail("Expected definitive refusal")
+        }
+        XCTAssertTrue(store.isEmpty, "A refused draft must discard its stale receipt")
+        guard case .refused(.unavailable, unconfirmed: true) = await send(1_800_100_000) else {
+            return XCTFail("A later refusal cannot settle the lost POST")
+        }
+        XCTAssertFalse(store.isEmpty)
+        guard case .confirmed(let result) = await send(1_800_200_000, retry: true) else {
+            return XCTFail("Expected recovery")
+        }
+        XCTAssertEqual(result.follow, .accepted)
+        let body = try XCTUnwrap(transport.requests[3].httpBody)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual((wire["follow"] as? [String: Any])?["issuedAt"] as? Int64, 1_800_100_000_000)
+        XCTAssertEqual(transport.requests.last?.httpBody, body)
+        XCTAssertNoThrow(try client.updateReader(requestId: payload.requestId, after: 0, store: store))
+    }
+
     func testFollowRequiresIOSAndHonorsServerOptOut() async throws {
         let transport = RecordedTransport([
             { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
@@ -644,12 +778,13 @@ extension FeedbackIntakeClientTests {
 
         let ios = FeedbackSubmissionPayload(kind: .bug, title: "iOS", body: "Detail", client: .init())
         guard case .confirmed(let result) = await client.deliverFollowing(
-            ios, attachments: [], attestor: attestor, store: store
+            ios, attachments: [], attestor: attestor, store: store, now: { Date(timeIntervalSince1970: 1_800_000_000) }
         ) else { return XCTFail("The report should be accepted without updates") }
         let body = try XCTUnwrap(transport.requests.last?.httpBody)
         let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertNotNil(wire["follow"])
         XCTAssertEqual(result.follow, .withoutFollow)
+        XCTAssertTrue(store.isEmpty)
     }
 
     func testReceiptSurvivesLostResponsePartialUploadAndRelaunch() async throws {
@@ -744,10 +879,14 @@ extension FeedbackIntakeClientTests {
         ])
         let (client, attestor) = makeClient(transport: transport)
         let payload = FeedbackSubmissionPayload(kind: .other, title: "Old", body: "Report", client: .init())
-        guard case .confirmed(let result) = await client.deliverFollowing(payload, attachments: [], attestor: attestor, store: ReceiptVault())
+        let store = ReceiptVault()
+        guard case .confirmed(let result) = await client.deliverFollowing(
+            payload, attachments: [], attestor: attestor, store: store, now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
         else { return XCTFail("Legacy intake failed") }
         XCTAssertEqual(transport.requests[1].httpBody, payload.encoded())
         XCTAssertEqual(result.follow, .unsupported)
+        XCTAssertTrue(store.isEmpty)
     }
 }
 

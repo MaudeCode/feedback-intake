@@ -106,6 +106,28 @@ public final class UserDefaultsFeedbackKeyStore: FeedbackKeyStore, @unchecked Se
     }
 }
 
+// Actor isolation alone permits another submission to enter at every await.
+private actor SubmissionGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
+        defer {
+            if waiters.isEmpty {
+                busy = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+}
+
 /// Registers one App Attest key per `(origin, appId)` install and signs each feedback submission.
 public final class FeedbackAttestor: Sendable {
     public struct UnsupportedError: Error, Equatable, Sendable {
@@ -119,6 +141,7 @@ public final class FeedbackAttestor: Sendable {
     private let client: FeedbackClient
     private let keyStore: any FeedbackKeyStore
     private let storageKey: String
+    private let submissions = SubmissionGate()
 
     public init(
         device: any DeviceAttestation = AppleDeviceAttestation(),
@@ -133,6 +156,21 @@ public final class FeedbackAttestor: Sendable {
     }
 
     public func headers(for body: Data) async throws -> [String: String] {
+        try await withAssertion(for: body) { $0 }
+    }
+
+    // Keep registration, signing and the POST response in the same turn. Intake
+    // rejects a lower assertion counter even if it belongs to a different report.
+    func withAssertion<T: Sendable>(
+        for body: Data, operation: @Sendable ([String: String]) async -> T
+    ) async throws -> T {
+        try await submissions.run {
+            let headers = try await self.makeHeaders(for: body)
+            return await operation(headers)
+        }
+    }
+
+    private func makeHeaders(for body: Data) async throws -> [String: String] {
         guard device.isSupported else { throw UnsupportedError() }
         let keyId = try await registeredKey()
         let clientData = ["POST", client.endpoint.feedbackPath, body.feedbackSHA256.feedbackBase64URL].joined(separator: "\n")
