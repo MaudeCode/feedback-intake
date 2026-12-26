@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Namespace marker for the centralized feedback intake Swift client.
+@available(*, deprecated, message: "Unused bootstrap marker; scheduled for removal in the next major release.")
 public enum FeedbackIntakeModule {
     public static let apiVersion = "v1"
 }
