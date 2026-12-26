@@ -6,6 +6,37 @@
   "excludeFilePattern": "/node_modules/|/vite\\.d\\.ts$",
   "baseline": ".github/test-rules-baseline.json",
   "rules": {
+    "bridge-child-deadline": {
+      "paths": ["bridge/tests/"],
+      "multiline": true,
+      "patterns": ["\\bspawn\\(process\\.execPath,[^;]*?\\btimeout:\\s*[0-9]"],
+      "message": "test-audit clock: let the runner bound child execution and stop it on teardown"
+    },
+    "bridge-child-cleanup": {
+      "paths": ["bridge/tests/"],
+      "multiline": true,
+      "patterns": ["await (\\w+)\\.started;\\s*await \\1\\.stop\\(\\)", "\\bresponse\\.resume\\(\\);\\s*resolve\\(response\\.statusCode\\)"],
+      "message": "test-audit leak: stop children in finally and destroy unfinished uploads on refusal"
+    },
+    "bridge-http-fixture": {
+      "paths": ["bridge/tests/"],
+      "excludePaths": ["bridge/tests/httpServer.ts"],
+      "multiline": true,
+      "patterns": ["\\bcreateServer\\("],
+      "message": "test-audit leak: use the shared HTTP fixture to close the listener and active connections"
+    },
+    "unread-error-spy": {
+      "paths": ["bridge/tests/"],
+      "multiline": true,
+      "patterns": ["const (\\w+) = vi\\.spyOn\\(console,\\s*[\"']error[\"']\\)(?:(?!\\b\\1\\b)[\\s\\S])*?\\b\\1\\.mockRestore\\("],
+      "message": "test-audit vacuous: assert the captured diagnostics before restoring a redaction spy"
+    },
+    "testflight-scenario-size": {
+      "paths": ["bridge/tests/testflight-bridge.test.ts"],
+      "multiline": true,
+      "patterns": ["^( *)it\\([^\\n]*=> \\{\\n(?:(?!\\1\\}\\);)[^\\n]*\\n){200}"],
+      "message": "test-audit oversized: split independent delivery scenarios over the shared server fixture"
+    },
     "random-hpke-point": {
       "paths": ["swift/Tests/"],
       "multiline": true,

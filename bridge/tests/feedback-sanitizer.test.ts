@@ -1,26 +1,20 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { readdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import sharp from "sharp";
-import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
-import { forbidden, maxInputBytes } from "../sanitizer.ts";
-import { mediaStubs, sanitizerToken, spawnSanitizer, startSanitizer } from "./sanitizerProcess.ts";
+import { forbidden, maxInputBytes, serveSanitizer } from "../sanitizer.ts";
+import { localOrigin } from "./httpServer.ts";
+import {
+  sanitizerToken,
+  spawnSanitizer,
+  startSanitizer,
+  useSanitizer,
+} from "./sanitizerProcess.ts";
 
-let stubs: Awaited<ReturnType<typeof mediaStubs>>;
-let sanitizer: Awaited<ReturnType<typeof startSanitizer>>;
-
-beforeAll(async () => {
-  stubs = await mediaStubs();
-  sanitizer = await startSanitizer(stubs.path);
-});
-afterAll(async () => {
-  await sanitizer?.stop();
-  await stubs?.remove();
-});
-beforeEach(async () => {
-  await stubs.reset();
-});
+const sanitizer = useSanitizer();
 
 async function sanitize(data: Buffer, type: string, token = sanitizerToken) {
   const response = await fetch(`${sanitizer.url}/v1/sanitize?type=${encodeURIComponent(type)}`, {
@@ -54,29 +48,30 @@ async function dropped(data: Buffer, type: string) {
 const image = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#c33" } });
 
+async function refusedStartup(env: Record<string, string>) {
+  const child = spawnSanitizer({ SANITIZER_PORT: "0", PATH: sanitizer.stubs.path, ...env });
+  try {
+    expect(await child.started).toEqual({ code: 2 });
+    return child.output();
+  } finally {
+    await child.stop();
+  }
+}
+
 it.each([...forbidden, "TESTFLIGHT_WEBHOOK_SECRET_XENON"])(
   "refuses to start with %s, naming it without its value",
   async (name) => {
-    const child = spawnSanitizer({
+    const output = await refusedStartup({
       SANITIZER_TOKEN: sanitizerToken,
-      SANITIZER_PORT: "0",
-      PATH: stubs.path,
       [name]: "synthetic-forbidden-value",
     });
-    const started = await child.started;
-    await child.stop();
-    expect(started).toEqual({ code: 2 });
-    expect(child.output()).toContain(name);
-    expect(child.output()).not.toContain("synthetic-forbidden-value");
+    expect(output).toContain(name);
+    expect(output).not.toContain("synthetic-forbidden-value");
   },
 );
 
 it("refuses to start without SANITIZER_TOKEN", async () => {
-  const child = spawnSanitizer({ SANITIZER_PORT: "0", PATH: stubs.path });
-  const started = await child.started;
-  await child.stop();
-  expect(started).toEqual({ code: 2 });
-  expect(child.output()).toContain("missing SANITIZER_TOKEN");
+  expect(await refusedStartup({})).toContain("missing SANITIZER_TOKEN");
 });
 
 it("answers only an authorized sanitize request within its type's byte limit", async () => {
@@ -112,6 +107,7 @@ it("answers only an authorized sanitize request within its type's byte limit", a
       },
       (response) => {
         response.resume();
+        request.destroy();
         resolve(response.statusCode);
       },
     );
@@ -165,7 +161,7 @@ it("drops unsafe or unusable attachments with a fixed reason", async () => {
   expect(await readdir(sanitizer.temp)).toEqual([]);
 });
 
-it("decodes HEIC photos and transcodes video with isolated file-only ffmpeg arguments", async () => {
+it("transcodes video with file-only access and no sanitizer token in either media process", async () => {
   const video = await kept(Buffer.from("synthetic clip"), "video/quicktime");
   expect(video.type).toBe("video/mp4");
   const ffmpeg = JSON.parse(video.body.toString()) as string[];
@@ -179,7 +175,17 @@ it("decodes HEIC photos and transcodes video with isolated file-only ffmpeg argu
     "mov",
   ]);
 
-  const heic = Buffer.concat([Buffer.from("GAINHEIC"), await image(40, 30).png().toBuffer()]);
+  const environments = await sanitizer.stubs.environments();
+  expect(environments.map((env) => env.tool)).toEqual(["ffprobe", "ffmpeg"]);
+  for (const env of environments) expect(env).not.toHaveProperty("SANITIZER_TOKEN");
+});
+
+it.each([
+  ["GAINHEIC", "[0:g:1]"],
+  ["GRIDHEIC", "[0:g:0]"],
+  ["NONEHEIC", "[0:v:0]"],
+])("decodes %s using %s", async (prefix, stream) => {
+  const heic = Buffer.concat([Buffer.from(prefix), await image(40, 30).png().toBuffer()]);
   const result = await kept(heic, "image/heic");
   expect(result.type).toBe("image/jpeg");
   expect(await sharp(result.body).metadata()).toMatchObject({
@@ -187,5 +193,81 @@ it("decodes HEIC photos and transcodes video with isolated file-only ffmpeg argu
     width: 40,
     height: 30,
   });
+  const [args] = await sanitizer.stubs.calls();
+  expect(args[args.indexOf("-filter_complex") + 1]).toBe(
+    stream + "scale=2560:2560:force_original_aspect_ratio=decrease[out]",
+  );
+});
+
+it("rejects oversized HEIC before decoding", async () => {
   expect(await dropped(Buffer.from("HUGE synthetic heic"), "image/heic")).toBe("too large");
+  expect(await sanitizer.stubs.calls()).toEqual([]);
+});
+
+it("removes startup scratch space after an invalid SANITIZER_PORT exits with code 2", async () => {
+  vi.stubEnv("TMPDIR", sanitizer.stubs.path);
+  try {
+    const files = await readdir(sanitizer.stubs.path);
+    await expect(startSanitizer(sanitizer.stubs.path, "65536")).rejects.toThrow(
+      "exited 2: Feedback sanitizer: invalid SANITIZER_PORT",
+    );
+    expect(await readdir(sanitizer.stubs.path)).toEqual(files);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("converts WebP into a bounded JPEG", async () => {
+  const result = await kept(await image(48, 32).webp().toBuffer(), "image/webp");
+  expect(result.type).toBe("image/jpeg");
+  expect(await sharp(result.body).metadata()).toMatchObject({
+    format: "jpeg",
+    width: 48,
+    height: 32,
+  });
+});
+
+async function pngEndpoint() {
+  const http = await serveSanitizer(sanitizerToken, 0);
+  const url = localOrigin(http) + "/v1/sanitize?type=image%2Fpng";
+  const png = await image(20, 20).png().toBuffer();
+  const headers = { authorization: "Bearer " + sanitizerToken };
+  const post = async () => {
+    const response = await fetch(url, { method: "POST", headers, body: Uint8Array.from(png) });
+    await response.arrayBuffer();
+    return response.status;
+  };
+  return { http, url, png, headers, post };
+}
+
+it("refuses concurrent uploads while an admitted body is still arriving", async () => {
+  const { http, url, png, headers, post } = await pngEndpoint();
+  const admitted = once(http, "request");
+  const first = httpRequest(url, {
+    method: "POST",
+    headers: { ...headers, "content-length": png.length },
+  });
+  const done = once(first, "response");
+  try {
+    first.flushHeaders();
+    await admitted;
+    const busy = await post();
+    first.end(png);
+    const [response] = await done;
+    response.resume();
+    expect([busy, response.statusCode, await post()]).toEqual([503, 200, 200]);
+  } finally {
+    first.destroy();
+  }
+});
+
+it("rejects a truncated stream and releases the busy lock", async () => {
+  const { http, png, post } = await pngEndpoint();
+  // Node aborts a short socket read before normal EOF. Give the handler a complete
+  // stream with a larger declared length to exercise its own length check.
+  http.prependOnceListener("request", (request) => {
+    request.headers["content-length"] = String(png.length + 1);
+  });
+  expect(await post()).toBe(400);
+  expect(await post()).toBe(200);
 });

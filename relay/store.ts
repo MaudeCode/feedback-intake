@@ -126,13 +126,23 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     transaction(() => {
       for (const { id, sealed } of db.prepare("SELECT id,sealed FROM apps").all()) {
         const app = String(id);
+        const { generation } = open<{ generation: number }>(app, sealed);
         if (!ids.includes(app)) {
           db.prepare("DELETE FROM apps WHERE id=?").run(app);
           continue;
         }
-        saveGeneration(app, open<{ generation: number }>(app, sealed).generation);
+        saveGeneration(app, generation);
       }
-      db.prepare(`DELETE FROM subs WHERE app NOT IN (${ids.map(() => "?").join(",")})`).run(...ids);
+      // Before the first signal there may be no sealed watermark. Authenticate
+      // a subscription before purging the last evidence of the storage key.
+      const removed = `app NOT IN (${ids.map(() => "?").join(",")})`;
+      if (!generations.size) {
+        const row = db
+          .prepare(`SELECT id,app,handle,sealed FROM subs WHERE ${removed} LIMIT 1`)
+          .get(...ids);
+        if (row) read(String(row.app), row);
+      }
+      db.prepare(`DELETE FROM subs WHERE ${removed}`).run(...ids);
       // Before version 1 a registration without prefixes was stored as [""]; drop all of those
       // once. A device that registered [""] itself registers again on its next refresh.
       if (!(db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version) {

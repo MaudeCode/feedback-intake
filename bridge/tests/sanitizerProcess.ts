@@ -1,3 +1,4 @@
+import { afterAll, beforeAll, beforeEach } from "vitest";
 import { spawn } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,11 +8,11 @@ import { fileURLToPath } from "node:url";
 const sanitizer = fileURLToPath(new URL("../sanitizer.ts", import.meta.url));
 export const sanitizerToken = "synthetic-sanitizer-token";
 
-export async function mediaStubs() {
+async function mediaStubs() {
   const directory = await mkdtemp(join(tmpdir(), "feedback-media-stubs-"));
   const stub = (source: string) =>
     `#!${process.execPath}\nconst fs = require("node:fs");\nconst path = require("node:path");\n` +
-    `const args = process.argv.slice(2);\nfs.appendFileSync(path.join(__dirname, "env.log"), JSON.stringify(process.env) + "\\n");\n${source}\n`;
+    `const args = process.argv.slice(2);\nfs.appendFileSync(path.join(__dirname, "env.log"), JSON.stringify({ ...process.env, tool: path.basename(process.argv[1]) }) + "\\n");\n${source}\n`;
   await writeFile(
     join(directory, "ffprobe"),
     stub(`const input = fs.readFileSync(args.at(-1), "utf8");
@@ -57,7 +58,7 @@ export function spawnSanitizer(env: Record<string, string>) {
     child.on("error", reject);
     child.on("close", resolve);
   });
-  const started = new Promise<{ url: string } | { code: number | null }>((resolve) => {
+  const started = new Promise<{ url: string } | { code: number | null }>((resolve, reject) => {
     const read = (chunk: Buffer) => {
       output += chunk;
       const port = /listening on port (\d+)/.exec(output)?.[1];
@@ -65,7 +66,7 @@ export function spawnSanitizer(env: Record<string, string>) {
     };
     child.stdout.on("data", read);
     child.stderr.on("data", read);
-    void exited.then((code) => resolve({ code }));
+    void exited.then((code) => resolve({ code }), reject);
   });
   return {
     started,
@@ -77,24 +78,60 @@ export function spawnSanitizer(env: Record<string, string>) {
   };
 }
 
-export async function startSanitizer(stubs: string) {
+export async function startSanitizer(stubs: string, port = "0") {
   const temp = await mkdtemp(join(tmpdir(), "feedback-sanitizer-tmp-"));
-  const child = spawnSanitizer({
-    SANITIZER_TOKEN: sanitizerToken,
-    SANITIZER_PORT: "0",
-    PATH: stubs,
-    TMPDIR: temp,
-  });
-  const started = await child.started;
-  if (!("url" in started))
-    throw new Error(`The sanitizer exited ${started.code}: ${child.output()}`);
-  return {
-    url: started.url,
-    temp,
-    output: child.output,
-    stop: async () => {
-      await child.stop();
+  let child: ReturnType<typeof spawnSanitizer> | undefined;
+  const stop = async () => {
+    try {
+      await child?.stop();
+    } finally {
       await rm(temp, { recursive: true, force: true });
+    }
+  };
+  try {
+    child = spawnSanitizer({
+      SANITIZER_TOKEN: sanitizerToken,
+      SANITIZER_PORT: port,
+      PATH: stubs,
+      TMPDIR: temp,
+    });
+    const started = await child.started;
+    if (!("url" in started))
+      throw new Error(`The sanitizer exited ${started.code}: ${child.output()}`);
+    return { url: started.url, temp, output: child.output, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+// One child per suite. Reset only the media-call records between cases.
+export function useSanitizer() {
+  let stubs: Awaited<ReturnType<typeof mediaStubs>>;
+  let child: Awaited<ReturnType<typeof startSanitizer>>;
+  beforeAll(async () => {
+    stubs = await mediaStubs();
+    child = await startSanitizer(stubs.path);
+  });
+  afterAll(async () => {
+    try {
+      await child?.stop();
+    } finally {
+      await stubs?.remove();
+    }
+  });
+  beforeEach(async () => {
+    await stubs.reset();
+  });
+  return {
+    get url() {
+      return child.url;
+    },
+    get temp() {
+      return child.temp;
+    },
+    get stubs() {
+      return stubs;
     },
   };
 }
