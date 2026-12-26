@@ -20,6 +20,7 @@ only what is local to this repository. A change to a shared rule goes to that pa
 **Validation.** Run `pnpm install --frozen-lockfile`, then:
 
 - `pnpm run lint` and `pnpm run format:check` for linting and formatting
+- `pnpm run test:rules` for the test rules checked by both `tooling / lint` and `swift / test` in CI
 - `pnpm --filter @maudecode/feedback-bridge check` for `bridge/`
 - `bridge/build-image.sh feedback-bridge:check /tmp/feedback-bridge-check` for OCI image and real sharp/ffmpeg smoke verification
 - `pnpm --filter @maudecode/feedback-relay check` and `relay/build-image.sh feedback-relay:check /tmp/feedback-relay-check` for `relay/`
