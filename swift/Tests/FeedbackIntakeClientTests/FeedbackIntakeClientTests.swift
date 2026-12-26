@@ -61,7 +61,7 @@ private final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendabl
     }
 }
 
-private final class BucketPageProtocol: URLProtocol {
+private final class ChunkedResponseProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -72,7 +72,8 @@ private final class BucketPageProtocol: URLProtocol {
             headerFields: ["X-Task-ID": String(task!.taskIdentifier)]
         )!
         client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client!.urlProtocol(self, didLoad: Data(repeating: 1, count: FeedbackBuckets.pageLimit - 1))
+        let limit = request.httpMethod == "GET" ? FeedbackBuckets.pageLimit : 65_536
+        client!.urlProtocol(self, didLoad: Data(repeating: 1, count: limit - 1))
         client!.urlProtocol(self, didLoad: url.path == "/overflow" ? Data([2, 3]) : Data([2]))
         client!.urlProtocolDidFinishLoading(self)
     }
@@ -145,6 +146,15 @@ final class FeedbackIntakeClientTests: XCTestCase {
         )
     }
 
+    private func expectInvalid(_ operation: () async throws -> Void, line: UInt = #line) async throws {
+        do {
+            try await operation()
+            XCTFail("Expected invalid request or response", line: line)
+        } catch let error as FeedbackRefusal {
+            XCTAssertEqual(error, .invalid, line: line)
+        }
+    }
+
     func testEndpointValidationAcrossParsingBucketsAndRevocation() async throws {
         let origin = "https://intake.example.com"
         let requestId = "11111111-1111-4111-8111-111111111111"
@@ -170,6 +180,15 @@ final class FeedbackIntakeClientTests: XCTestCase {
             }
             XCTAssertEqual(transport.requests.compactMap { $0.url?.path }, valid ? ["/v1/apps/\(appId)/buckets"] : [], label)
             XCTAssertEqual(store.readCount, valid ? 1 : 0, label)
+            if !valid {
+                let blocked = FeedbackClient(endpoint: endpoint) { _ in
+                    XCTFail("Sent a request to \(label)")
+                    throw FeedbackRefusal.invalid
+                }
+                try await expectInvalid { _ = try await blocked.challenge() }
+                try await expectInvalid { _ = try await blocked.submit(Data(), headers: [:]) }
+                try await expectInvalid { _ = try await blocked.upload(Data(), reportId: "r", index: 0, token: "t") }
+            }
         }
         for value in ["http://intake.example.com", "https:///", "https://user@intake.example.com",
                       "https://user:pass@intake.example.com", origin + "?query", origin + "#fragment", origin + "/path"] {
@@ -182,6 +201,26 @@ final class FeedbackIntakeClientTests: XCTestCase {
         for length in [33, 64] {
             try await check(origin + "/", "1-_" + String(repeating: "a", count: length - 3), valid: true)
         }
+    }
+
+    func testUploadConfinesReportToOnePathSegment() async throws {
+        let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "app")!
+        XCTAssertEqual(endpoint.attachmentPath(reportId: "a/b", index: 0), "/v1/apps/app/feedback/a%2Fb/attachments/0")
+        XCTAssertFalse(endpoint.attachmentPath(reportId: "..", index: 0).contains("/../"))
+        XCTAssertTrue(endpoint.attachmentPath(reportId: "r", index: -1).isEmpty)
+        let longest = "AZ_-" + String(repeating: "9", count: 124)
+        let client = FeedbackClient(endpoint: endpoint) { request in
+            XCTAssertEqual(request.url?.path, "/v1/apps/app/feedback/\(longest)/attachments/0")
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        for id in ["", "..", "../../other/route", "a/b", "a%2Fb", "é", "x\n", longest + "9"] {
+            try await expectInvalid { _ = try await client.upload(Data(), reportId: id, index: 0, token: "t") }
+        }
+        try await expectInvalid { _ = try await client.upload(Data(), reportId: "r", index: -1, token: "t") }
+        let accepted = try await client.upload(Data(), reportId: longest, index: 0, token: "t")
+        XCTAssertTrue(accepted)
+        let refused = FeedbackClient(endpoint: endpoint) { _ in throw FeedbackRefusal.invalid }
+        try await expectInvalid { _ = try await refused.upload(Data(), reportId: "r", index: 0, token: "t") }
     }
 
     func testPayloadEncodesInstallIdOnlyWhenSupplied() throws {
@@ -337,11 +376,33 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(confirmation.reportId, "abcdef1234567890")
         XCTAssertEqual(confirmation.reference, "abcdef12")
         XCTAssertEqual(confirmation.droppedAttachments, 1)
+        for request in transport.requests {
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+        }
         XCTAssertEqual(device.generatedKeys, ["key-1"])
         XCTAssertEqual(device.attestedHashes, [Data("chal-1".utf8).feedbackSHA256])
         let expectedClientData = "POST\n/v1/apps/xenon/feedback\n\(body.feedbackSHA256.feedbackBase64URL)"
         XCTAssertEqual(device.assertedHashes.count, 2)
         XCTAssertEqual(device.assertedHashes[0], Data(expectedClientData.utf8).feedbackSHA256)
+    }
+
+    func testDefaultAttestorDoesNotSignWithRestoredDefaults() async throws {
+        let app = UUID().uuidString.lowercased()
+        let key = "feedbackAttestKey.\(app).intake.example.com"
+        let defaults = UserDefaultsFeedbackKeyStore()
+        defaults.set("restored", forKey: key)
+        defer { defaults.set(nil, forKey: key) }
+        let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: app)!
+        let client = FeedbackClient(endpoint: endpoint) { _ in throw FeedbackRefusal.invalid }
+        let device = FakeDeviceAttestation()
+        let optedIn = FeedbackAttestor(device: device, client: client, keyStore: defaults)
+        let headers = try await optedIn.headers(for: Data())
+        XCTAssertEqual(headers[FeedbackAttestor.keyIdHeader], "restored")
+        let attestor = FeedbackAttestor(device: device, client: client)
+        try await expectInvalid { _ = try await attestor.headers(for: Data()) }
+        XCTAssertNil(defaults.string(forKey: key))
+        XCTAssertEqual(device.generatedKeys, ["key-1"])
     }
 
     func testUnverifiedForgetsKeyAndRateLimitParsesRetryAfter() async throws {
@@ -369,11 +430,28 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(device.generatedKeys, ["key-1"])
     }
 
-    func testDiagnosticStoreProjectsAllowlistedFramesAndEnforcesRetention() throws {
+    private func diagnosticDirectory() -> URL {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "FeedbackDiagnosticStoreTests-\(UUID().uuidString)", directoryHint: .isDirectory)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempDir) }
+        return tempDir
+    }
 
+    func testDiagnosticStoreRetainsFractionalSecondsAcrossReload() throws {
+        let directory = diagnosticDirectory()
+        let report = FeedbackDiagnosticReport(
+            kind: .crash, start: "2026-01-01T00:00:00Z", end: "2026-01-01T00:00:00.123Z",
+            build: "1.0", frames: []
+        )
+        let now = Date(timeIntervalSince1970: 1_767_225_601)
+        FeedbackDiagnosticStore(directory: directory).record([report], now: now)
+
+        let recent = FeedbackDiagnosticStore(directory: directory).recent(now: now)
+        XCTAssertEqual(recent.map(\.report), [report])
+        XCTAssertEqual(try XCTUnwrap(recent.first).end.timeIntervalSince1970, 1_767_225_600.123, accuracy: 0.000_001)
+    }
+
+    func testDiagnosticStoreProjectsAllowlistedFramesAndEnforcesRetention() throws {
         let attributedUUID = "11111111-1111-4111-8111-111111111111"
         let backgroundUUID = "22222222-2222-4222-8222-222222222222"
         let stackJSON = """
@@ -426,7 +504,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
         )
         XCTAssertEqual(unsafeBuild.build, "unknown")
 
-        let store = FeedbackDiagnosticStore(directory: tempDir)
+        let store = FeedbackDiagnosticStore(directory: diagnosticDirectory())
         let expired = FeedbackDiagnosticReport(
             kind: .crash,
             start: baseDate.addingTimeInterval(-20 * 86_400).ISO8601Format(),
@@ -454,7 +532,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
     }
 }
 
-private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
+private final class ReceiptVault: FeedbackKeychainItems, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var reads = 0
@@ -466,12 +544,39 @@ private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
         }
     }
     func insertIfAbsent(_ data: Data, for key: String) {
-        lock.withLock { if values[key] == nil { values[key] = data } }
+        write(data, for: key, replacing: false)
+    }
+    func write(_ data: Data, for key: String, replacing: Bool) {
+        lock.withLock { if replacing || values[key] == nil { values[key] = data } }
     }
     func remove(_ key: String) { lock.withLock { values[key] = nil } }
 }
 
 extension FeedbackIntakeClientTests {
+    func testKeychainAttestorReusesRegistrationUntilForgotten() async throws {
+        let items = ReceiptVault()
+        let device = FakeDeviceAttestation()
+        let transport = RecordedTransport([
+            { _ in (Data(#"{"challenge":"fresh"}"#.utf8), 200, [:]) },
+            { _ in (Data(), 200, [:]) },
+        ])
+        let app = UUID().uuidString.lowercased()
+        let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: app)!
+        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
+        func attestor() -> FeedbackAttestor {
+            FeedbackAttestor(device: device, client: client, keyStore: KeychainFeedbackKeyStore(items: items))
+        }
+        let first = try await attestor().headers(for: Data())
+        let restored = try await attestor().headers(for: Data())
+        XCTAssertEqual(first[FeedbackAttestor.keyIdHeader], "key-1")
+        XCTAssertEqual(restored[FeedbackAttestor.keyIdHeader], "key-1")
+        XCTAssertEqual(device.generatedKeys, ["key-1"])
+        let key = "feedbackAttestKey.\(app).intake.example.com"
+        XCTAssertEqual(items.read(key), Data("key-1".utf8))
+        attestor().forget()
+        XCTAssertNil(items.read(key))
+    }
+
     private func makeClient(
         transport: RecordedTransport, preAttested: Bool = true,
         device: FakeDeviceAttestation = FakeDeviceAttestation(), keyStore: InMemoryKeyStore = InMemoryKeyStore()
@@ -707,23 +812,47 @@ extension FeedbackIntakeClientTests {
         try JSONSerialization.data(withJSONObject: ["bucket": bucket, "envelopes": envelopes], options: .withoutEscapingSlashes)
     }
 
-    func testDefaultGETTransportReusesSessionAndBoundsChunkedPages() async throws {
+    func testDefaultTransportReusesSessionAndBoundsChunkedResponses() async throws {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [BucketPageProtocol.self]
-        let get = FeedbackClient.makeGETTransport(configuration: configuration)
-        let request = URLRequest(url: URL(string: "https://intake.example.com/page")!)
-        let (page, first) = try await get(request)
+        configuration.protocolClasses = [ChunkedResponseProtocol.self]
+        let send = FeedbackClient.makeTransport(configuration: configuration)
+        var request = URLRequest(url: URL(string: "https://intake.example.com/page")!)
+        let (page, first) = try await send(request)
         XCTAssertEqual(page, Data(repeating: 1, count: FeedbackBuckets.pageLimit - 1) + Data([2]))
-        do {
-            _ = try await get(URLRequest(url: URL(string: "https://intake.example.com/overflow")!))
-            XCTFail("Expected refusal one byte above the page limit")
-        } catch let refusal as FeedbackRefusal {
-            XCTAssertEqual(refusal, .invalid)
+        for method in ["GET", "POST", "PUT", "OPTIONS"] {
+            request.httpMethod = method
+            var overflow = request
+            overflow.url = URL(string: "https://intake.example.com/overflow")!
+            try await expectInvalid { _ = try await send(overflow) }
+            if method != "GET" {
+                let (body, _) = try await send(request)
+                XCTAssertEqual(body, Data(repeating: 1, count: 65_535) + Data([2]))
+            }
         }
         // Task identifiers are unique within a session, even across a cancelled transfer.
-        let (next, last) = try await get(request)
+        request.httpMethod = "GET"
+        let (next, last) = try await send(request)
         XCTAssertEqual(next, page)
         XCTAssertNotEqual(first.value(forHTTPHeaderField: "X-Task-ID"), last.value(forHTTPHeaderField: "X-Task-ID"))
+    }
+
+    func testBucketResponseAllowsOnlyHostCaseDifferences() async throws {
+        let endpoint = FeedbackEndpoint(origin: URL(string: "https://Intake.Example.com")!, appId: "xenon")
+        let expected = "https://intake.example.com/v1/apps/xenon/buckets"
+        for address in [expected, "https://other.example.com/v1/apps/xenon/buckets",
+                        "https://intake.example.com/v1/apps/Xenon/buckets", expected + "?extra"] {
+            let client = FeedbackClient(endpoint: endpoint) { _ in
+                let response = HTTPURLResponse(url: URL(string: address)!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"depth":4}"#.utf8), response)
+            }
+            do {
+                let buckets = try await client.feedbackBuckets(for: [])
+                XCTAssertEqual(address, expected)
+                XCTAssertEqual(buckets.depth, 4)
+            } catch let error as FeedbackRefusal {
+                XCTAssertEqual(error, address == expected ? nil : .unavailable, address)
+            }
+        }
     }
 
     func testBucketResponseLimitsAndUnsolicitedRevalidation() async throws {

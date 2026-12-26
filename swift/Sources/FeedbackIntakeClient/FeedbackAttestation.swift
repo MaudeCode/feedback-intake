@@ -52,7 +52,40 @@ public protocol FeedbackKeyStore: Sendable {
     func set(_ value: String?, forKey key: String)
 }
 
-/// `UserDefaults`-backed key store.
+/// App Attest identifiers belong to the device that generated the key.
+public struct KeychainFeedbackKeyStore: FeedbackKeyStore {
+    private let items: any FeedbackKeychainItems
+
+    public init() {
+        self.init(items: KeychainFeedbackReceiptStore(
+            service: "FeedbackIntakeClient.attestation.v1", useDataProtection: true
+        ))
+    }
+
+    init(items: any FeedbackKeychainItems) {
+        self.items = items
+    }
+
+    public func string(forKey key: String) -> String? {
+        try? load(key)
+    }
+
+    fileprivate func load(_ key: String) throws -> String? {
+        guard let data = try items.read(key) else { return nil }
+        guard let value = String(data: data, encoding: .utf8) else { throw FeedbackRefusal.unavailable }
+        return value
+    }
+
+    public func set(_ value: String?, forKey key: String) {
+        if let value {
+            try? items.write(Data(value.utf8), for: key, replacing: true)
+        } else {
+            try? items.remove(key)
+        }
+    }
+}
+
+/// Explicit opt-in for clients still using `UserDefaults`.
 public final class UserDefaultsFeedbackKeyStore: FeedbackKeyStore, @unchecked Sendable {
     private let defaults: UserDefaults
 
@@ -90,7 +123,7 @@ public final class FeedbackAttestor: Sendable {
     public init(
         device: any DeviceAttestation = AppleDeviceAttestation(),
         client: FeedbackClient,
-        keyStore: any FeedbackKeyStore = UserDefaultsFeedbackKeyStore()
+        keyStore: any FeedbackKeyStore = KeychainFeedbackKeyStore()
     ) {
         self.device = device
         self.client = client
@@ -127,7 +160,16 @@ public final class FeedbackAttestor: Sendable {
     }
 
     private func registeredKey() async throws -> String {
-        if let existing = keyStore.string(forKey: storageKey), !existing.isEmpty {
+        // A locked Keychain is not a missing key. Avoid registering a replacement.
+        let stored: String?
+        if let keychain = keyStore as? KeychainFeedbackKeyStore {
+            stored = try keychain.load(storageKey)
+            // Discard the old backed-up identifier without importing it onto a restored device.
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        } else {
+            stored = keyStore.string(forKey: storageKey)
+        }
+        if let existing = stored, !existing.isEmpty {
             return existing
         }
         let keyId = try await device.generateKey()
@@ -135,6 +177,8 @@ public final class FeedbackAttestor: Sendable {
         let attestation = try await device.attestKey(keyId, clientDataHash: Data(challenge.utf8).feedbackSHA256)
         try await client.register(keyId: keyId, challenge: challenge, attestation: attestation)
         keyStore.set(keyId, forKey: storageKey)
+        // Do not submit a report if a retry would lose its signing identity.
+        guard keyStore.string(forKey: storageKey) == keyId else { throw FeedbackRefusal.unavailable }
         return keyId
     }
 }

@@ -89,10 +89,15 @@ async function fixture({
   });
   await listen();
   const url = () => "http://127.0.0.1:" + (relay.server.address() as AddressInfo).port;
-  async function post(action: string, body: unknown, credential = owner) {
+  async function post(
+    action: string,
+    body: unknown,
+    credential = owner,
+    contentType = "application/json",
+  ) {
     const response = await fetch(url() + "/v1/" + action, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer " + credential },
+      headers: { "content-type": contentType, authorization: "Bearer " + credential },
       body: JSON.stringify(body),
     });
     expect(await response.text()).toBe("");
@@ -235,6 +240,22 @@ test("only the device capability can replace a subscription or revoke it", async
   expect(await f.signal(3)).toBe(202);
   await f.tick(30);
   expect(f.deliveries).toHaveLength(2);
+});
+
+test("rollback restores the last committed generation", () => {
+  const store = openStore(":memory:", key, ["one"]);
+  try {
+    store.transaction(() => store.setGeneration("one", 7));
+    expect(() =>
+      store.transaction(() => {
+        store.setGeneration("one", 8);
+        store.enqueue(999); // No such subscription. SQLite rejects the wake.
+      }),
+    ).toThrow(/FOREIGN KEY/);
+    expect(store.generation("one")).toBe(7);
+  } finally {
+    store.close();
+  }
 });
 
 test("signed generations coalesce durably across restarts and fan out only within the app", async () => {
@@ -513,6 +534,19 @@ test.each(["app", "environment"])(
   },
 );
 
+test("JSON with a charset is accepted for registration and signed signals", async () => {
+  const { post } = await fixture();
+  const { app, generation, prefixes, mac } = signalV2;
+  const device = await post("register", registration, owner, "application/json; charset=utf-8");
+  const signal = await post(
+    "signal",
+    { app, generation, prefixes },
+    mac,
+    "Application/JSON ; charset=utf-8",
+  );
+  expect([device, signal]).toEqual([204, 202]);
+});
+
 const auth = { authorization: "Bearer " + owner, "content-type": "application/json" };
 test.each([
   [200, 201, 400],
@@ -590,26 +624,37 @@ test.each([
   expect(await send(limit)).toBe(signal ? 202 : 204);
 });
 
-test("health turns unavailable after a failed SQLite write", async () => {
-  const f = await fixture();
-  await f.restart(true, (path) => {
-    const db = new DatabaseSync(path);
-    try {
-      db.exec(
-        "CREATE TRIGGER reject_insert BEFORE INSERT ON subs BEGIN SELECT RAISE(FAIL, 'write failed'); END",
-      );
-    } finally {
-      db.close();
+test.each(["SQLite write", "queued row read"])(
+  "health turns unavailable after a failed %s",
+  async (failure) => {
+    const f = await fixture();
+    await f.restart(true, (path) => {
+      const db = new DatabaseSync(path);
+      try {
+        db.exec(
+          failure === "SQLite write"
+            ? "CREATE TRIGGER reject_insert BEFORE INSERT ON subs BEGIN SELECT RAISE(FAIL, 'write failed'); END"
+            : "CREATE TRIGGER corrupt_queue AFTER INSERT ON wake BEGIN UPDATE subs SET sealed=zeroblob(length(sealed)) WHERE id=new.sub; END",
+        );
+      } finally {
+        db.close();
+      }
+    });
+    const health = async () => {
+      const r = await fetch(f.url() + "/healthz");
+      return [r.status, await r.text()];
+    };
+    expect(await health()).toEqual([200, "ok"]);
+    if (failure === "SQLite write") {
+      expect(await f.post("register", registration)).toBe(503);
+    } else {
+      expect(await f.post("register", registration)).toBe(204);
+      expect(await f.signal(1)).toBe(202);
+      await expect(f.tick()).rejects.toThrow();
     }
-  });
-  const health = async () => {
-    const r = await fetch(f.url() + "/healthz");
-    return [r.status, await r.text()];
-  };
-  expect(await health()).toEqual([200, "ok"]);
-  expect(await f.post("register", registration)).toBe(503);
-  expect(await health()).toEqual([503, ""]);
-});
+    expect(await health()).toEqual([503, ""]);
+  },
+);
 
 test("rotation cannot claim another owner or use the old device token as a capability", async () => {
   const f = await fixture();

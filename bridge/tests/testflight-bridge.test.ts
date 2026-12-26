@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import sharp from "sharp";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as format from "../format.ts";
 
 import { deliverSource, serveHealth } from "../bridge.ts";
 import { localOrigin, readJson, server } from "./httpServer.ts";
@@ -199,7 +200,12 @@ it("acknowledges a crash with the verified log digest and length", async () => {
     crashLogSha256: digest(log),
   };
   const f = await delivery(report, [], log);
+  const hash = vi.spyOn(format, "sha256Hex");
+  onTestFinished(() => hash.mockRestore());
   expect(await f.deliver()).toBe(0);
+  expect(
+    hash.mock.calls.filter(([data]) => Buffer.isBuffer(data) && data.equals(log)),
+  ).toHaveLength(1);
   expect(f.acked).toMatchObject([
     {
       ticketKey: "XENIN-1",
@@ -330,12 +336,17 @@ it.each([
 
 it("resumes a partial upload without duplicating the ticket or first file", async () => {
   const images = [await image(32, 24).png().toBuffer(), await image(24, 32).png().toBuffer()];
-  const f = await delivery(screenshot(images), images);
+  const report = screenshot(images);
+  const f = await delivery(report, images);
   f.fault.failUpload = "attachment-1.png";
   expect(await f.deliver()).toBe(1);
   expect(f.acked).toEqual([]);
   expect(f.deferred).toEqual([{ failureStage: "attachment_transfer" }]);
   expect(f.files.map((file) => file.name)).toEqual(["attachment-0.png"]);
+  // A pre-rollout ticket uses the queue ID and still lists both sanitized files.
+  const ticket = f.tickets.get(report.payload.requestId)!;
+  ticket.description = ticket.description.replace(report.payload.requestId, report.reportId);
+  expect(ticket.description).toContain("attachment-1.png");
   f.fault.failUpload = "";
   expect(await f.deliver()).toBe(0);
   expect(f.tickets.size).toBe(1);

@@ -1,4 +1,4 @@
-import { bucketKey, neverExpires } from "./lib/feed";
+import { bucketKey, deleteFollow, invalidateBucket, neverExpires } from "./lib/feed";
 import { ConvexError, v, type Infer } from "convex/values";
 
 import { internal } from "./_generated/api";
@@ -97,7 +97,7 @@ export const revokeFollow = internalMutation({
       const report = await ctx.db.get(follow.reportId);
       if (report?.requiresInboxIdentity)
         await ctx.db.patch(report._id, { requiresInboxIdentity: false });
-      await ctx.db.delete(follow._id);
+      await deleteFollow(ctx, follow);
     }
     return null;
   },
@@ -276,6 +276,9 @@ export const submit = internalMutation({
     });
 
     if (follow && enabled) {
+      const bucket = await bucketKey(follow.publicKey);
+      // Even a pending insert can displace an envelope at the bounded read limit.
+      await invalidateBucket(ctx, appSlug, bucket);
       await ctx.db.insert("feedbackFollows", {
         appSlug,
         requestId: args.report.requestId,
@@ -285,7 +288,7 @@ export const submit = internalMutation({
         verifier: follow.verifier,
         // Never, until the publisher commits a final status.
         expiresAt: neverExpires,
-        bucket: await bucketKey(follow.publicKey),
+        bucket,
       });
     }
 

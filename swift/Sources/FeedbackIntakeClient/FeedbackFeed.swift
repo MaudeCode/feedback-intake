@@ -90,9 +90,16 @@ extension FeedbackClient {
         switch response.statusCode {
         case 409: return nil
         case 304 where tag != nil: return (nil, tag)
-        case 200 where response.url == url && data.count <= limit: return (data, response.value(forHTTPHeaderField: "ETag"))
+        case 200 where response.url.map(normalizingHost) == normalizingHost(url) && data.count <= limit:
+            return (data, response.value(forHTTPHeaderField: "ETag"))
         default: throw FeedbackRefusal.unavailable
         }
+    }
+
+    private func normalizingHost(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
+        components.percentEncodedHost = components.percentEncodedHost?.lowercased()
+        return components.url ?? url
     }
 }
 

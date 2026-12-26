@@ -41,7 +41,8 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   const subAad = (app: string, handle: Buffer) => `sub\n${app}\n${handle.toString("hex")}`;
   const handleOf = (app: string, environment: string, owner: string) =>
     tag("owner", app, environment, owner);
-  const generations = new Map<string, number>();
+  let generations = new Map<string, number>();
+  let snapshot: Map<string, number> | undefined;
 
   let statements;
   try {
@@ -130,13 +131,18 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       db.exec("COMMIT");
       return value;
     } catch (error) {
-      db.exec("ROLLBACK");
+      if (snapshot) generations = snapshot;
+      if (db.isTransaction) db.exec("ROLLBACK");
       throw error;
+    } finally {
+      snapshot = undefined;
     }
   }
   const saveGeneration = (app: string, generation: number) => {
-    generations.set(app, generation);
     s.app.run(app, seal(app, { generation }));
+    // Only signals and startup change watermarks. Keep other transactions copy-free.
+    if (db.isTransaction) snapshot ??= new Map(generations);
+    generations.set(app, generation);
   };
 
   try {
