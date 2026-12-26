@@ -6,9 +6,10 @@ reconciles once at start and again on each signed trigger: build evidence,
 scan, commit and signal. Each service that changes the feed's inputs sends a
 trigger, so no schedule is needed.
 
-* `POST /v1/triggers/github` takes a repository webhook signed with
-  `X-Hub-Signature-256` (`push`, `release` and `workflow_run`; `ping` is
-  acknowledged without a run).
+* Configure the GitHub repository webhook to send `push`, `release` and
+  `workflow_run` to `POST /v1/triggers/github`. The service verifies
+  `X-Hub-Signature-256` and acknowledges `ping` without a run. Every other
+  verified GitHub event triggers reconciliation.
 * `POST /v1/triggers/kanvil` takes a Kanvil project-destination webhook signed
   with `Kanvil-Signature` over `Kanvil-Timestamp`, within five minutes of that
   timestamp.
@@ -20,8 +21,11 @@ reordered event cannot move the feed backwards. Runs never overlap. Triggers
 during a run share one queued rerun. A failed run logs a fixed diagnostic and
 retries itself with backoff from one minute to one hour. A run that finds
 follows still waiting for the bridge's inbox acknowledgement reruns on the
-same backoff until they are mapped. `GET /metrics`
-exposes only the last success and failure times and a failure count.
+same backoff until they are mapped.
+
+The `PORT` environment variable sets the listening port (default `8080`).
+`GET /healthz` returns HTTP 200 with the text `ok` as a liveness check.
+`GET /metrics` exposes only the last success and failure times and a failure count.
 No registration API or persistent volume is needed.
 
 ## Trust boundaries
@@ -180,10 +184,11 @@ POST `cursor` with the final `generation` saves it, and intake drops it if a
 commit came in between. A run without a cursor reads every followed outcome,
 then saves the cursor its list returned. A 410 (a cursor from another route),
 any other failed list, or more than 200 pages reads every followed outcome
-for that run and clears the cursor, so the next run starts over. All Kanvil
-calls share a 120-second network deadline. A commit checks its bucket's
-complete active, acknowledged set, receipt identities and generation in one
-transaction.
+for that run and clears the cursor, so the next run starts over.
+
+In each `publish()` call, all Intake, Kanvil and Relay requests share one
+`AbortSignal` with a 120-second deadline. A commit checks its bucket's complete
+active, acknowledged set, receipt identities and generation in one transaction.
 
 An alerted bucket stays pending in intake until a signal for it succeeds, so a
 failed run's wakes go out with the next run. After a run's commits the
@@ -233,9 +238,19 @@ about 32 receipts, well below the 256 a read stops at.
 
 ### Stored data
 
-The receipt row holds the last four observations, lifecycle revision, the time
-its final status was reached and one padded envelope. No target or build SHA
-enters the history. Revocation deletes the row and expiry excludes it immediately at origin. The ordinary
+On the server, `feedbackFollows.bucketPublication.state` holds the last four
+observations, the lifecycle revision and the time the report reached its
+current final status, if any. It also caches the last reconciled Kanvil
+`Outcome`, including `targetId` when present. This lets the publisher match
+new release evidence to an unchanged outcome without fetching it again when
+the cursor shows no change. If the outcome is too large to cache, the next
+run fetches it again.
+
+The publisher seals only `expiresAt` and `events` in the padded envelope
+clients receive. Each event contains `stage`, optional `reason` and
+`channels`. No target ID or build SHA enters the sealed payload.
+
+Revocation deletes the row and expiry excludes it immediately at origin. The ordinary
 receipt sweep removes expired rows. No old snapshot archive exists.
 Cached ciphertext can survive removal for the cache lifetime and copies
 already downloaded cannot be recalled. Ciphertexts expire with their receipt. Audience size,
