@@ -1,18 +1,23 @@
-# No access logs, no admin API, all logs discarded: requests carry device tokens and capabilities.
+# No access logs, all logs discarded: requests carry device tokens and capabilities. The admin API is a socket only
+# the host's root reaches.
 {
-	admin off
+	admin unix//run/caddy.sock
 	log default {
 		output discard
 	}
 }
 
-# Argument: body size limit. Device paths take 2KiB, bucket signals 16KiB.
+# Arguments: body size limit, then the relays. Device paths take 2KiB, bucket signals 16KiB.
 (relay) {
 	request_body {
 		max_size {args[0]}
 	}
-	reverse_proxy 172.30.0.2:8080 {
-		# Hold requests while a release replaces the relay.
+	reverse_proxy {args[1:]} {
+		# Skip a relay that is stopped or unhealthy, and hold requests when no relay answers.
+		health_uri /healthz
+		health_interval 1s
+		health_timeout 1s
+		fail_duration 1s
 		lb_try_duration 15s
 		header_up -X-Forwarded-For
 		header_up -X-Forwarded-Proto
@@ -20,7 +25,7 @@
 		header_up -Via
 		transport http {
 			max_conns_per_host 32
-			dial_timeout 1s
+			dial_timeout 500ms
 			# A POST on a connection the old relay just closed would fail.
 			keepalive off
 		}
@@ -31,7 +36,7 @@
 {$RELAY_HOST} {
 	@client expression `{method} == "POST" && {uri} in ["/v1/register", "/v1/refresh", "/v1/unsubscribe"]`
 	handle @client {
-		import relay 2KiB
+		import relay 2KiB 172.30.0.2:8080 172.30.0.3:8080
 	}
 	handle {
 		respond 404
@@ -44,20 +49,26 @@ https://{$SIGNAL_HOST}:9443 {
 	tls internal
 	@signal expression `{method} == "POST" && {uri} == "/v1/signal"`
 	handle @signal {
-		import relay 16KiB
+		import relay 16KiB 172.30.0.2:8080 172.30.0.3:8080
 	}
 	handle {
 		respond 404
 	}
 }
 
-# Tailnet only: aggregate counters, and the installed release for the cluster's alert.
+# Tailnet only: each relay's own counters, and the installed release for the cluster's alert.
 https://{$SIGNAL_HOST}:10443 {
 	bind {$TS_IP}
 	tls internal
-	@metrics expression `{method} == "GET" && {uri} == "/metrics"`
-	handle @metrics {
-		import relay 1KB
+	@a expression `{method} == "GET" && {uri} == "/metrics/a"`
+	handle @a {
+		rewrite /metrics
+		import relay 1KB 172.30.0.2:8080
+	}
+	@b expression `{method} == "GET" && {uri} == "/metrics/b"`
+	handle @b {
+		rewrite /metrics
+		import relay 1KB 172.30.0.3:8080
 	}
 	@release expression `{method} == "GET" && {uri} == "/release"`
 	handle @release {

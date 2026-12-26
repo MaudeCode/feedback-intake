@@ -2,7 +2,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -23,8 +22,10 @@ echo "$(basename "$0") $*" >> "$LOG"
 case "$*" in
   "image inspect"*) echo "ghcr.io/maudecode/feedback-relay@sha256:abc" ;;
   *--images) echo "docker.io/library/caddy:2" ;;
+  *--services) printf '%s\\n' caddy relay-a relay-b ;;
 esac
-case "$*" in *"$FAIL"*) exit 1 ;; esac
+# FAIL spares the release that ran before.
+case "$*" in *"$FAIL"*) grep -qs '^RELAY_IMAGE=old$' .env ;; esac
 `;
 
 beforeEach(() => {
@@ -35,12 +36,11 @@ beforeEach(() => {
     mkdirSync(join(root, dir), { recursive: true });
   cpSync(join(repo, "install-release"), join(root, "checkout/install-release"));
   cpSync(join(repo, "relay/deploy"), join(root, "checkout/relay/deploy"), { recursive: true });
-  for (const name of ["docker", "systemctl"]) {
+  for (const name of ["docker", "systemctl", "sleep"]) {
     writeFileSync(join(root, "bin", name), stub);
     chmodSync(join(root, "bin", name), 0o755);
   }
   writeFileSync(join(host, ".env"), settings);
-  writeFileSync(join(host, "compose.yaml"), "running\n");
   const git = (...args: string[]) =>
     execFileSync(
       "git",
@@ -71,15 +71,27 @@ const install = (fail = "nothing fails") =>
     },
   });
 
+const up = "docker compose up --detach --wait --wait-timeout 120";
+const all = `${up} --remove-orphans`;
+const oneByOne = [`${up} relay-a`, "sleep 3", `${up} relay-b`, "sleep 3", all];
+const reload = "docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile";
 const services = () =>
   readFileSync(log, "utf8")
     .split("\n")
-    .filter((command) => /compose (down|up)|systemctl (re)?start/.test(command));
+    .filter((command) => /compose (down|up|exec)|systemctl (re)?start|sleep/.test(command));
+const env = () => readFileSync(join(host, ".env"), "utf8");
+// Leave a host that runs an earlier release with the same files.
+function installed() {
+  expect(install().status).toBe(0);
+  writeFileSync(join(host, ".env"), settings);
+  writeFileSync(join(host, "release/release"), "old\n");
+  rmSync(log);
+}
 
-test("installs the tag's image by digest, keeps the host's settings and restores the firewall before starting", () => {
+test("installs the tag's image by digest and keeps the host's settings", () => {
   const { status, stderr } = install();
   expect(status, stderr).toBe(0);
-  expect(readFileSync(join(host, ".env"), "utf8")).toBe(
+  expect(env()).toBe(
     "WAKE_ENABLED=true\nRELAY_HOST=push.example.test\n" +
       "RELAY_IMAGE=ghcr.io/maudecode/feedback-relay:1.2.3@sha256:abc\n",
   );
@@ -90,49 +102,67 @@ test("installs the tag's image by digest, keeps the host's settings and restores
   expect(readFileSync(join(host, "release/release"), "utf8")).toBe(
     'feedback_relay_image_info{image="ghcr.io/maudecode/feedback-relay:1.2.3@sha256:abc"} 1\n',
   );
-  expect(services()).toEqual([
-    "docker compose down",
-    "systemctl restart feedback-relay-egress",
-    "docker compose up --detach --wait --wait-timeout 120",
-  ]);
 });
 
-test("keeps Caddy and the firewall running when only the relay changed", () => {
-  install();
-  rmSync(log);
+test("replaces one relay at a time while Caddy and the firewall keep running", () => {
+  installed();
   const { status, stderr } = install();
   expect(status, stderr).toBe(0);
   expect(services()).toEqual([
-    "systemctl start feedback-relay-egress",
-    "docker compose up --detach --wait --wait-timeout 120",
+    "systemctl start feedback-relay-egress.service",
+    ...oneByOne,
+    reload,
   ]);
 });
 
-test.each(["host/Caddyfile", "host/egress.sh", "units/feedback-relay-egress.service"])(
+test.each(["host/egress.sh", "units/feedback-relay-egress.service"])(
   "stops everything first when %s changed",
   (file) => {
-    install();
+    installed();
     writeFileSync(join(root, file), "older\n");
-    rmSync(log);
-    install();
-    expect(services().slice(0, 2)).toEqual([
-      "docker compose down",
-      "systemctl restart feedback-relay-egress",
+    expect(install().status).toBe(0);
+    expect(services()).toEqual([
+      "docker compose down --remove-orphans",
+      "systemctl restart feedback-relay-egress.service",
+      all,
     ]);
   },
 );
 
 test.each(["pull", "config --quiet", "caddy validate"])(
-  "leaves the running relay alone when %s fails",
+  "leaves the running relays alone when %s fails",
   (fail) => {
+    installed();
+    writeFileSync(join(host, "Caddyfile"), "running\n");
     expect(install(fail).status).not.toBe(0);
-    expect(readFileSync(join(host, ".env"), "utf8")).toBe(settings);
-    expect(readFileSync(join(host, "compose.yaml"), "utf8")).toBe("running\n");
-    expect(readFileSync(log, "utf8")).not.toContain("compose down");
+    expect(env()).toBe(settings);
+    expect(readFileSync(join(host, "Caddyfile"), "utf8")).toBe("running\n");
+    expect(services()).toEqual([]);
   },
 );
 
-test("reports a relay that never becomes healthy, and not as the installed release", () => {
+test.each(["relay-a", "relay-b", "caddy reload"])(
+  "restores the release before it when %s fails",
+  (fail) => {
+    installed();
+    writeFileSync(join(host, "Caddyfile"), "running\n");
+    expect(install(fail).status).not.toBe(0);
+    expect(env()).toBe(settings);
+    expect(readFileSync(join(host, "Caddyfile"), "utf8")).toBe("running\n");
+    expect(readFileSync(join(host, "release/release"), "utf8")).toBe("old\n");
+    expect(services().slice(-6)).toEqual([...oneByOne, reload]);
+    expect(services()).not.toContain("docker compose down --remove-orphans");
+  },
+);
+
+test("restores a changed firewall with the relays stopped", () => {
+  installed();
+  writeFileSync(join(host, "egress.sh"), "older\n");
   expect(install("compose up").status).not.toBe(0);
-  expect(existsSync(join(host, "release/release"))).toBe(false);
+  expect(readFileSync(join(host, "egress.sh"), "utf8")).toBe("older\n");
+  expect(services().slice(-3)).toEqual([
+    "docker compose down --remove-orphans",
+    "systemctl restart feedback-relay-egress.service",
+    all,
+  ]);
 });

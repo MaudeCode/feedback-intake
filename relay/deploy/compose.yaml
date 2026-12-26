@@ -1,33 +1,43 @@
 # One relay host. Secrets live in config/ (root:1000, 0440); settings in .env (see env.example).
 name: feedback-relay
+# Two relays share the database, so one can stop while the other serves.
+x-relay: &relay
+  image: ${RELAY_IMAGE:?run install-release}
+  restart: unless-stopped
+  # Retiring takes 2 seconds, and a send in flight up to 10.
+  stop_grace_period: 15s
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 512m
+  pids_limit: 64
+  logging: { driver: none }
+  environment:
+    # Fanout kill switch: set false in .env and `docker compose up -d relay-a relay-b`.
+    WAKE_ENABLED: ${WAKE_ENABLED:?set WAKE_ENABLED in .env}
+    WAKE_MAX_SUBSCRIPTIONS:
+    WAKE_DATABASE: /data/relay.sqlite
+    WAKE_KEY_FILE: /config/storage
+    WAKE_CONFIG_FILE: /config/apps.json
+  volumes:
+    - /srv/feedback-relay/data:/data
+    - /srv/feedback-relay/config:/config:ro
 services:
-  relay:
-    image: ${RELAY_IMAGE:?run install-release}
-    restart: unless-stopped
-    user: "1000:1000"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 512m
-    pids_limit: 64
-    logging: { driver: none }
-    environment:
-      # Fanout kill switch: set false in .env and `docker compose up -d relay`.
-      WAKE_ENABLED: ${WAKE_ENABLED:?set WAKE_ENABLED in .env}
-      WAKE_MAX_SUBSCRIPTIONS:
-      WAKE_DATABASE: /data/relay.sqlite
-      WAKE_KEY_FILE: /config/storage
-      WAKE_CONFIG_FILE: /config/apps.json
-    volumes:
-      - /srv/feedback-relay/data:/data
-      - /srv/feedback-relay/config:/config:ro
-    # Caddy connects here. A published port would accept connections before the relay listens.
+  # Caddy connects to these addresses. A published port would accept connections before the relay listens.
+  relay-a:
+    <<: *relay
     networks: { relay: { ipv4_address: 172.30.0.2 } }
+  relay-b:
+    <<: *relay
+    networks: { relay: { ipv4_address: 172.30.0.3 } }
   caddy:
     image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     network_mode: host
     read_only: true
+    # Holds the admin socket install-release reloads the Caddyfile through.
+    tmpfs: [/run]
     mem_limit: 256m
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
