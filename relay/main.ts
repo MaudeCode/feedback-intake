@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { setInterval } from "node:timers/promises";
+import { setInterval, setTimeout } from "node:timers/promises";
 import { configure } from "./provider.ts";
 import { createRelay, validSecret } from "./relay.ts";
 
@@ -37,7 +37,10 @@ async function main() {
   const { clients, ...options } = readStartup(process.env);
   const relay = await createRelay({ ...options, now: Date.now });
   const stop = new AbortController();
-  process.once("SIGTERM", () => stop.abort());
+  process.once("SIGTERM", () => {
+    relay.retire();
+    stop.abort();
+  });
   relay.server.listen(8080, "0.0.0.0");
   try {
     for await (const _ of setInterval(10000, undefined, { signal: stop.signal })) {
@@ -48,6 +51,8 @@ async function main() {
     if (!stop.signal.aborted || !(error instanceof Error) || error.name !== "AbortError")
       throw error;
   } finally {
+    // Caddy checks health every second. Let it move on first.
+    await setTimeout(2000);
     // An in-flight delivery can still write to SQLite until its tick finishes.
     await relay.close();
     await Promise.all(clients.map((client) => client.close()));

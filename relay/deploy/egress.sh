@@ -1,5 +1,5 @@
 #!/bin/sh
-# Relay container egress: APNs (Apple 17.0.0.0/8) on 443 only. DNS goes through Docker's embedded resolver on the host.
+# Egress of both relay containers: APNs (Apple 17.0.0.0/8) on 443 only. DNS goes through Docker's embedded resolver on the host.
 set -eu
 ensure_rule() {
   command=$1

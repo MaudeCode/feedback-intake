@@ -16,10 +16,11 @@ export type Subscription = {
   revision?: string;
 };
 
-// One writer per volume. Each subscription is its own AES-256-GCM row. SQL sees only the public
+// Several relays may share a volume on one host. Each reads and writes in immediate transactions, so nothing that
+// decides a write is kept in memory. Each subscription is its own AES-256-GCM row. SQL sees only the public
 // app name and keyed HMAC tags of the owner, token and bucket prefixes: equality, never values.
 export function openStore(path: string, key: Buffer, ids: string[]) {
-  const db = new DatabaseSync(path);
+  const db = new DatabaseSync(path, { timeout: 5000 });
   const index = Buffer.from(hkdfSync("sha256", key, Buffer.alloc(0), "feedback-relay/index", 32));
   const tag = (...parts: string[]) => createHmac("sha256", index).update(parts.join("\n")).digest();
   function seal(aad: string, value: unknown) {
@@ -41,21 +42,19 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   const subAad = (app: string, handle: Buffer) => `sub\n${app}\n${handle.toString("hex")}`;
   const handleOf = (app: string, environment: string, owner: string) =>
     tag("owner", app, environment, owner);
-  let generations = new Map<string, number>();
-  let snapshot: Map<string, number> | undefined;
 
   // Hints only. A cold start or a changed registration falls back to the sealed row.
   const notBefore = new Map<number, number>();
+  let version: unknown;
   let statements;
   try {
     db.exec(`
-      PRAGMA locking_mode=EXCLUSIVE;
       PRAGMA foreign_keys=ON;
+      -- The container has no writable directory for temporary files, and a large insert can need one.
+      PRAGMA temp_store=MEMORY;
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       PRAGMA auto_vacuum=INCREMENTAL;
-      BEGIN EXCLUSIVE;
-      COMMIT;
     `);
     // Existing non-vacuum databases need a one-time rebuild for the pointer map.
     if (db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 0) db.exec("VACUUM");
@@ -68,19 +67,19 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
         sub INTEGER NOT NULL REFERENCES subs (id) ON DELETE CASCADE, PRIMARY KEY (tag, sub)) STRICT, WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS prefixes_sub ON prefixes (sub);
       CREATE TABLE IF NOT EXISTS wake (sub INTEGER PRIMARY KEY REFERENCES subs (id) ON DELETE CASCADE) STRICT;
-      -- Avoid counting every row on every refused registration. Temporary counts
-      -- follow inserts, deletes and rollbacks without changing the volume format.
-      CREATE TEMP TABLE totals (app TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT;
-      INSERT INTO totals SELECT app, count(*) FROM subs GROUP BY app;
-      CREATE TEMP TRIGGER added AFTER INSERT ON subs BEGIN
+      -- Avoid counting every row on every refused registration. Startup recounts below.
+      CREATE TABLE IF NOT EXISTS totals (app TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT;
+      CREATE TRIGGER IF NOT EXISTS added AFTER INSERT ON subs BEGIN
         INSERT INTO totals VALUES (new.app, 1) ON CONFLICT(app) DO UPDATE SET n=n+1;
       END;
-      CREATE TEMP TRIGGER removed AFTER DELETE ON subs BEGIN
+      CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON subs BEGIN
         UPDATE totals SET n=n-1 WHERE app=old.app;
       END;
     `);
     statements = {
+      version: db.prepare("PRAGMA data_version"),
       app: db.prepare("INSERT OR REPLACE INTO apps VALUES (?,?)"),
+      generation: db.prepare("SELECT sealed FROM apps WHERE id=?"),
       insert: db.prepare("INSERT INTO subs (app,handle,tag,sealed) VALUES (?,?,?,?) RETURNING id"),
       update: db.prepare("UPDATE subs SET handle=?,tag=?,sealed=? WHERE id=?"),
       rewrite: db.prepare("UPDATE subs SET sealed=? WHERE id=?"),
@@ -139,45 +138,41 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   function transaction<T>(fn: () => T): T {
     db.exec("BEGIN IMMEDIATE");
     try {
+      // Changes only when another relay committed, which can make any hint wrong.
+      const current = s.version.get()!.data_version;
+      if (current !== version) notBefore.clear();
+      version = current;
       const value = fn();
       db.exec("COMMIT");
       return value;
     } catch (error) {
-      if (snapshot) generations = snapshot;
       if (db.isTransaction) db.exec("ROLLBACK");
       throw error;
-    } finally {
-      snapshot = undefined;
     }
   }
-  const saveGeneration = (app: string, generation: number) => {
-    s.app.run(app, seal(app, { generation }));
-    // Only signals and startup change watermarks. Keep other transactions copy-free.
-    if (db.isTransaction) snapshot ??= new Map(generations);
-    generations.set(app, generation);
-  };
+  const generationOf = (app: string, sealed: unknown) =>
+    open<{ generation: number }>(app, sealed).generation;
 
   try {
     transaction(() => {
+      let authenticated = false;
       for (const { id, sealed } of db.prepare("SELECT id,sealed FROM apps").all()) {
         const app = String(id);
-        const { generation } = open<{ generation: number }>(app, sealed);
-        if (!ids.includes(app)) {
-          db.prepare("DELETE FROM apps WHERE id=?").run(app);
-          continue;
-        }
-        saveGeneration(app, generation);
+        generationOf(app, sealed);
+        if (ids.includes(app)) authenticated = true;
+        else db.prepare("DELETE FROM apps WHERE id=?").run(app);
       }
       // Before the first signal there may be no sealed watermark. Authenticate
       // a subscription before purging the last evidence of the storage key.
       const removed = `app NOT IN (${ids.map(() => "?").join(",")})`;
-      if (!generations.size) {
+      if (!authenticated) {
         const row = db
           .prepare(`SELECT id,app,handle,sealed FROM subs WHERE ${removed} LIMIT 1`)
           .get(...ids);
         if (row) read(String(row.app), row);
       }
       db.prepare(`DELETE FROM subs WHERE ${removed}`).run(...ids);
+      db.exec("DELETE FROM totals; INSERT INTO totals SELECT app, count(*) FROM subs GROUP BY app");
     });
   } catch (error) {
     db.close();
@@ -186,8 +181,12 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
 
   return {
     transaction,
-    generation: (app: string) => generations.get(app) ?? 0,
-    setGeneration: saveGeneration,
+    generation(app: string) {
+      const row = s.generation.get(app);
+      return row ? generationOf(app, row.sealed) : 0;
+    },
+    setGeneration: (app: string, generation: number) =>
+      void s.app.run(app, seal(app, { generation })),
     byOwner: (app: string, environment: string, owner: string) =>
       read(app, s.byHandle.get(handleOf(app, environment, owner))),
     byToken: (app: string, environment: string, token: string) =>

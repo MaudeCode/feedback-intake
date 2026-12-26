@@ -143,10 +143,11 @@ export async function createRelay(options: {
   );
   const metrics = { sent: 0, invalid: 0, retry: 0, failed: 0 };
   let healthy = true;
+  let stopping = false;
   let swept = 0;
-  function guard<T>(fn: () => T): T {
+  function guard<T>(fn: () => T, run: (fn: () => T) => T = store.transaction): T {
     try {
-      return store.transaction(fn);
+      return run(fn);
     } catch (error) {
       if (error instanceof Refused) throw error;
       healthy = false;
@@ -160,29 +161,37 @@ export async function createRelay(options: {
     // Don't chase registrations appended while an APNs send is in flight.
     const through = guard(() => store.lastId(app));
     let after = 0;
-    while (healthy && after < through) {
+    while (healthy && !stopping && after < through) {
       const page = await visit(after, through);
       if (page.length < pageSize) return;
       after = page[page.length - 1].id;
       if (after < through) await setImmediate();
     }
   }
-  // Finish each page in one transaction before letting requests change its rows.
+  // Read without the write lock, which would keep the other relay waiting, and lock only to change rows.
   async function sweep() {
     swept = now();
     if (!enabled) guard(store.clearQueue);
     for (const app of apps)
-      await pages(app.id, (after, through) =>
-        guard(() => {
-          const page = store.all(app.id, after, through);
-          for (const row of page) {
-            if (isStale(app, row.sub, swept)) store.remove(row.id);
-            else if (!enabled && row.sub.retry)
-              store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
-          }
-          return page;
-        }),
-      );
+      await pages(app.id, (after, through) => {
+        const page = guard(
+          () => store.all(app.id, after, through),
+          (read) => read(),
+        );
+        const outdated = page.filter(
+          ({ sub }) => isStale(app, sub, swept) || (!enabled && sub.retry),
+        );
+        if (outdated.length)
+          guard(() => {
+            for (const { id } of outdated) {
+              const row = store.byId(app.id, id);
+              if (row && isStale(app, row.sub, swept)) store.remove(id);
+              else if (row && !enabled)
+                store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
+            }
+          });
+        return page;
+      });
     guard(store.vacuum);
   }
   try {
@@ -201,7 +210,8 @@ export async function createRelay(options: {
       };
       async function handle() {
         if (!healthy) return end(503);
-        if (request.method === "GET" && request.url === "/healthz") return void response.end("ok");
+        if (request.method === "GET" && request.url === "/healthz")
+          return stopping ? end(503) : void response.end("ok");
         if (request.method === "GET" && request.url === "/metrics") {
           response.setHeader("content-type", "application/json");
           return void response.end(JSON.stringify(metrics));
@@ -315,10 +325,10 @@ export async function createRelay(options: {
     async function sendPage(after: number, through: number) {
       const page = guard(() => store.queued(app.id, after, through));
       let index = 0;
-      while (index < page.length && healthy) {
+      while (index < page.length && healthy && !stopping) {
         if (active === concurrency) {
           await waitForSlot();
-          if (!healthy) break;
+          if (!healthy || stopping) break;
         }
         // Commit completed failures together with the next attempts before I/O.
         const batch = guard(() => {
@@ -361,7 +371,7 @@ export async function createRelay(options: {
         const results = await Promise.allSettled(apps.map(drain));
         for (const result of results) if (result.status === "rejected") throw result.reason;
       }
-    } while (signalled && healthy);
+    } while (signalled && healthy && !stopping);
   }
   function tick() {
     if (!healthy) return;
@@ -374,10 +384,16 @@ export async function createRelay(options: {
         running = undefined;
       }));
   }
+  // Report unhealthy but keep answering, so the proxy moves on before the listener closes. The queue is left to the
+  // other relay or the next start: a long one cannot outlast the stop timeout.
+  function retire() {
+    stopping = true;
+  }
   async function close() {
+    retire();
     await new Promise((resolve) => server.close(resolve));
     await running;
     store.close();
   }
-  return { server, tick, close };
+  return { server, tick, retire, close };
 }

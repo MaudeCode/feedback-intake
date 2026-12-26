@@ -88,15 +88,18 @@ async function fixture({
     rmSync(directory, { recursive: true, force: true });
   });
   await listen();
-  const url = () => "http://127.0.0.1:" + (relay.server.address() as AddressInfo).port;
+  const urlOf = ({ server }: typeof relay) =>
+    "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const url = () => urlOf(relay);
   const connections: (string | null)[] = [];
   async function post(
     action: string,
     body: unknown,
     credential = owner,
     contentType = "application/json",
+    base = url(),
   ) {
-    const response = await fetch(url() + "/v1/" + action, {
+    const response = await fetch(base + "/v1/" + action, {
       method: "POST",
       headers: { "content-type": contentType, authorization: "Bearer " + credential },
       body: JSON.stringify(body),
@@ -105,8 +108,20 @@ async function fixture({
     connections.push(response.headers.get("connection"));
     return response.status;
   }
-  const signal = (generation: number, app = "one", secret = signalKey, prefixes = [""]) =>
-    post("signal", { app, generation, prefixes }, signature(generation, app, secret, prefixes));
+  const signal = (
+    generation: number,
+    app = "one",
+    secret = signalKey,
+    prefixes = [""],
+    base = url(),
+  ) =>
+    post(
+      "signal",
+      { app, generation, prefixes },
+      signature(generation, app, secret, prefixes),
+      undefined,
+      base,
+    );
   const bucketSignal = (generation: number, prefixes: string[]) =>
     signal(generation, "one", signalKey, prefixes);
   return {
@@ -115,10 +130,19 @@ async function fixture({
     get server() {
       return relay.server;
     },
+    retire: () => relay.retire(),
     apps,
-    async secondWriter() {
+    // A second relay on the same volume.
+    async peer() {
       const second = await open();
-      await second.close();
+      second.server.listen(0, "127.0.0.1");
+      await once(second.server, "listening");
+      cleanup.push(async () => {
+        const closing = second.close();
+        second.server.closeAllConnections();
+        await closing;
+      });
+      return { base: urlOf(second), tick: () => second.tick() };
     },
     post,
     signal,
@@ -220,6 +244,26 @@ test("refresh accepts a maximum-size token and prefix list during capability rot
   const body = { ...scope, token: "cd".repeat(256), prefixes, nextCapability: other };
   expect(await f.post("refresh", body)).toBe(204);
   expect(await f.post("unsubscribe", scope, other)).toBe(204);
+});
+
+test("a relay retries on time after the other one recorded the failure and stopped", async () => {
+  const f = await fixture();
+  const peer = await f.peer();
+  const reply = Promise.withResolvers<"retry">();
+  expect(await f.post("register", registration)).toBe(204);
+  f.results.push(() => reply.promise);
+  try {
+    expect(await f.signal(1, undefined, undefined, undefined, peer.base)).toBe(202);
+    // This relay now knows the normal 30-minute wait.
+    expect(await f.signal(2)).toBe(202);
+    await f.tick();
+  } finally {
+    reply.resolve("retry");
+  }
+  await peer.tick();
+  expect(f.deliveries).toHaveLength(1);
+  await f.tick(15);
+  expect(f.deliveries).toHaveLength(2);
 });
 
 test("only the device capability can replace a subscription or revoke it", async () => {
@@ -373,13 +417,21 @@ test("turning delivery off preserves opt-out and suppresses scheduled wakes", as
   expect(await f.post("unsubscribe", scope)).toBe(204);
 });
 
-test("a second writer cannot overwrite a committed opt-out from a stale snapshot", async () => {
-  const f = await fixture();
+test("two relays on one volume share the cap, signals, wakes and opt-outs", async () => {
+  const f = await fixture({ maxSubscriptions: 1 });
+  const peer = await f.peer();
+  const second = { ...registration, token: replacement };
   expect(await f.post("register", registration)).toBe(204);
-  await expect(f.secondWriter()).rejects.toThrow(/locked/);
-  expect(await f.post("unsubscribe", scope)).toBe(204);
-  await f.restart();
+  expect(await f.post("register", second, other, undefined, peer.base)).toBe(503);
+  expect(await f.signal(1)).toBe(202);
+  expect(await f.signal(1, undefined, undefined, undefined, peer.base)).toBe(409);
+  expect(await f.signal(2, undefined, undefined, undefined, peer.base)).toBe(202);
+  expect(f.deliveries).toHaveLength(1);
+  await Promise.all([f.tick(30), peer.tick()]);
+  expect(f.deliveries).toHaveLength(2);
+  expect(await f.post("unsubscribe", scope, undefined, undefined, peer.base)).toBe(204);
   expect(await f.post("refresh", registration)).toBe(403);
+  expect(await f.post("register", second, other)).toBe(204);
 });
 
 test("refresh during delivery cannot replay the same wake or lose the replacement token", async () => {
@@ -774,24 +826,51 @@ test.each(["sent", "retry"] as const)(
     expect(await f.signal(3)).toBe(202);
     await f.tick();
     expect(f.deliveries).toHaveLength(2);
-    expect(decrypt).toHaveBeenCalledTimes(1);
+    // The signal's watermark and the subscription.
+    expect(decrypt).toHaveBeenCalledTimes(2);
   },
 );
+
+async function register17(f: Awaited<ReturnType<typeof fixture>>) {
+  for (let i = 1; i <= 17; i++) {
+    const device = i.toString(16).padStart(64, "0");
+    const credential = (i + 17).toString(16).padStart(64, "0");
+    expect(await f.post("register", { ...follow, token: device }, credential)).toBe(204);
+  }
+}
+
+test("shutdown finishes the sends in flight and leaves the rest of the queue", async () => {
+  const f = await fixture();
+  const hold = Promise.withResolvers<"sent">();
+  await register17(f);
+  for (let i = 0; i < 16; i++) f.results.push(() => hold.promise);
+  try {
+    expect(await f.signal(1)).toBe(202);
+    const restarting = f.restart();
+    hold.resolve("sent");
+    await restarting;
+  } finally {
+    hold.resolve("sent");
+  }
+  expect(f.deliveries).toHaveLength(16);
+  await f.tick();
+  expect(f.deliveries).toHaveLength(17);
+});
+
+test("a retiring relay reports unhealthy but still answers requests", async () => {
+  const f = await fixture();
+  f.retire();
+  expect((await fetch(f.url() + "/healthz")).status).toBe(503);
+  expect(await f.post("register", registration)).toBe(204);
+});
 
 test("a committed signal fills sixteen slots and refills a free slot while the others wait", async () => {
   const f = await fixture();
   const hold = Promise.withResolvers<"sent">();
   const first = Promise.withResolvers<"sent">();
   const last = Promise.withResolvers<"sent">();
-  for (let i = 1; i <= 17; i++) {
-    const device = i.toString(16).padStart(64, "0");
-    expect(
-      await f.post(
-        "register",
-        { ...follow, token: device },
-        (i + 17).toString(16).padStart(64, "0"),
-      ),
-    ).toBe(204);
+  await register17(f);
+  for (let i = 1; i <= 17; i++)
     f.results.push(async () => {
       if (i === 17) {
         last.resolve("sent");
@@ -799,7 +878,6 @@ test("a committed signal fills sixteen slots and refills a free slot while the o
       }
       return i === 1 ? first.promise : hold.promise;
     });
-  }
   try {
     expect(await f.signal(1)).toBe(202);
     expect(f.deliveries).toHaveLength(16);
