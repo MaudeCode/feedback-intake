@@ -33,7 +33,7 @@ These still interrupt the service for a few seconds: a change to `egress.sh` or 
 
 `GET /release` reports the last image that became healthy on both relays to Prometheus, so an alert can compare it with the other services.
 
-To go back one version, run `git checkout <tag> && ./install-release` in a clone on the host. The deployer leaves it there until a newer version is released.
+To go back one version, run `git checkout <tag> && ./install-release` in a clone on the host. The deployer leaves it there until a newer version is released. For 3.3.0 or older, first run `systemctl disable --now feedback-relay-heal.timer`: those installers do not take the lock that keeps it away.
 
 ## Repairs
 
