@@ -54,8 +54,10 @@ public struct FeedbackEndpoint: Equatable, Sendable {
     public var registerPath: String { "\(appPath)/attest/register" }
     public var feedbackPath: String { "\(appPath)/feedback" }
 
+    /// Keep the identifier in one path segment. An invalid index has no path.
     public func attachmentPath(reportId: String, index: Int) -> String {
-        let encoded = reportId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? reportId
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/."))
+        guard index >= 0, let encoded = reportId.addingPercentEncoding(withAllowedCharacters: allowed) else { return "" }
         return "\(feedbackPath)/\(encoded)/attachments/\(index)"
     }
 
@@ -75,32 +77,34 @@ private class FeedbackRedirectPolicy: NSObject, URLSessionTaskDelegate, @uncheck
 }
 
 // Each task owns its buffer. URLSession delivers its callbacks on a serial delegate queue.
-private final class FeedbackPageDelegate: FeedbackRedirectPolicy, URLSessionDataDelegate, @unchecked Sendable {
+private final class FeedbackResponseDelegate: FeedbackRedirectPolicy, URLSessionDataDelegate, @unchecked Sendable {
     private let completion: CheckedContinuation<(Data, HTTPURLResponse), Error>
-    private var page: Data? = Data()
+    private let limit: Int
+    private var body: Data? = Data()
 
-    init(_ completion: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+    init(_ completion: CheckedContinuation<(Data, HTTPURLResponse), Error>, limit: Int) {
+        self.limit = limit
         self.completion = completion
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let count = page?.count else { return }
-        guard data.count <= FeedbackBuckets.pageLimit - count else {
-            page = nil
+        guard let count = body?.count else { return }
+        guard data.count <= limit - count else {
+            body = nil
             dataTask.cancel()
             return
         }
-        page?.append(data)
+        body?.append(data)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // Refusal takes precedence over the cancellation it triggered.
-        guard let page else { return completion.resume(throwing: FeedbackRefusal.invalid) }
+        guard let body else { return completion.resume(throwing: FeedbackRefusal.invalid) }
         if let error { return completion.resume(throwing: error) }
         guard let http = task.response as? HTTPURLResponse else {
             return completion.resume(throwing: URLError(.badServerResponse))
         }
-        completion.resume(returning: (page, http))
+        completion.resume(returning: (body, http))
     }
 }
 
@@ -119,9 +123,9 @@ public struct FeedbackClient: Sendable {
         self.transport = transport
     }
 
-    private static let getTransport = makeGETTransport(configuration: .ephemeral)
+    public static let defaultTransport: Transport = makeTransport(configuration: .ephemeral)
 
-    static func makeGETTransport(configuration: URLSessionConfiguration) -> Transport {
+    static func makeTransport(configuration: URLSessionConfiguration) -> Transport {
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
@@ -131,7 +135,8 @@ public struct FeedbackClient: Sendable {
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { completion in
                     let task = session.dataTask(with: request)
-                    task.delegate = FeedbackPageDelegate(completion)
+                    let limit = request.httpMethod == "GET" ? FeedbackBuckets.pageLimit : 64 * 1024
+                    task.delegate = FeedbackResponseDelegate(completion, limit: limit)
                     active.withLock { $0 = task }
                     // Cancellation may already have run before the delegate was installed.
                     if Task.isCancelled { task.cancel() } else { task.resume() }
@@ -140,15 +145,6 @@ public struct FeedbackClient: Sendable {
                 active.withLock { $0 }?.cancel()
             }
         }
-    }
-
-    public static let defaultTransport: Transport = { request in
-        if request.httpMethod == "GET" { return try await getTransport(request) }
-        let (data, response) = try await URLSession.shared.data(for: request, delegate: FeedbackRedirectPolicy())
-        guard let http = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
-        return (data, http)
     }
 
     public func challenge() async throws -> String {
@@ -175,17 +171,15 @@ public struct FeedbackClient: Sendable {
     /// Uploads one admitted attachment. Returns `false` when the intake explicitly refuses the file;
     /// throws on transport errors so the caller treats the send as unconfirmed or drops cleanly.
     public func upload(_ fileData: Data, reportId: String, index: Int, token: String) async throws -> Bool {
+        guard index >= 0, reportId.wholeMatch(of: /[A-Za-z0-9_-]{1,128}/) != nil else {
+            throw FeedbackRefusal.invalid
+        }
+        let (_, response) = try await sendRequest(
+            "PUT", endpoint.attachmentPath(reportId: reportId, index: index), body: fileData,
+            headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/octet-stream"]
+        )
         do {
-            _ = try await sendRequest(
-                "PUT",
-                endpoint.attachmentPath(reportId: reportId, index: index),
-                body: fileData,
-                headers: [
-                    "Authorization": "Bearer \(token)",
-                    "Content-Type": "application/octet-stream",
-                ],
-                expecting: 200
-            )
+            try checkStatus(response, expecting: 200)
             return true
         } catch is FeedbackRefusal {
             return false
@@ -286,17 +280,30 @@ public struct FeedbackClient: Sendable {
         headers: [String: String] = [:],
         expecting expectedStatus: Int
     ) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: endpoint.url(forPath: path))
+        let result = try await sendRequest(method, path, body: body, headers: headers)
+        try checkStatus(result.1, expecting: expectedStatus)
+        return result
+    }
+
+    private func sendRequest(
+        _ method: String, _ path: String, body: Data, headers: [String: String]
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard endpoint.isValid else { throw FeedbackRefusal.invalid }
+        var request = URLRequest(url: endpoint.url(forPath: path), cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        request.httpShouldHandleCookies = false
         request.httpMethod = method
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        let (data, response) = try await transport(request)
+        return try await transport(request)
+    }
+
+    private func checkStatus(_ response: HTTPURLResponse, expecting expectedStatus: Int) throws {
         switch response.statusCode {
         case expectedStatus:
-            return (data, response)
+            return
         case 400, 410:
             throw FeedbackRefusal.invalid
         case 401:

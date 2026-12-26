@@ -10,13 +10,33 @@ public protocol FeedbackReceiptStore: Sendable {
     func remove(_ key: String) throws
 }
 
-public struct KeychainFeedbackReceiptStore: FeedbackReceiptStore {
-    public init() {}
+// App Attest must also be able to replace a key. Receipt insertion stays write-once.
+protocol FeedbackKeychainItems: FeedbackReceiptStore {
+    func write(_ data: Data, for key: String, replacing: Bool) throws
+}
+
+public struct KeychainFeedbackReceiptStore: FeedbackKeychainItems {
+    private let service: String
+    private let useDataProtection: Bool
+
+    public init() {
+        // Preserve access to existing macOS receipts in the legacy keychain.
+        self.init(service: "FeedbackIntakeClient.receipt.v1", useDataProtection: false)
+    }
+
+    init(service: String, useDataProtection: Bool) {
+        self.service = service
+        self.useDataProtection = useDataProtection
+    }
 
     private func query(_ key: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "FeedbackIntakeClient.receipt.v1",
-         kSecAttrAccount as String: key]
+        var attributes = [kSecClass as String: kSecClassGenericPassword,
+                          kSecAttrService as String: service,
+                          kSecAttrAccount as String: key] as [String: Any]
+        if useDataProtection {
+            attributes[kSecUseDataProtectionKeychain as String] = true
+        }
+        return attributes
     }
 
     public func read(_ key: String) throws -> Data? {
@@ -30,11 +50,23 @@ public struct KeychainFeedbackReceiptStore: FeedbackReceiptStore {
     }
 
     public func insertIfAbsent(_ data: Data, for key: String) throws {
+        try write(data, for: key, replacing: false)
+    }
+
+    func write(_ data: Data, for key: String, replacing: Bool) throws {
         var attributes = query(key)
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         attributes[kSecValueData as String] = data
         let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess || status == errSecDuplicateItem else { throw FeedbackRefusal.unavailable }
+        if status == errSecDuplicateItem {
+            guard replacing else { return }
+            let update = [kSecValueData as String: data]
+            guard SecItemUpdate(query(key) as CFDictionary, update as CFDictionary) == errSecSuccess else {
+                throw FeedbackRefusal.unavailable
+            }
+        } else if status != errSecSuccess {
+            throw FeedbackRefusal.unavailable
+        }
     }
 
     public func remove(_ key: String) throws {
