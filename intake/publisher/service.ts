@@ -25,10 +25,11 @@ export function coalesce(task: () => Promise<void>) {
 }
 
 const same = (a: string, b: string) =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const mac = (secret: string, body: string | Buffer) =>
   createHmac("sha256", secret).update(body).digest("hex");
 
+export const triggerPaths = { github: "/v1/triggers/github", kanvil: "/v1/triggers/kanvil" };
 export type Secrets = { github: string; kanvil: string };
 type Headers = Record<string, string | string[] | undefined>;
 const header = (h: Headers, name: string) => {
@@ -46,12 +47,12 @@ export function authorize(
   secrets: Secrets,
   now = Date.now(),
 ): "run" | "ignore" | "deny" {
-  if (path === "/v1/triggers/github") {
+  if (path === triggerPaths.github) {
     if (!same(header(headers, "x-hub-signature-256"), "sha256=" + mac(secrets.github, body)))
       return "deny";
     return header(headers, "x-github-event") === "ping" ? "ignore" : "run";
   }
-  if (path === "/v1/triggers/kanvil") {
+  if (path === triggerPaths.kanvil) {
     const timestamp = header(headers, "kanvil-timestamp");
     if (!/^\d{1,12}$/u.test(timestamp) || Math.abs(now / 1000 - Number(timestamp)) > 300)
       return "deny";

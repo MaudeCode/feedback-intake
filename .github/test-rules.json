@@ -32,10 +32,10 @@
       "message": "test-audit vacuous: assert the captured diagnostics before restoring a redaction spy"
     },
     "testflight-scenario-size": {
-      "paths": ["bridge/tests/testflight-bridge.test.ts"],
+      "paths": ["bridge/tests/testflight-bridge.test.ts", "intake/tests/testflight.test.ts"],
       "multiline": true,
-      "patterns": ["^( *)it\\([^\\n]*=> \\{\\n(?:(?!\\1\\}\\);)[^\\n]*\\n){200}"],
-      "message": "test-audit oversized: split independent delivery scenarios over the shared server fixture"
+      "patterns": ["^( *)it\\([^\\n]*=> \\{\\n(?:(?!\\1\\}\\);)[^\\n]*\\n){100}"],
+      "message": "test-audit oversized: split independent delivery scenarios over the shared TestFlight fixture"
     },
     "random-hpke-point": {
       "paths": ["swift/Tests/"],
