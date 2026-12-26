@@ -162,7 +162,12 @@ export function createRelay(options: {
         }
     });
   }
-  sweep();
+  try {
+    sweep();
+  } catch (error) {
+    store.close();
+    throw error;
+  }
   const server = createServer(
     { requestTimeout: 10000, maxHeaderSize: 4096 },
     (request, response) => {

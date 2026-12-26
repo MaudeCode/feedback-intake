@@ -1,3 +1,4 @@
+import { request } from "node:http";
 import { once } from "node:events";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -25,6 +26,12 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
+function signature(generation: number, app: string, secret: Buffer, prefixes: string[]) {
+  return createHmac("sha256", secret)
+    .update(["v2", app, generation, ...prefixes].join("\n"))
+    .digest("hex");
+}
+
 async function fixture(enabled = true) {
   const directory = mkdtempSync(join(tmpdir(), "wake-"));
   const path = join(directory, "state");
@@ -48,8 +55,8 @@ async function fixture(enabled = true) {
     },
     { id: "two", signalKey: Buffer.alloc(32, 3), routes: [route("example.two", "production")] },
   ];
-  function open() {
-    return createRelay({ apps, key, path, enabled, now: () => now });
+  function open(storageKey = key, configured = apps) {
+    return createRelay({ apps: configured, key: storageKey, path, enabled, now: () => now });
   }
   let relay = open();
   async function listen() {
@@ -57,7 +64,11 @@ async function fixture(enabled = true) {
     await once(relay.server, "listening");
   }
   async function close() {
-    await new Promise<void>((resolve) => relay.server.close(() => resolve()));
+    if (!relay.server.listening) return;
+    await new Promise<void>((resolve) => {
+      relay.server.close(() => resolve());
+      relay.server.closeAllConnections();
+    });
   }
   cleanup.push(async () => {
     await close();
@@ -75,17 +86,12 @@ async function fixture(enabled = true) {
     return response.status;
   }
   const signal = (generation: number, app = "one", secret = signalKey, prefixes = [""]) =>
-    post(
-      "signal",
-      { app, generation, prefixes },
-      createHmac("sha256", secret)
-        .update(["v2", app, generation, ...prefixes].join("\n"))
-        .digest("hex"),
-    );
+    post("signal", { app, generation, prefixes }, signature(generation, app, secret, prefixes));
   const bucketSignal = (generation: number, prefixes: string[]) =>
     signal(generation, "one", signalKey, prefixes);
   return {
     bucketSignal,
+    apps,
     secondWriter() {
       const second = open();
       second.server.close();
@@ -96,11 +102,16 @@ async function fixture(enabled = true) {
     results,
     path,
     url,
-    async restart(next = enabled, between?: (path: string) => void) {
+    async restart(
+      next = enabled,
+      between?: (path: string) => void,
+      configured = apps,
+      storageKey = key,
+    ) {
       await close();
       between?.(path);
       enabled = next;
-      relay = open();
+      relay = open(storageKey, configured);
       await listen();
     },
     async tick(minutes = 0) {
@@ -183,6 +194,10 @@ test.each([
   { ...registration, app: "two" },
   { ...registration, environment: "prod" },
   { ...registration, token: "abc" },
+  { ...registration, prefixes: Array.from({ length: 17 }, (_, i) => i.toString(2)) },
+  { ...registration, prefixes: ["1", "1"] },
+  { ...registration, prefixes: ["0".repeat(25)] },
+  { ...registration, prefixes: ["012"] },
   { ...registration, report: "private" },
   { ...registration, alert: "hello" },
 ])("refuses an invalid registration %# without adding it", async (body) => {
@@ -375,4 +390,176 @@ test("drops subscriptions stored without prefixes once, on the first start of ve
   expect(f.deliveries.map((item) => item.split("/")[2]).sort()).toEqual(
     [token, replacement].sort(),
   );
+});
+
+test("a wrong storage key fails closed and leaves the subscription available to its owner", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  await expect(f.restart(true, undefined, f.apps, Buffer.alloc(32, 9))).rejects.toThrow(
+    "storage unavailable",
+  );
+  await f.restart();
+  expect(await f.post("refresh", registration)).toBe(204);
+});
+
+test.each([false, true])(
+  "a wrong key cannot purge a removed app (watermark present: %s)",
+  async (watermark) => {
+    const f = await fixture();
+    expect(await f.post("register", registration)).toBe(204);
+    if (watermark) expect(await f.signal(1)).toBe(202);
+    await expect(
+      f.restart(true, undefined, f.apps.slice(1), Buffer.alloc(32, 9)),
+    ).rejects.toThrow();
+    await f.restart();
+    expect(await f.post("refresh", registration)).toBe(204);
+  },
+);
+
+test.each(["app", "environment"])(
+  "startup purges only subscriptions for the removed %s",
+  async (removal) => {
+    const f = await fixture();
+    const retained = { ...registration, app: "two", environment: "production" };
+    expect(await f.post("register", registration)).toBe(204);
+    expect(await f.post("register", retained)).toBe(204);
+    const reduced =
+      removal === "app"
+        ? f.apps.slice(1)
+        : f.apps.map((app) => ({
+            ...app,
+            routes: app.routes.filter((r) => r.environment !== "sandbox"),
+          }));
+    await f.restart(true, undefined, reduced);
+    // Restore the route so a refusal proves deletion, not just an unavailable route.
+    await f.restart();
+    expect(await f.post("refresh", registration)).toBe(403);
+    expect(await f.post("refresh", retained)).toBe(204);
+  },
+);
+
+const auth = { authorization: "Bearer " + owner, "content-type": "application/json" };
+test.each([
+  ["non-POST", 404, "register", { method: "GET" }],
+  ["unknown path", 404, "unknown", {}],
+  ["missing bearer", 401, "register", { headers: { "content-type": "application/json" } }],
+  ["malformed bearer", 401, "register", { headers: { ...auth, authorization: "Bearer xyz" } }],
+  ["wrong content type", 415, "register", { headers: { ...auth, "content-type": "text/plain" } }],
+  ["malformed JSON", 400, "register", { body: "{" }],
+] as const)("rejects %s before mutation", async (_, status, path, init) => {
+  const f = await fixture();
+  const r = await fetch(f.url() + "/v1/" + path, {
+    method: "POST",
+    headers: auth,
+    body: "method" in init ? undefined : JSON.stringify(registration),
+    ...init,
+  });
+  expect([r.status, await r.text()]).toEqual([status, ""]);
+  expect(await f.post("register", registration, other)).toBe(204);
+});
+
+test.each([
+  ["register", 2048],
+  ["signal", 16384],
+] as const)("%s requires an explicit length through %i bytes", async (action, limit) => {
+  const f = await fixture();
+  const url = f.url() + "/v1/" + action;
+  const signal = action === "signal";
+  const headers = signal
+    ? { ...auth, authorization: "Bearer " + signature(1, "one", signalKey, [""]) }
+    : auth;
+  const body = JSON.stringify(
+    signal ? { app: "one", generation: 1, prefixes: [""] } : registration,
+  );
+  const chunked = request(url, {
+    method: "POST",
+    headers: { ...headers, "transfer-encoding": "chunked" },
+  });
+  try {
+    const done = once(chunked, "response");
+    chunked.end(body);
+    const [response] = await done;
+    response.resume();
+    expect(response.statusCode).toBe(413);
+  } finally {
+    chunked.destroy();
+  }
+  const send = async (size: number) => {
+    const r = await fetch(url, { method: "POST", headers, body: body.padEnd(size) });
+    expect(await r.text()).toBe("");
+    return r.status;
+  };
+  expect(await send(limit + 1)).toBe(413);
+  expect(await send(limit)).toBe(signal ? 202 : 204);
+});
+
+test("health turns unavailable after a failed SQLite write", async () => {
+  const f = await fixture();
+  await f.restart(true, (path) => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "CREATE TRIGGER reject_insert BEFORE INSERT ON subs BEGIN SELECT RAISE(FAIL, 'write failed'); END",
+      );
+    } finally {
+      db.close();
+    }
+  });
+  const health = async () => {
+    const r = await fetch(f.url() + "/healthz");
+    return [r.status, await r.text()];
+  };
+  expect(await health()).toEqual([200, "ok"]);
+  expect(await f.post("register", registration)).toBe(503);
+  expect(await health()).toEqual([503, ""]);
+});
+
+test("rotation cannot claim another owner or use the old device token as a capability", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  expect(await f.post("register", { ...registration, token: replacement }, other)).toBe(204);
+  const refresh = { ...follow, token: "ef".repeat(32) };
+  expect(await f.post("refresh", { ...refresh, nextCapability: other })).toBe(403);
+  expect(await f.post("refresh", { ...refresh, nextCapability: token })).toBe(400);
+  expect(await f.post("unsubscribe", scope, other)).toBe(204);
+  expect(await f.post("refresh", { ...refresh, nextCapability: other })).toBe(204);
+});
+
+test("refuses more than 512 signed buckets without consuming the generation", async () => {
+  const f = await fixture();
+  const prefixes = Array.from({ length: 513 }, (_, i) => i.toString(2).padStart(10, "0"));
+  expect(await f.bucketSignal(1, prefixes)).toBe(400);
+  expect(await f.bucketSignal(1, prefixes.slice(1))).toBe(202);
+});
+
+test("a thrown route error schedules one retry", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  f.results.push(async () => {
+    throw new Error("offline");
+  });
+  expect(await f.signal(1)).toBe(202);
+  await f.tick();
+  await f.tick(15);
+  expect(f.deliveries).toHaveLength(2);
+  expect(await (await fetch(f.url() + "/metrics")).json()).toMatchObject({ retry: 1, sent: 1 });
+});
+
+test("a nested tick leaves newly queued work for the next drain", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  expect(await f.signal(1)).toBe(202);
+  const status: number[] = [];
+  f.results.push(async () => {
+    status.push(await f.post("register", { ...registration, token: replacement }, other));
+    status.push(await f.signal(2));
+    await f.tick();
+    return "sent";
+  });
+  await f.tick();
+  expect(status).toEqual([204, 202]);
+  expect(f.deliveries).toHaveLength(1);
+  await f.tick();
+  expect(f.deliveries).toHaveLength(2);
+  expect(f.deliveries[1]).toContain(replacement);
 });

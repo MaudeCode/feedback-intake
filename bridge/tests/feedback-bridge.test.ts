@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import sharp from "sharp";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { readConfig, serveHealth, watch } from "../bridge.ts";
-import { mediaStubs, sanitizerToken, startSanitizer } from "./sanitizerProcess.ts";
+import { deliverSource, readConfig, serveHealth, watch } from "../bridge.ts";
+import { localOrigin, readJson, server } from "./httpServer.ts";
+import { sanitizerToken, useSanitizer } from "./sanitizerProcess.ts";
 
 const bridge = fileURLToPath(new URL("../bridge.ts", import.meta.url));
 const operatorToken = "synthetic-operator-secret";
@@ -17,56 +17,7 @@ const operatorTokenTwo = "synthetic-operator-secret-two";
 const intakeKey = "synthetic-intake-secret";
 const intakeKeyTwo = "synthetic-intake-secret-two";
 const deliveryzToken = "synthetic-deliveryz-secret";
-const cleanups: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  await Promise.all(cleanups.splice(0).map((close) => close()));
-});
-
-async function server(
-  handler: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
-) {
-  const http = createServer((request, response) => {
-    void handler(request, response).catch(() => {
-      response.writeHead(500).end();
-    });
-  });
-  await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
-  return localOrigin(http);
-}
-
-function localOrigin(http: Server) {
-  cleanups.push(
-    () =>
-      new Promise<void>((resolve, reject) =>
-        http.close((error) => (error ? reject(error) : resolve())),
-      ),
-  );
-  const address = http.address();
-  if (!address || typeof address === "string") throw new Error("Expected a TCP address");
-  return `http://127.0.0.1:${address.port}`;
-}
-
-async function body(request: IncomingMessage) {
-  let text = "";
-  for await (const chunk of request) text += chunk;
-  return JSON.parse(text);
-}
-
-let stubs: Awaited<ReturnType<typeof mediaStubs>>;
-let sanitizer: Awaited<ReturnType<typeof startSanitizer>>;
-
-beforeAll(async () => {
-  stubs = await mediaStubs();
-  sanitizer = await startSanitizer(stubs.path);
-});
-afterAll(async () => {
-  await sanitizer?.stop();
-  await stubs?.remove();
-});
-beforeEach(async () => {
-  await stubs.reset();
-});
+const sanitizer = useSanitizer();
 
 const image = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#c33" } });
@@ -100,7 +51,10 @@ function report(kind: "bug" | "feature" | "other" = "bug", platform: "web" | "io
 
 async function runBridge(env: Record<string, string>) {
   const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [bridge], { env, timeout: 10_000 });
+    const child = spawn(process.execPath, [bridge], { env });
+    onTestFinished(() => {
+      if (child.exitCode === null) child.kill();
+    });
     let output = "";
     child.stdout.on("data", (chunk) => {
       output += chunk;
@@ -218,7 +172,7 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       reports.some((item) => item.reportId === ackMatch?.[1]),
     )?.[0];
     if (request.method === "POST" && ackMatch && ackSource) {
-      const input = (await body(request)) as { ticketKey: string };
+      const input = (await readJson(request)) as { ticketKey: string };
       acked.push({ source: ackSource, reportId: ackMatch[1]!, ...input });
       response
         .writeHead(200, { "content-type": "application/json" })
@@ -242,7 +196,7 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       request.method === "POST" &&
       url.pathname === `/v1/feedback/${talariaReport.reportId}/ack`
     ) {
-      const input = (await body(request)) as { ticketKey: string };
+      const input = (await readJson(request)) as { ticketKey: string };
       acked.push({
         source: "talaria",
         reportId: talariaReport.reportId,
@@ -264,7 +218,7 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
       expect(request.headers.authorization).toBe(
         `Bearer ${project === "talaria-inbox" ? intakeKeyTwo : intakeKey}`,
       );
-      const input = (await body(request)) as Record<string, unknown>;
+      const input = (await readJson(request)) as Record<string, unknown>;
       const list = createdByProject.get(project) ?? [];
       list.push(input);
       createdByProject.set(project, list);
@@ -283,7 +237,11 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
         response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify([]));
         return;
       }
-      const input = (await body(request)) as { name: string; contentType: string; data: string };
+      const input = (await readJson(request)) as {
+        name: string;
+        contentType: string;
+        data: string;
+      };
       uploads.push({
         project,
         name: input.name,
@@ -385,48 +343,40 @@ it("delivers reports across multiple configured sources to separate Kanvil proje
 it("validates single-source and multi-source configuration strictly without leaking values", () => {
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
-    expect(readConfig({})).toBe(2);
-    expect(
-      readConfig({
-        KANVIL_URL: "http://kanvil.local",
-        SANITIZER_URL: "http://sanitizer.local",
-        SANITIZER_TOKEN: sanitizerToken,
+    const source = {
+      name: "xenon",
+      relayUrl: "https://intake.example",
+      operatorToken,
+      kanvilProjectId: "p1",
+      kanvilIntakeKey: intakeKey,
+    };
+    const base = {
+      KANVIL_URL: "http://kanvil.local",
+      SANITIZER_URL: "http://sanitizer.local",
+      SANITIZER_TOKEN: sanitizerToken,
+    };
+    const reject = (env: NodeJS.ProcessEnv, reason: string) => {
+      err.mockClear();
+      expect(readConfig(env)).toBe(2);
+      expect(err.mock.calls).toEqual([["Feedback bridge: " + reason]]);
+      for (const secret of [operatorToken, intakeKey, intakeKeyTwo, sanitizerToken])
+        expect(JSON.stringify(err.mock.calls)).not.toContain(secret);
+    };
+    reject({}, "missing KANVIL_URL");
+    reject(
+      {
+        ...base,
         BRIDGE_SOURCES: JSON.stringify([
-          {
-            name: "dup",
-            relayUrl: "https://intake.example",
-            operatorToken,
-            kanvilProjectId: "p1",
-            kanvilIntakeKey: intakeKey,
-          },
-          {
-            name: "dup",
-            relayUrl: "https://intake.example",
-            operatorToken,
-            kanvilProjectId: "p2",
-            kanvilIntakeKey: intakeKeyTwo,
-          },
+          source,
+          { ...source, kanvilProjectId: "p2", kanvilIntakeKey: intakeKeyTwo },
         ]),
-      }),
-    ).toBe(2);
-    expect(
-      readConfig({
-        KANVIL_URL: "http://kanvil.local",
-        SANITIZER_URL: "http://sanitizer.local",
-        SANITIZER_TOKEN: sanitizerToken,
-        HEALTH_PORT: "8080",
-        BRIDGE_SOURCES: JSON.stringify([
-          {
-            name: "xenon",
-            relayUrl: "https://intake.example",
-            appId: "xenon",
-            operatorToken,
-            kanvilProjectId: "p1",
-            kanvilIntakeKey: intakeKey,
-          },
-        ]),
-      }),
-    ).toBe(2);
+      },
+      "invalid BRIDGE_SOURCES[1].name",
+    );
+    reject(
+      { ...base, HEALTH_PORT: "8080", BRIDGE_SOURCES: JSON.stringify([source]) },
+      "missing DELIVERYZ_TOKEN",
+    );
     const valid = readConfig({
       KANVIL_URL: "http://kanvil.local/",
       SANITIZER_URL: "http://sanitizer.local/",
@@ -477,6 +427,86 @@ describe("watch and multi-source /deliveryz", () => {
     await vi.advanceTimersByTimeAsync(0);
     stop.abort();
     expect(await exit).toBe(0);
+  });
+
+  it("retries idle queues every 120 seconds and stops on subscription failure", async () => {
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    const run = vi.fn(async () => {});
+    const unsubscribe = vi.fn();
+    let fail!: () => void;
+    const exit = watch(
+      (_, onError) => {
+        fail = onError;
+        return unsubscribe;
+      },
+      run,
+      stop.signal,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(119999);
+      expect(run).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledTimes(1);
+      fail();
+      expect(await exit).toBe(1);
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop.abort();
+    }
+  });
+
+  it("reflects current readiness on /healthz", async () => {
+    let ready = false;
+    const origin = localOrigin(await serveHealth(0, () => ready));
+    const health = async () => {
+      const r = await fetch(origin + "/healthz");
+      return [r.status, await r.text()];
+    };
+    expect(await health()).toEqual([503, "unavailable"]);
+    ready = true;
+    expect(await health()).toEqual([200, "ok"]);
+  });
+
+  it("rechecks /deliveryz at five seconds and reports unreadable queues", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    let reads = 0;
+    const relayUrl = await server(async (_, res) => {
+      if (++reads === 1)
+        res.end(
+          JSON.stringify({
+            oldestPendingCreatedAt: null,
+            lastSuccessfulDeliveryAt: null,
+            failureStage: null,
+          }),
+        );
+      else res.writeHead(502).end();
+    });
+    const origin = localOrigin(
+      await serveHealth(0, () => true, {
+        multiSource: false,
+        token: deliveryzToken,
+        sources: [{ source: { name: "one", relayUrl, operatorToken }, failureStage: null }],
+      }),
+    );
+    const status = async () => {
+      const r = await fetch(origin + "/deliveryz", {
+        headers: { authorization: "Bearer " + deliveryzToken },
+      });
+      return { code: r.status, body: await r.json() };
+    };
+    const initial = await status();
+    expect(initial).toMatchObject({ code: 200, body: { status: "idle" } });
+    vi.advanceTimersByTime(4999);
+    expect(await status()).toEqual(initial);
+    expect(reads).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(await status()).toMatchObject({
+      code: 503,
+      body: { status: "degraded", failureStage: "queue_read" },
+    });
+    expect(reads).toBe(2);
   });
 
   it("reports per-source and aggregate /deliveryz health in multi-source mode", async () => {
@@ -532,4 +562,60 @@ describe("watch and multi-source /deliveryz", () => {
     expect(payload.sources.xenon?.status).toBe("idle");
     expect(payload.sources.talaria?.status).toBe("degraded");
   });
+});
+
+it("delivers ordinary reports with a reason for each dropped attachment", async () => {
+  const item = report();
+  const clip = Buffer.from("LONG synthetic clip");
+  const file = {
+    contentType: "video/mp4",
+    bytes: clip.length,
+    sha256: createHash("sha256").update(clip).digest("hex"),
+  };
+  item.attachments = [
+    { ...file, index: 0, status: "missing" },
+    { ...file, index: 1, status: "refused", reason: "quota" },
+    { ...file, index: 2, status: "stored", sha256: "0".repeat(64) },
+    { ...file, index: 3, status: "stored" },
+  ];
+  const base = "/v1/feedback/" + item.reportId;
+  const acked: unknown[] = [];
+  let description: unknown;
+  const url = await server(async (req, res) => {
+    const path = new URL(req.url!, "http://fixture").pathname;
+    if (path === "/v1/feedback/pending") res.end(JSON.stringify({ reports: [item] }));
+    else if (path === base + "/attachments/2" || path === base + "/attachments/3") res.end(clip);
+    else if (path === "/api/v1/projects/inbox/tickets") {
+      description = (await readJson(req)).description;
+      res.end(JSON.stringify({ id: "ticket", key: "IN-1" }));
+    } else if (path === base + "/ack") {
+      acked.push(await readJson(req));
+      res.end(JSON.stringify({ status: "delivered" }));
+    } else res.writeHead(404).end();
+  });
+  expect(
+    await deliverSource(
+      { kanvilUrl: url, sanitizerUrl: sanitizer.url, sanitizerToken },
+      {
+        name: "one",
+        relayUrl: url,
+        operatorToken,
+        kanvilProjectId: "inbox",
+        kanvilIntakeKey: intakeKey,
+      },
+    ),
+  ).toBe(0);
+  expect(acked).toEqual([{ ticketKey: "IN-1" }]);
+  expect(description).toContain(
+    [
+      "## Attachments",
+      "",
+      "| Index | Result |",
+      "| --- | --- |",
+      "| 0 | dropped: missing |",
+      "| 1 | dropped: refused (quota) |",
+      "| 2 | dropped: failed validation |",
+      "| 3 | dropped: too long |",
+    ].join("\n"),
+  );
 });

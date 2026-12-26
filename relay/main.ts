@@ -7,31 +7,38 @@ function fail(): never {
   console.error("Relay unavailable. Check configuration, storage and listener.");
   process.exit(2);
 }
-process.on("uncaughtException", fail);
-process.on("unhandledRejection", fail);
-process.umask(0o077);
 
-async function main() {
-  const { WAKE_ENABLED, WAKE_CONFIG_FILE, WAKE_KEY_FILE, WAKE_DATABASE } = process.env;
+export function readStartup(env: NodeJS.ProcessEnv) {
+  const { WAKE_ENABLED, WAKE_CONFIG_FILE, WAKE_KEY_FILE, WAKE_DATABASE } = env;
   if (
     !WAKE_CONFIG_FILE ||
     !WAKE_KEY_FILE ||
     !WAKE_DATABASE?.startsWith("/") ||
     !["true", "false"].includes(WAKE_ENABLED ?? "")
   )
-    fail();
+    throw new Error("invalid relay environment");
   const key = readFileSync(WAKE_KEY_FILE, "utf8").trim();
-  if (!/^[a-f0-9]{64}$/.test(key)) fail();
-  const { apps } = configure(readFileSync(WAKE_CONFIG_FILE, "utf8"));
-  if (apps.some((app) => app.signalKey.toString("hex") === key)) fail();
-  const relay = createRelay({
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("invalid storage key");
+  const { apps, clients } = configure(readFileSync(WAKE_CONFIG_FILE, "utf8"));
+  if (apps.some((app) => app.signalKey.toString("hex") === key))
+    throw new Error("storage key reused");
+  return {
+    clients,
     apps,
     key: Buffer.from(key, "hex"),
     path: WAKE_DATABASE,
     enabled: WAKE_ENABLED === "true",
-    now: Date.now,
-  });
+  };
+}
+
+async function main() {
+  const relay = createRelay({ ...readStartup(process.env), now: Date.now });
   relay.server.listen(8080, "0.0.0.0");
   for await (const _ of setInterval(10000)) await relay.tick();
 }
-void main().catch(fail);
+if (import.meta.main) {
+  process.on("uncaughtException", fail);
+  process.on("unhandledRejection", fail);
+  process.umask(0o077);
+  void main().catch(fail);
+}
