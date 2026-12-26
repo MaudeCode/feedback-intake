@@ -13,6 +13,8 @@ import sharp from "sharp";
 import { type DropReason, digestHeader, maxOutputBytes, type OutputType } from "./attachments.ts";
 import { bearerVerifier } from "./bearer.ts";
 
+sharp.cache(false);
+
 const maxVideoSeconds = 120.5;
 // Covers 48-50 MP phone sensors with headroom.
 const maxInputPixels = 100_000_000;
@@ -62,10 +64,12 @@ const demuxers: Record<string, string> = {
 async function sanitizeImage(input: Buffer, contentType: string): Promise<Sanitized> {
   const options = { limitInputPixels: maxInputPixels, failOn: "error" } as const;
   let pixels: number;
+  let needsResize: boolean;
   try {
     const { width, height, format } = await sharp(input, { limitInputPixels: false }).metadata();
     if (format !== imageFormats[contentType]) throw new Error();
     pixels = width * height;
+    needsResize = width > 2560 || height > 2560;
   } catch {
     throw new Dropped("failed validation");
   }
@@ -73,9 +77,8 @@ async function sanitizeImage(input: Buffer, contentType: string): Promise<Saniti
   const png = contentType === "image/png";
   let data: Buffer;
   try {
-    const pipeline = sharp(input, options)
-      .rotate()
-      .resize(2560, 2560, { fit: "inside", withoutEnlargement: true });
+    const pipeline = sharp(input, options).rotate();
+    if (needsResize) pipeline.resize(2560, 2560, { fit: "inside", withoutEnlargement: true });
     data = await (png ? pipeline.png() : pipeline.jpeg({ quality: 85 })).toBuffer();
   } catch {
     throw new Dropped("failed validation");
@@ -140,6 +143,8 @@ async function decodeHeic(input: string, output: string): Promise<Buffer> {
         "-1",
         "-pix_fmt",
         "rgb24",
+        "-compression_level",
+        "0",
         output,
       ],
       mediaOptions(60_000, dirname(output)),
@@ -197,6 +202,8 @@ async function sanitizeVideo(
         "0:v:0",
         "-t",
         "121",
+        "-fs",
+        "10500000",
         "-an",
         "-sn",
         "-dn",

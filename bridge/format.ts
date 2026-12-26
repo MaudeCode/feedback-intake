@@ -10,9 +10,15 @@ type QueuedAttachment = {
   reason?: "tier" | "quota" | "disabled";
 };
 
-type Kept = { name: string; contentType: OutputType; data: Buffer };
+export type UploadFile = {
+  name: string;
+  contentType: OutputType | "application/json" | "text/plain";
+  bytes: number;
+  sha256: string;
+  data: Buffer;
+};
 export type Outcome =
-  | { index: number; kept: Kept }
+  | { index: number; kept: UploadFile }
   | { index: number; dropped: string; source: "transfer" | "sanitizer" };
 
 export type TestFlightMetadata = {
@@ -77,7 +83,7 @@ function attachmentRows(outcomes: Outcome[]): string[] {
       (outcome) =>
         `| ${outcome.index} | ${
           "kept" in outcome
-            ? `${outcome.kept.name}, ${outcome.kept.contentType}, ${outcome.kept.data.length} bytes`
+            ? `${outcome.kept.name}, ${outcome.kept.contentType}, ${outcome.kept.bytes} bytes`
             : `dropped: ${outcome.dropped}`
         } |`,
     ),
