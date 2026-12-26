@@ -4,6 +4,7 @@
       "prePush": [
         "pnpm run lint",
         "pnpm run format:check",
+        "pnpm run test:rules",
         "pnpm --filter @maudecode/feedback-bridge typecheck"
       ]
     },
@@ -11,6 +12,7 @@
       "prePush": [
         "pnpm run lint",
         "pnpm run format:check",
+        "pnpm run test:rules",
         "pnpm --filter @maudecode/feedback-relay typecheck"
       ]
     },
@@ -18,26 +20,28 @@
       "prePush": [
         "pnpm run lint",
         "pnpm run format:check",
+        "pnpm run test:rules",
         "pnpm --filter @maudecode/feedback-intake typecheck"
       ]
     },
     "swift": {
-      "prePush": []
+      "prePush": ["pnpm run test:rules"]
     },
     "tooling": {
       "prePush": [
         "pnpm run lint",
-        "pnpm run format:check"
+        "pnpm run format:check",
+        "pnpm run test:rules"
       ]
     }
   },
   "rules": [
     { "paths": ["**/*.md", "docs/**"], "suites": [] },
-    { "paths": ["tools/build-image.sh"], "suites": ["bridge", "relay"] },
-    { "paths": ["relay/**"], "suites": ["relay"] },
+    { "paths": ["tools/build-image.sh", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
+    { "paths": ["relay/**", "relay/.dockerignore"], "suites": ["relay"] },
     { "paths": ["bridge/**"], "suites": ["bridge"] },
     { "paths": ["intake/publisher/**", "intake/convex/lib/updates.ts"], "suites": ["bridge", "intake"] },
-    { "paths": ["intake/tests/feed-v1.json"], "suites": ["intake", "swift"] },
+    { "paths": ["intake/tests/feed-v1.json", "intake/tests/update-v1.json"], "suites": ["intake", "swift"] },
     { "paths": ["intake/**"], "suites": ["intake"] },
     { "paths": ["Package.swift", "swift/**"], "suites": ["swift"] },
     {
@@ -54,6 +58,6 @@
       ],
       "suites": "*"
     },
-    { "paths": [".github/**", ".githooks/**", ".gitignore"], "suites": ["tooling"] }
+    { "paths": [".github/**", ".githooks/**", ".gitignore", ".oxfmtignore"], "suites": ["tooling"] }
   ]
 }

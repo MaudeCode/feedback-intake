@@ -1,8 +1,8 @@
 {
   "extends": "@maudecode/ci/rules/test-rules.base.json",
   "root": "..",
-  "roots": ["bridge/tests", "relay/tests", "intake/tests", "swift/Tests"],
-  "filePattern": "\\.(?:test\\.ts|swift)$",
-  "excludeFilePattern": "/node_modules/",
+  "roots": ["bridge/tests", "relay/tests", "intake", "swift/Tests"],
+  "filePattern": "^(?:[^/]+/tests/.*\\.ts|intake/vitest\\.config\\.ts|swift/Tests/.*\\.swift)$",
+  "excludeFilePattern": "/node_modules/|/vite\\.d\\.ts$",
   "baseline": ".github/test-rules-baseline.json"
 }

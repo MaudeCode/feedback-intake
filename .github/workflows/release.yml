@@ -59,8 +59,10 @@ jobs:
     if: needs.preflight.outputs.verified != 'true'
     permissions:
       contents: read
-      actions: write
+      actions: read
     uses: ./.github/workflows/ci.yml
+    with:
+      sha: ${{ needs.preflight.outputs.sha }}
 
   publish-images:
     strategy:
@@ -88,7 +90,9 @@ jobs:
         run: |
           set -euo pipefail
           "$SERVICE/build-image.sh" "ghcr.io/maudecode/feedback-$SERVICE:$VERSION" "$RUNNER_TEMP/$SERVICE"
-          skopeo copy --dest-creds "$GHCR_USER:$GHCR_TOKEN" \
+          trap 'rm -f "$RUNNER_TEMP/auth.json"' EXIT
+          printf '%s\n' "$GHCR_TOKEN" | skopeo login --username "$GHCR_USER" --password-stdin --authfile "$RUNNER_TEMP/auth.json" ghcr.io
+          skopeo copy --authfile "$RUNNER_TEMP/auth.json" \
             "oci-archive:$RUNNER_TEMP/$SERVICE/$SERVICE.oci.tar" \
             "docker://ghcr.io/maudecode/feedback-$SERVICE:$VERSION"
 
@@ -108,15 +112,15 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
-      - name: Deploy Convex intake when CONVEX_DEPLOY_KEY is configured
+      - name: Deploy Convex intake
         env:
           CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           if [ -z "${CONVEX_DEPLOY_KEY:-}" ]; then
-            echo "Skipping Convex deploy: CONVEX_DEPLOY_KEY is not configured in the intake environment."
-            exit 0
+            echo "::error::CONVEX_DEPLOY_KEY is not configured in the intake environment."
+            exit 1
           fi
           pnpm install --frozen-lockfile
           printf '{"version":"%s"}\n' "$VERSION" > intake/convex/releaseInfo.json
@@ -136,13 +140,17 @@ jobs:
           sha: ${{ needs.preflight.outputs.sha }}
       - env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
           flags=(--verify-tag --generate-notes)
           if [[ "$PRERELEASE" == true ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
 
   thaw:
     needs: [freeze, release]
