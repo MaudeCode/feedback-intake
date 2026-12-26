@@ -54,7 +54,7 @@ async function main(): Promise<number> {
     const client = source.relaySyncUrl ? clients.get(source.relaySyncUrl) : undefined;
     return watch(
       pendingSubscription(client, source, () => subscribed.set(source.name, true)),
-      () => deliverSource(config, source, monitor),
+      () => deliverSource(config, source, monitor, stop.signal),
       stop.signal,
     );
   });

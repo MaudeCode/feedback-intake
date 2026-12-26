@@ -10,6 +10,7 @@ import sharp from "sharp";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { deliverSource, readConfig, serveHealth, watch } from "../bridge.ts";
+import { download, request } from "../deliver.ts";
 import { closeServer } from "../health.ts";
 import { localOrigin, readJson, server } from "./httpServer.ts";
 import { sanitizerToken, useSanitizer } from "./sanitizerProcess.ts";
@@ -728,4 +729,135 @@ it.each(["pending", "ticket"])("withholds acknowledgement for oversized %s JSON"
   oversize = false;
   expect(await deliver()).toBe(0);
   expect(events.at(-1)).toEqual([base + "/ack", { ticketKey: "IN-1" }]);
+});
+
+it("sends only the selected buffer view without copying its bytes", async () => {
+  const original = Buffer.alloc(9, "~payload~");
+  const input = original.subarray(1, -1);
+  const transport = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response());
+  onTestFinished(() => transport.mockRestore());
+  await request("https://sanitizer.invalid", sanitizerToken, input);
+  const body = transport.mock.calls[0][1]?.body as Uint8Array;
+  expect(Buffer.from(body).toString()).toBe("payload");
+  expect(body.buffer).toBe(input.buffer);
+  expect(body.byteOffset).toBe(input.byteOffset);
+});
+
+it("joins the original download chunks in one allocation", async () => {
+  const chunks = [new Uint8Array([1, 2]), new Uint8Array([3])];
+  const response = new Response(
+    new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    }),
+  );
+  const concat = vi.spyOn(Buffer, "concat");
+  onTestFinished(() => concat.mockRestore());
+  expect(await download(response, 3)).toEqual(Buffer.from([1, 2, 3]));
+  const [parts, length] = concat.mock.calls[0];
+  expect(parts[0]).toBe(chunks[0]);
+  expect(parts[1]).toBe(chunks[1]);
+  expect(length).toBe(3);
+});
+
+const config = {
+  kanvilUrl: "https://tickets.invalid",
+  sanitizerUrl: "https://sanitizer.invalid",
+  sanitizerToken,
+};
+const source = {
+  name: "one",
+  relayUrl: "https://relay.invalid",
+  operatorToken,
+  kanvilProjectId: "inbox",
+  kanvilIntakeKey: intakeKey,
+};
+
+it.each([
+  { refusals: 1, firstResult: 0, firstAction: "ack" },
+  { refusals: 4, firstResult: 1, firstAction: "defer" },
+])(
+  "serializes concurrent sources across $refusals busy responses and releases the queue",
+  async ({ refusals, firstResult, firstAction }) => {
+    vi.useFakeTimers();
+    const input = Buffer.from("clip");
+    const items = [report(), report()];
+    for (const item of items) {
+      item.attachments.push({
+        index: 0,
+        contentType: "video/mp4",
+        status: "stored",
+        bytes: input.length,
+        sha256: createHash("sha256").update(input).digest("hex"),
+      });
+    }
+    const events: string[] = [];
+    let busy = false;
+    let attempts = 0;
+    const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const { pathname, searchParams } = new URL(String(url));
+      if (pathname.endsWith("/pending"))
+        return Response.json({ reports: [items[Number(searchParams.get("appId"))]] });
+      if (pathname.endsWith("/attachments/0")) return new Response(input);
+      if (pathname === "/v1/sanitize") {
+        if (busy) {
+          events.push("collision");
+          return new Response(null, { status: 503 });
+        }
+        busy = true;
+        const bytes = await new Response(init?.body).text();
+        busy = false;
+        if (bytes !== "clip") return new Response(null, { status: 400 });
+        if (++attempts <= refusals) return new Response(null, { status: 503 });
+        return Response.json({ dropped: "too long" });
+      }
+      if (pathname.endsWith("/tickets")) return Response.json({ key: "IN-1" });
+      events.push(pathname);
+      return Response.json({});
+    });
+    try {
+      const results = Promise.all(
+        items.map((_, index) =>
+          deliverSource(config, { ...source, name: String(index), appId: String(index) }),
+        ),
+      );
+      await vi.runAllTimersAsync();
+      expect(await results).toEqual([firstResult, 0]);
+      expect(events.sort()).toEqual(
+        items
+          .map(
+            (item, index) => "/v1/feedback/" + item.reportId + "/" + (index ? "ack" : firstAction),
+          )
+          .sort(),
+      );
+      expect(attempts).toBe(firstResult ? 5 : 3);
+    } finally {
+      transport.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("drains a full poll or one-shot page and stops after a partial page", async () => {
+  const pending = Array.from({ length: 51 }, () => report());
+  const acked: string[] = [];
+  let reads = 0;
+  const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const { pathname, searchParams } = new URL(String(url));
+    if (pathname.endsWith("/pending")) {
+      reads++;
+      return Response.json({ reports: pending.splice(0, Number(searchParams.get("limit"))) });
+    }
+    if (pathname.endsWith("/tickets")) return Response.json({ key: "IN-1" });
+    acked.push(pathname);
+    return Response.json({ status: "delivered" });
+  });
+  onTestFinished(() => transport.mockRestore());
+  const expected = pending.map((item) => "/v1/feedback/" + item.reportId + "/ack");
+  expect(await deliverSource(config, source)).toBe(0);
+  expect(acked).toHaveLength(51);
+  expect(acked).toEqual(expected);
+  expect(reads).toBe(2);
 });

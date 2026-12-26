@@ -225,6 +225,9 @@ it("transcodes video with file-only access, bounded duration and isolated proces
   const duration = ffmpeg.indexOf("-t");
   expect(duration).toBeGreaterThan(ffmpeg.indexOf("-i"));
   expect(ffmpeg[duration + 1]).toBe("121");
+  const size = ffmpeg.indexOf("-fs");
+  expect(size).toBeGreaterThan(ffmpeg.indexOf("-i"));
+  expect(ffmpeg[size + 1]).toBe("10500000");
   await expectMediaEnvironment(ffmpeg);
 });
 
@@ -243,6 +246,9 @@ it.each([
   });
   const [args] = await sanitizer.stubs.calls();
   await expectMediaEnvironment(args);
+  const compression = args.indexOf("-compression_level");
+  expect(compression).toBeGreaterThan(args.indexOf("-i"));
+  expect(args[compression + 1]).toBe("0");
   expect(args[args.indexOf("-filter_complex") + 1]).toBe(
     stream + "scale=2560:2560:force_original_aspect_ratio=decrease[out]",
   );

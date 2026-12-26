@@ -14,6 +14,7 @@ import {
   type Outcome,
   sha256Hex,
   type TestFlightMetadata,
+  type UploadFile,
   ticketTitle,
   tierLabel,
 } from "./format.ts";
@@ -28,9 +29,10 @@ export async function request(
   token: string,
   input?: unknown,
   timeout = 30_000,
+  busyRetries = 0,
 ): Promise<Response> {
   const raw = Buffer.isBuffer(input);
-  const response = await fetch(url, {
+  const options: RequestInit = {
     method: input === undefined ? "GET" : "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -38,27 +40,34 @@ export async function request(
         ? {}
         : { "content-type": raw ? "application/octet-stream" : "application/json" }),
     },
-    body: input === undefined ? undefined : raw ? Uint8Array.from(input) : JSON.stringify(input),
+    body:
+      input === undefined
+        ? undefined
+        : raw
+          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+          : JSON.stringify(input),
     redirect: "error",
-    signal: AbortSignal.timeout(timeout),
-  });
-  if (!response.ok) {
+  };
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeout) });
+    if (response.ok) return response;
     await response.body?.cancel();
-    throw new Error("Request failed");
+    if (response.status !== 503 || attempt >= busyRetries) throw new Error("Request failed");
+    const delay = 100 * 2 ** attempt * (1 + Math.random());
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
-  return response;
 }
 
 export async function download(response: Response, limit: number): Promise<Buffer | undefined> {
-  const chunks: Buffer[] = [];
+  const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of response.body ?? []) {
     total += chunk.length;
     // Returning early closes the async iterator, cancelling the response stream.
     if (total > limit) return undefined;
-    chunks.push(Buffer.from(chunk));
+    chunks.push(chunk);
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks, total);
 }
 
 // Allow room for 50 reports (32 KiB each) plus queue metadata. Kanvil returns only ticket or attachment metadata.
@@ -100,6 +109,7 @@ async function sanitized(
     config.sanitizerToken,
     input,
     300_000,
+    3,
   );
   const type = response.headers.get("content-type") ?? "";
   if (type === "application/json") {
@@ -120,15 +130,25 @@ async function sanitized(
     throw new Error();
   }
   const data = await download(response, length);
-  if (data?.length !== length || sha256Hex(data) !== response.headers.get(digestHeader)) {
+  const sha256 = response.headers.get(digestHeader);
+  if (data?.length !== length || !sha256 || sha256Hex(data) !== sha256) {
     throw new Error();
   }
   const kept = type as OutputType;
   return {
     index,
-    kept: { name: `attachment-${index}.${outputExtensions[kept]}`, contentType: kept, data },
+    kept: {
+      name: `attachment-${index}.${outputExtensions[kept]}`,
+      contentType: kept,
+      bytes: length,
+      sha256,
+      data,
+    },
   };
 }
+
+// All sources share the single-slot sanitizer. Resolve the next turn even on failure.
+let sanitizerReady = Promise.resolve();
 
 async function collect(
   config: Pick<Config, "sanitizerUrl" | "sanitizerToken">,
@@ -164,29 +184,33 @@ async function collect(
       continue;
     }
     setStage("sanitization");
-    outcomes.push(await sanitized(config, input, contentType, index));
+    const previous = sanitizerReady;
+    const turn = Promise.withResolvers<void>();
+    sanitizerReady = turn.promise;
+    await previous;
+    try {
+      outcomes.push(await sanitized(config, input, contentType, index));
+    } finally {
+      turn.resolve();
+    }
   }
   return outcomes;
 }
 
+const pageSize = 50;
+
 function pendingUrl(source: Pick<SourceConfig, "relayUrl" | "appId">): string {
-  const params = new URLSearchParams({ limit: "50" });
+  const params = new URLSearchParams({ limit: String(pageSize) });
   if (source.appId) params.set("appId", source.appId);
   return `${source.relayUrl}/v1/feedback/pending?${params.toString()}`;
 }
-
-type UploadFile = {
-  name: string;
-  contentType: OutputType | "application/json" | "text/plain";
-  data: Buffer;
-};
 
 async function verifyKanvilTestFlightDelivery(
   project: string,
   source: SourceConfig,
   ticket: { id: string; key: string; description: string; legacyDescription: () => string },
   tf: TestFlightMetadata,
-  expectedFiles: UploadFile[],
+  expectedFiles: Omit<UploadFile, "data">[],
 ) {
   const ticketUrl = `${project}/tickets/${encodeURIComponent(ticket.id)}`;
   const response = await request(`${ticketUrl}/intake-receipt`, source.kanvilIntakeKey);
@@ -208,14 +232,7 @@ async function verifyKanvilTestFlightDelivery(
   >;
   if (!Array.isArray(stored)) throw new Error("Kanvil attachments read-back invalid");
 
-  const verifiedAttachments: Array<{
-    name: string;
-    contentType: string;
-    bytes: number;
-    sha256: string;
-  }> = [];
   for (const file of expectedFiles) {
-    const sha256 = sha256Hex(file.data);
     const match = stored.find((entry) => entry?.name === file.name);
     if (!match) throw new Error("Kanvil attachment missing on read-back");
     if (typeof match.contentType === "string" && match.contentType !== file.contentType) {
@@ -229,25 +246,19 @@ async function verifyKanvilTestFlightDelivery(
           : typeof match.byteSize === "number"
             ? match.byteSize
             : undefined;
-    if (reportedSize !== undefined && reportedSize !== file.data.length) {
+    if (reportedSize !== undefined && reportedSize !== file.bytes) {
       throw new Error("Kanvil attachment size mismatch");
     }
-    if (typeof match.sha256 === "string" && match.sha256.toLowerCase() !== sha256) {
+    if (typeof match.sha256 === "string" && match.sha256.toLowerCase() !== file.sha256) {
       throw new Error("Kanvil attachment digest mismatch");
     }
-    verifiedAttachments.push({
-      name: file.name,
-      contentType: file.contentType,
-      bytes: file.data.length,
-      sha256,
-    });
   }
 
   return {
     ticketId: ticket.id,
     kanvilProjectId: source.kanvilProjectId,
     verifiedAt: Date.now(),
-    attachments: verifiedAttachments,
+    attachments: expectedFiles,
     crashLogStatus:
       tf.submissionType === "crash"
         ? (tf.crashLogStatus ?? ("absent" as const))
@@ -255,29 +266,53 @@ async function verifyKanvilTestFlightDelivery(
   };
 }
 
-// Delivers one batch of up to 50 eligible reports for one source.
+type DeliveryConfig = Pick<Config, "kanvilUrl" | "sanitizerUrl" | "sanitizerToken">;
+
 export async function deliverSource(
-  config: Pick<Config, "kanvilUrl" | "sanitizerUrl" | "sanitizerToken">,
+  config: DeliveryConfig,
   source: SourceConfig,
   monitor?: SourceMonitor,
+  stop?: AbortSignal,
 ): Promise<number> {
-  let reports: FeedbackReport[];
-  try {
-    const response = await request(pendingUrl(source), source.operatorToken);
-    const pending = (await downloadJson(response, maxPendingBytes)) as {
-      reports?: FeedbackReport[];
-    };
-    if (!Array.isArray(pending.reports) || pending.reports.length > 50) throw new Error();
-    reports = pending.reports;
-  } catch {
-    if (monitor) monitor.failureStage = "queue_read";
-    console.error(`Feedback bridge: delivery failed at queue_read`);
-    return 1;
+  let failed = false;
+  let unrecordedFailure: ReportFailureStage | null = null;
+  while (!stop?.aborted) {
+    let reports: FeedbackReport[];
+    try {
+      const response = await request(pendingUrl(source), source.operatorToken);
+      const pending = (await downloadJson(response, maxPendingBytes)) as {
+        reports?: FeedbackReport[];
+      };
+      if (!Array.isArray(pending.reports) || pending.reports.length > pageSize) throw new Error();
+      reports = pending.reports;
+    } catch {
+      if (monitor) monitor.failureStage = "queue_read";
+      console.error(`Feedback bridge: delivery failed at queue_read`);
+      return 1;
+    }
+    if (monitor?.failureStage === "queue_read") monitor.failureStage = null;
+    const batch = await deliverBatch(config, source, reports, monitor, stop);
+    failed ||= batch.failed;
+    unrecordedFailure ??= batch.unrecordedFailure;
+    // Subscribed sources already receive a signal when the pending IDs change.
+    if (source.relaySyncUrl || reports.length < pageSize || !batch.acknowledged) break;
   }
-  if (monitor?.failureStage === "queue_read") monitor.failureStage = null;
+  if (monitor) monitor.failureStage = unrecordedFailure;
+  return failed ? 1 : 0;
+}
+
+async function deliverBatch(
+  config: DeliveryConfig,
+  source: SourceConfig,
+  reports: FeedbackReport[],
+  monitor?: SourceMonitor,
+  stop?: AbortSignal,
+) {
+  let acknowledged = false;
   let failed = false;
   let unrecordedFailure: ReportFailureStage | null = null;
   for (const report of reports) {
+    if (stop?.aborted) break;
     let stage: ReportFailureStage = "attachment_transfer";
     try {
       const { payload } = report;
@@ -313,7 +348,13 @@ export async function deliverSource(
           report.crashLogSha256,
         );
         if (!data) throw new Error("TestFlight crash log verification failed");
-        kept.push({ name: "testflight-crash-log.txt", contentType: "text/plain", data });
+        kept.push({
+          name: "testflight-crash-log.txt",
+          contentType: "text/plain",
+          bytes: data.length,
+          sha256: report.crashLogSha256,
+          data,
+        });
       }
       stage = "ticket_creation";
       const project = `${config.kanvilUrl}/api/v1/projects/${encodeURIComponent(source.kanvilProjectId)}`;
@@ -321,6 +362,7 @@ export async function deliverSource(
         ? ["user-report", "unverified", `from-${payload.client.platform}`, "from-testflight"]
         : ["user-report", tierLabel(report.tier), `from-${payload.client.platform}`];
       const ticketDescription = description(report, outcomes, source.appId);
+      const expectedFiles: Omit<UploadFile, "data">[] = [];
       const response = await request(`${project}/tickets`, source.kanvilIntakeKey, {
         requestId: payload.requestId,
         title: ticketTitle(payload.title),
@@ -349,7 +391,13 @@ export async function deliverSource(
           );
           const data = await download(diagResponse, 2 * 1024 * 1024);
           if (!data?.length) throw new Error("Diagnostic reports unavailable");
-          kept.push({ name: "app-diagnostic-reports.json", contentType: "application/json", data });
+          kept.push({
+            name: "app-diagnostic-reports.json",
+            contentType: "application/json",
+            bytes: data.length,
+            sha256: sha256Hex(data),
+            data,
+          });
         }
         const files = `${project}/tickets/${encodeURIComponent(ticket.id)}/attachments`;
         const existing = (await downloadJson(
@@ -360,11 +408,16 @@ export async function deliverSource(
         }>;
         if (!Array.isArray(existing)) throw new Error();
         const present = new Set(existing.map((file) => file.name));
-        for (const file of kept.filter((item) => !present.has(item.name))) {
+        for (const item of kept) {
+          const { data, ...file } = item;
+          delete item.data;
+          if (tf) expectedFiles.push(file);
+          if (present.has(file.name)) continue;
+          if (!data) throw new Error("Missing upload data");
           const uploaded = await request(
             files,
             source.kanvilIntakeKey,
-            { name: file.name, contentType: file.contentType, data: file.data.toString("base64") },
+            { name: file.name, contentType: file.contentType, data: data.toString("base64") },
             120_000,
           );
           await uploaded.body?.cancel();
@@ -384,7 +437,7 @@ export async function deliverSource(
             legacyDescription: () => description(report, outcomes, source.appId, "legacy"),
           },
           tf,
-          kept,
+          expectedFiles,
         );
       }
       if (report.requiresInboxIdentity && (typeof ticket.id !== "string" || !ticket.id.trim())) {
@@ -399,6 +452,7 @@ export async function deliverSource(
           : {}),
       });
       await ack.body?.cancel();
+      acknowledged = true;
     } catch {
       console.error(`Feedback bridge: delivery failed at ${stage}`);
       failed = true;
@@ -416,6 +470,5 @@ export async function deliverSource(
       }
     }
   }
-  if (monitor) monitor.failureStage = unrecordedFailure;
-  return failed ? 1 : 0;
+  return { acknowledged, failed, unrecordedFailure };
 }
