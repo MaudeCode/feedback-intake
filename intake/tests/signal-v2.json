@@ -1,0 +1,7 @@
+{
+  "signalKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "app": "one",
+  "generation": 65536,
+  "prefixes": ["0", "1"],
+  "mac": "0b9abd608448482fdee1aa3d8ec4afd84f82a250e74957dc70bd5ed873311e57"
+}

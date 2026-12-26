@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { createRelay, type Route } from "../relay.ts";
+import signalV2 from "../../intake/tests/signal-v2.json" with { type: "json" };
 
 const token = "ab".repeat(32);
 const replacement = "cd".repeat(32);
@@ -18,7 +19,7 @@ const scope = { app: "one", environment: "sandbox" };
 const follow = { ...scope, prefixes: [""] };
 const registration = { ...follow, token };
 const key = Buffer.alloc(32, 1);
-const signalKey = Buffer.alloc(32, 2);
+const signalKey = Buffer.from(signalV2.signalKey, "hex");
 const start = 1_800_000_000_000;
 const minute = 60_000;
 const cleanup: (() => Promise<void>)[] = [];
@@ -320,6 +321,16 @@ test("the APNs token cannot double as the device capability", async () => {
   expect(await f.post("register", registration)).toBe(204);
   expect(await f.post("refresh", { ...registration, nextCapability: token })).toBe(400);
   expect(await f.post("unsubscribe", scope)).toBe(204);
+});
+
+test("accepts the shared v2 signal and rejects a one-bit MAC change", async () => {
+  const { post } = await fixture();
+  const { app, generation, prefixes, mac } = signalV2;
+  const body = { app, generation, prefixes };
+  const altered = Buffer.from(mac, "hex");
+  altered[0] ^= 1;
+  expect(await post("signal", body, altered.toString("hex"))).toBe(401);
+  expect(await post("signal", body, mac)).toBe(202);
 });
 
 const deep = "101100111000101011";

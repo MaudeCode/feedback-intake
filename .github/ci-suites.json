@@ -43,6 +43,7 @@
     { "paths": ["bridge/**", "bridge/.dockerignore"], "suites": ["bridge"] },
     { "paths": ["intake/publisher/**"], "suites": ["bridge", "intake"] },
     { "paths": ["intake/tests/feed-v1.json", "intake/tests/update-v1.json"], "suites": ["intake", "swift"] },
+    { "paths": ["intake/tests/signal-v2.json"], "suites": ["intake", "relay"] },
     { "paths": ["intake/**"], "suites": ["intake"] },
     { "paths": ["Package.swift", "swift/**"], "suites": ["swift"] },
     {
