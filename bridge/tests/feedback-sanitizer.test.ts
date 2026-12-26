@@ -5,8 +5,8 @@ import { request as httpRequest } from "node:http";
 import sharp from "sharp";
 import { expect, it, vi } from "vitest";
 
-import { forbidden, maxInputBytes, serveSanitizer } from "../sanitizer.ts";
-import { localOrigin } from "./httpServer.ts";
+import { createSanitizerServer, forbidden, maxInputBytes } from "../sanitizer.ts";
+import { listen } from "./httpServer.ts";
 import {
   sanitizerToken,
   spawnSanitizer,
@@ -228,8 +228,8 @@ it("converts WebP into a bounded JPEG", async () => {
 });
 
 async function pngEndpoint() {
-  const http = await serveSanitizer(sanitizerToken, 0);
-  const url = localOrigin(http) + "/v1/sanitize?type=image%2Fpng";
+  const http = createSanitizerServer(sanitizerToken);
+  const url = (await listen(http)) + "/v1/sanitize?type=image%2Fpng";
   const png = await image(20, 20).png().toBuffer();
   const headers = { authorization: "Bearer " + sanitizerToken };
   const post = async () => {

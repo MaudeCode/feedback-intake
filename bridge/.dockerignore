@@ -3,5 +3,10 @@
 !attachments.ts
 !bearer.ts
 !bridge.ts
+!config.ts
+!deliver.ts
 !delivery-status.ts
+!format.ts
+!health.ts
 !sanitizer.ts
+!watch.ts

@@ -231,7 +231,7 @@ async function sanitize(input: Buffer, contentType: string, directory: string): 
   throw new Dropped("failed validation");
 }
 
-export function serveSanitizer(token: string, port: number): Promise<Server> {
+export function createSanitizerServer(token: string): Server {
   const verifyBearer = bearerVerifier(token);
   let busy = false;
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
@@ -282,14 +282,10 @@ export function serveSanitizer(token: string, port: number): Promise<Server> {
       })
       .end(result.data);
   };
-  const server = createServer((request, response) => {
+  return createServer((request, response) => {
     void handle(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500, { connection: "close" }).end();
     });
-  });
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, "0.0.0.0", () => resolve(server));
   });
 }
 
@@ -333,7 +329,11 @@ async function main(): Promise<number> {
     console.error("Feedback sanitizer: invalid SANITIZER_PORT");
     return 2;
   }
-  const server = await serveSanitizer(token, Number(port));
+  const server = createSanitizerServer(token);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(Number(port), "0.0.0.0", resolve);
+  });
   const address = server.address();
   console.log(
     `Feedback sanitizer: listening on port ${typeof address === "object" && address ? address.port : port}`,

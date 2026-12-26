@@ -5,7 +5,7 @@ RUN apk add --no-cache ffmpeg
 WORKDIR /bridge
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY attachments.ts bearer.ts bridge.ts delivery-status.ts sanitizer.ts ./
+COPY *.ts ./
 # Run this entry point as a separate service with only publisher credentials.
 COPY --from=intake publisher/*.ts ./publisher/
 USER node
