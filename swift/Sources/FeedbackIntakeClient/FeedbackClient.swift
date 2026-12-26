@@ -206,19 +206,28 @@ public struct FeedbackClient: Sendable {
         var lastError: Error = URLError(.unknown)
 
         for _ in 1...2 {
-            let headers: [String: String]
+            // Only an attempted POST can introduce uncertainty or trigger a retry.
+            let submission: Result<FeedbackAcceptedResponse, Error>
             do {
-                headers = try await attestor.headers(for: body)
-            } catch {
-                if unresolved {
-                    lastError = error
-                    break
+                submission = try await attestor.withAssertion(for: body) { headers in
+                    do {
+                        return .success(try await submit(body, headers: headers))
+                    } catch {
+                        // Invalidate before the next waiting submission reads the key.
+                        if error as? FeedbackRefusal == .unverified { attestor.forget() }
+                        return .failure(error)
+                    }
                 }
+            } catch let refusal as FeedbackRefusal {
+                return .refused(refusal, unconfirmed: unresolved)
+            } catch {
                 return .unconfirmed(error)
             }
 
             do {
-                let accepted = try await submit(body, headers: headers)
+                let accepted = try submission.get()
+                // A later upload failure cannot rule out admission of this report.
+                unresolved = true
                 var dropped = 0
                 for admission in accepted.attachments ?? [] where admission.status != "stored" {
                     guard admission.status == "accepted",
@@ -240,9 +249,6 @@ public struct FeedbackClient: Sendable {
             } catch FeedbackRefusal.conflict {
                 return .conflict
             } catch let refusal as FeedbackRefusal {
-                if refusal == .unverified {
-                    attestor.forget()
-                }
                 return .refused(refusal, unconfirmed: unresolved)
             } catch {
                 unresolved = true

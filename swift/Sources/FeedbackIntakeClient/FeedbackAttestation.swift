@@ -106,6 +106,42 @@ public final class UserDefaultsFeedbackKeyStore: FeedbackKeyStore, @unchecked Se
     }
 }
 
+// Actor isolation alone permits another submission to enter at every await.
+actor SubmissionGate {
+    // A present, empty queue means the current owner has no waiters.
+    private var queues: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    private func acquire(_ key: String) async -> Bool {
+        if queues[key] == nil {
+            queues[key] = []
+            return false
+        }
+        await withCheckedContinuation { queues[key]?.append($0) }
+        return true
+    }
+
+    private func release(_ key: String) {
+        if queues[key]?.isEmpty == true {
+            queues[key] = nil
+        } else {
+            queues[key]?.removeFirst().resume()
+        }
+    }
+
+    nonisolated func run<T>(for key: String, _ operation: (Bool) async throws -> T) async throws -> T {
+        let waited = await acquire(key)
+        let result: Result<T, Error>
+        do {
+            try Task.checkCancellation()
+            result = .success(try await operation(waited))
+        } catch {
+            result = .failure(error)
+        }
+        await release(key)
+        return try result.get()
+    }
+}
+
 /// Registers one App Attest key per `(origin, appId)` install and signs each feedback submission.
 public final class FeedbackAttestor: Sendable {
     public struct UnsupportedError: Error, Equatable, Sendable {
@@ -119,6 +155,7 @@ public final class FeedbackAttestor: Sendable {
     private let client: FeedbackClient
     private let keyStore: any FeedbackKeyStore
     private let storageKey: String
+    private let submissions = SubmissionGate()
 
     public init(
         device: any DeviceAttestation = AppleDeviceAttestation(),
@@ -133,6 +170,21 @@ public final class FeedbackAttestor: Sendable {
     }
 
     public func headers(for body: Data) async throws -> [String: String] {
+        try await withAssertion(for: body) { $0 }
+    }
+
+    // Keep registration, signing and the POST response in the same turn. Intake
+    // rejects a lower assertion counter even if it belongs to a different report.
+    func withAssertion<T: Sendable>(
+        for body: Data, operation: @Sendable ([String: String]) async -> T
+    ) async throws -> T {
+        try await submissions.run(for: storageKey) { _ in
+            let headers = try await self.makeHeaders(for: body)
+            return await operation(headers)
+        }
+    }
+
+    private func makeHeaders(for body: Data) async throws -> [String: String] {
         guard device.isSupported else { throw UnsupportedError() }
         let keyId = try await registeredKey()
         let clientData = ["POST", client.endpoint.feedbackPath, body.feedbackSHA256.feedbackBase64URL].joined(separator: "\n")
