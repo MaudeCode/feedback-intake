@@ -1,5 +1,5 @@
 // Shared by the bridge and Relay's feedback operator routes.
-export const reportFailureStages = [
+const reportFailureStages = [
   "sanitization",
   "ticket_creation",
   "attachment_transfer",

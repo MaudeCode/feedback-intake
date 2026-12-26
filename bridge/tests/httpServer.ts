@@ -28,6 +28,10 @@ export async function server(
   onTestFinished(() => {
     if (errors.length) throw new AggregateError(errors, "Local HTTP handler failed");
   });
+  return listen(http);
+}
+
+export async function listen(http: Server) {
   await new Promise<void>((resolve, reject) => {
     http.once("error", reject);
     http.listen(0, "127.0.0.1", resolve);
