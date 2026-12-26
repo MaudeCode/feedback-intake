@@ -37,7 +37,8 @@
   },
   "rules": [
     { "paths": ["**/*.md", "docs/**"], "suites": [] },
-    { "paths": ["tools/build-image.sh", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
+    { "paths": ["tools/build-image.sh", "tools/node-base-image", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
+    { "paths": [".github/actions/check-ts-package/**"], "suites": ["bridge", "relay", "intake"] },
     { "paths": ["relay/**", "relay/.dockerignore"], "suites": ["relay"] },
     { "paths": ["bridge/**", "bridge/.dockerignore"], "suites": ["bridge"] },
     { "paths": ["intake/publisher/**"], "suites": ["bridge", "intake"] },
@@ -47,6 +48,7 @@
     {
       "paths": [
         ".github/workflows/ci.yml",
+        ".github/actions/setup-pnpm/**",
         ".github/ci-suites.json",
         ".github/test-rules.json",
         ".github/test-rules-baseline.json",
