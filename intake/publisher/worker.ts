@@ -5,6 +5,7 @@ import {
   maximumDepth,
   maxSignalBuckets,
   slots,
+  validObservedAt,
 } from "./contract.ts";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "./updates.ts";
 import {
@@ -144,12 +145,7 @@ export async function publish(
     await intake("signalled", { generation });
   }
   const { observedAt } = evidence;
-  if (
-    evidence.appSlug !== appSlug ||
-    !Number.isSafeInteger(observedAt) ||
-    observedAt < head.observedAt ||
-    observedAt > now
-  )
+  if (evidence.appSlug !== appSlug || !validObservedAt(observedAt, head.observedAt, now))
     throw new Error("Invalid evidence");
 
   const indexed = indexEvidence(evidence);

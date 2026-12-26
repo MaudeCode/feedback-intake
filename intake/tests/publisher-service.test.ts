@@ -1,11 +1,14 @@
+import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { request as post } from "node:http";
+import { createServer, request as post } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { localOrigin } from "../../bridge/tests/httpServer";
+import { listen, localOrigin, server } from "../../bridge/tests/httpServer";
 import { createPublisher, loadConfig } from "../publisher/main";
 import { followRequest } from "./followFixture";
 import { makeReport, now } from "./intakeFixture";
@@ -188,6 +191,7 @@ async function startPublisher() {
   return {
     origin,
     submit,
+    evidence,
     request: (path: string, init?: RequestInit) => request(origin + path, init),
     reconcile,
     evidenceRequest,
@@ -200,6 +204,52 @@ afterEach(() => {
 });
 
 describe("publisher HTTP service", () => {
+  it("drains the active reconciliation on SIGTERM without retrying its failure", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const evidence = await server(async (_, res) => {
+      started.resolve();
+      await release.promise;
+      res.writeHead(503).end();
+    });
+    const write = await configFile();
+    await write(JSON.stringify({ ...service, evidence }));
+    const probe = createServer();
+    const port = new URL(await listen(probe)).port;
+    await new Promise((resolve) => probe.close(resolve));
+    const child = spawn(
+      process.execPath,
+      [fileURLToPath(new URL("../publisher/main.ts", import.meta.url))],
+      {
+        env: { PORT: port, PUBLISHER_CONFIG: process.env.PUBLISHER_CONFIG },
+      },
+    );
+    let errors = "";
+    child.stderr.on("data", (chunk) => (errors += chunk));
+    const exited = once(child, "close");
+    try {
+      await Promise.race([started.promise, exited]);
+      expect(child.exitCode).toBeNull();
+      const idle = connect(Number(port), "127.0.0.1");
+      onTestFinished(() => {
+        idle.destroy();
+      });
+      await once(idle, "connect");
+      idle.write("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      await once(idle, "data");
+      const closed = once(idle, "close");
+      child.kill("SIGTERM");
+      await closed;
+      release.resolve();
+      expect(await exited).toEqual([0, null]);
+      expect(errors.trim()).toBe("Feedback reconciliation failed");
+    } finally {
+      release.resolve();
+      child.kill("SIGKILL");
+      await exited;
+    }
+  });
+
   it("serves liveness without starting a reconcile", async () => {
     const { request, evidenceRequest } = await startPublisher();
     const response = await request("/healthz");
@@ -273,7 +323,7 @@ describe("publisher HTTP service", () => {
     try {
       const block = Buffer.alloc(1024 * 1024);
       for (let i = 0; i < 25; i++) req.write(block);
-      req.end("!");
+      req.write("!"); // The server must reject the upload without waiting for its end.
       const [response] = await received;
       response.resume();
       expect(response.statusCode).toBe(413);
@@ -301,6 +351,37 @@ describe("publisher HTTP service", () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(error).toHaveBeenCalledTimes(failures);
     }
+  });
+
+  it("resets error backoff on a fresh signed delivery even if evidence is still down", async () => {
+    const { request, reconcile, evidenceRequest } = await startPublisher();
+    const failed = Promise.withResolvers<void>();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    evidenceRequest.mockImplementation(async () => new Response(null, { status: 503 }));
+    await expect(reconcile()).rejects.toThrow("Evidence unavailable");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(error).toHaveBeenCalledTimes(2);
+    error.mockImplementationOnce(() => failed.resolve());
+    expect(
+      (await request("/v1/triggers/github", { method: "POST", headers: github, body })).status,
+    ).toBe(202);
+    await failed.promise;
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(error).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(error).toHaveBeenCalledTimes(4);
+  });
+
+  it("publishes evidence five minutes ahead but rejects later or regressing observations", async () => {
+    const { evidence, reconcile } = await startPublisher();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    evidence.observedAt = now + 300_001;
+    await expect(reconcile()).rejects.toThrow("Invalid evidence");
+    evidence.observedAt = now + 300_000;
+    await reconcile();
+    evidence.observedAt--;
+    await expect(reconcile()).rejects.toThrow("Invalid evidence");
+    expect(error).toHaveBeenCalledTimes(2);
   });
 
   it("fetches fresh evidence without credentials", async () => {

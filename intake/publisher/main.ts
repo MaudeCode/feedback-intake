@@ -34,14 +34,20 @@ export function createPublisher(config: Service) {
 
   const stats = { success: 0, failure: 0, failures: 0 };
   let retry: NodeJS.Timeout | undefined;
-  let attempt = 0;
+  let errorAttempt = 0;
+  let freshDelivery = false;
+  let stopping = false;
+  let active: Promise<void> | undefined;
 
   // GitHub never redelivers on its own, so the service schedules its own reruns.
   const later = (delay: number) => {
-    retry = setTimeout(() => void reconcile().catch(() => {}), delay);
+    if (!stopping) retry = setTimeout(() => void reconcile().catch(() => {}), delay);
   };
-  const reconcile = coalesce(async () => {
+  const run = coalesce(async () => {
     clearTimeout(retry);
+    // A delivery during a failing run resets the backoff of the queued run.
+    if (freshDelivery) errorAttempt = 0;
+    freshDelivery = false;
     try {
       const response = await fetch(evidenceURL, {
         method: "POST",
@@ -60,16 +66,22 @@ export function createPublisher(config: Service) {
       );
       stats.success = Date.now();
       // A new follow waits for the bridge's inbox acknowledgement, which sends no trigger.
-      attempt = 0;
+      errorAttempt = 0;
       if (awaiting) later(60_000);
     } catch (error) {
       stats.failure = Date.now();
       stats.failures++;
-      later(Math.min(60_000 * 2 ** attempt++, 3_600_000));
+      later(Math.min(60_000 * 2 ** errorAttempt++, 3_600_000));
       console.error("Feedback reconciliation failed");
       throw error;
     }
   });
+
+  function reconcile() {
+    // The coalesced rerun waits for its predecessor, so the latest promise covers both.
+    active = run();
+    return active;
+  }
 
   const metrics = () =>
     [
@@ -106,7 +118,10 @@ export function createPublisher(config: Service) {
       if (decision === "oversized") return refuse(413);
       if (decision === "deny") return refuse(401);
       // Accept before the run: GitHub abandons a delivery after ten seconds.
-      if (decision === "run") void reconcile().catch(() => {});
+      if (decision === "run") {
+        freshDelivery = true;
+        void reconcile().catch(() => {});
+      }
       res.writeHead(202).end();
     } finally {
       inFlight--;
@@ -124,7 +139,15 @@ export function createPublisher(config: Service) {
     serve,
   );
   server.on("checkContinue", serve);
-  return { server, reconcile };
+  async function shutdown() {
+    stopping = true;
+    clearTimeout(retry);
+    // A request still authenticating may enqueue one final reconciliation.
+    await new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections();
+    await active?.catch(() => {});
+  }
+  return { server, reconcile, shutdown };
 }
 
 if (import.meta.main) {
@@ -135,7 +158,9 @@ if (import.meta.main) {
     console.error("Feedback publisher configuration invalid");
     process.exit(1);
   }
-  const { server, reconcile } = createPublisher(config);
+  const { server, reconcile, shutdown } = createPublisher(config);
   server.listen(config.port);
   void reconcile().catch(() => {});
+  await new Promise((resolve) => process.once("SIGTERM", resolve));
+  await shutdown();
 }
