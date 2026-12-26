@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +10,7 @@ import sharp from "sharp";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { deliverSource, readConfig, serveHealth, watch } from "../bridge.ts";
+import { closeServer } from "../health.ts";
 import { localOrigin, readJson, server } from "./httpServer.ts";
 import { sanitizerToken, useSanitizer } from "./sanitizerProcess.ts";
 
@@ -460,6 +463,56 @@ describe("watch and multi-source /deliveryz", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       stop.abort();
+    }
+  });
+
+  it("stops a pre-aborted watch before the first poll", async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(async () => {});
+    const exit = watch(
+      (onIds) => {
+        onIds(["poll"]);
+        return () => {};
+      },
+      run,
+      AbortSignal.abort(),
+    );
+    expect(await Promise.race([exit, "still watching"])).toBe(0);
+    expect(run).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("returns 500 when the readiness check throws", async () => {
+    const http = await serveHealth(0, () => {
+      throw new Error("internal readiness failure");
+    });
+    const origin = localOrigin(http);
+    const request = once(http, "request");
+    const result = fetch(origin + "/healthz").catch(() => null);
+    const [, response] = await request;
+    expect(response.statusCode).toBe(500);
+    const reply = await result;
+    expect(reply?.status).toBe(500);
+    expect(await reply?.text()).toBe("");
+  });
+
+  it("closes an active keep-alive probe without waiting for its remaining body", async () => {
+    const http = await serveHealth(0, () => true);
+    const origin = localOrigin(http);
+    const request = once(http, "request");
+    const client = httpRequest(origin + "/healthz", {
+      headers: { connection: "keep-alive", "content-length": 1 },
+    });
+    try {
+      client.flushHeaders();
+      const [[incoming], [reply]] = await Promise.all([request, once(client, "response")]);
+      expect(reply.statusCode).toBe(200);
+      expect(incoming.socket.destroyed).toBe(false);
+      const closed = closeServer(http);
+      expect(incoming.socket.destroyed).toBe(true);
+      await closed;
+    } finally {
+      client.destroy();
     }
   });
 

@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { ConvexClient } from "convex/browser";
 import { readConfig } from "./config.ts";
 import { deliverSource, type SourceMonitor } from "./deliver.ts";
-import { serveHealth } from "./health.ts";
+import { closeServer, serveHealth } from "./health.ts";
 import { pendingSubscription, watch } from "./watch.ts";
 
 export { readConfig, deliverSource, watch, serveHealth };
@@ -68,7 +68,7 @@ async function main(): Promise<number> {
       }),
     ),
   );
-  await new Promise((resolve) => (health ? health.close(resolve) : resolve(undefined)));
+  if (health) await closeServer(health);
   await Promise.all([...clients.values()].map((client) => client.close()));
   return codes.some((code) => code !== 0) ? 1 : 0;
 }

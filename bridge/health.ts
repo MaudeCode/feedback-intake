@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bearerVerifier } from "./bearer.ts";
 import type { SourceConfig } from "./config.ts";
 import { downloadJson, request, type SourceMonitor } from "./deliver.ts";
@@ -128,6 +128,13 @@ async function aggregateDeliveryStatus(monitor: HealthMonitor) {
 
 const deliveryStatusCacheMs = 5_000;
 
+export function closeServer(http: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    http.close((error) => (error ? reject(error) : resolve()));
+    http.closeAllConnections();
+  });
+}
+
 export function serveHealth(
   port: number,
   healthy: () => boolean,
@@ -136,36 +143,47 @@ export function serveHealth(
   const verifyOperator = monitor && bearerVerifier(monitor.token);
   let lastStatus: ReturnType<typeof aggregateDeliveryStatus> | undefined;
   let reuseUntil = 0;
+  const handle = async (request: IncomingMessage, response: ServerResponse) => {
+    if (request.method === "GET" && request.url === "/healthz") {
+      const ok = healthy();
+      response
+        .writeHead(ok ? 200 : 503, { "content-type": "text/plain" })
+        .end(ok ? "ok" : "unavailable");
+      return;
+    }
+    if (request.method === "GET" && request.url === "/deliveryz" && monitor) {
+      if (!verifyOperator?.(request.headers.authorization)) {
+        return void response.writeHead(401, { "www-authenticate": "Bearer" }).end();
+      }
+      if (!lastStatus || performance.now() >= reuseUntil) {
+        reuseUntil = Infinity;
+        lastStatus = aggregateDeliveryStatus(monitor).finally(() => {
+          reuseUntil = performance.now() + deliveryStatusCacheMs;
+        });
+      }
+      const status = await lastStatus;
+      response
+        .writeHead(status.status === "degraded" ? 503 : 200, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        })
+        .end(JSON.stringify(status));
+      return;
+    }
+    response.writeHead(404).end();
+  };
   const server = createServer(
     { requestTimeout: 15_000, maxHeaderSize: 8_192 },
-    async (request, response) => {
-      if (request.method === "GET" && request.url === "/healthz") {
-        const ok = healthy();
-        response
-          .writeHead(ok ? 200 : 503, { "content-type": "text/plain" })
-          .end(ok ? "ok" : "unavailable");
-        return;
-      }
-      if (request.method === "GET" && request.url === "/deliveryz" && monitor) {
-        if (!verifyOperator?.(request.headers.authorization)) {
-          return void response.writeHead(401, { "www-authenticate": "Bearer" }).end();
+    (request, response) => {
+      void handle(request, response).catch(() => {
+        if (response.destroyed || response.writableEnded) return;
+        try {
+          if (!response.headersSent) response.writeHead(500);
+          response.end();
+        } catch {
+          response.destroy();
         }
-        if (!lastStatus || performance.now() >= reuseUntil) {
-          reuseUntil = Infinity;
-          lastStatus = aggregateDeliveryStatus(monitor).finally(() => {
-            reuseUntil = performance.now() + deliveryStatusCacheMs;
-          });
-        }
-        const status = await lastStatus;
-        response
-          .writeHead(status.status === "degraded" ? 503 : 200, {
-            "content-type": "application/json",
-            "cache-control": "no-store",
-          })
-          .end(JSON.stringify(status));
-        return;
-      }
-      response.writeHead(404).end();
+      });
     },
   );
   return new Promise((resolve, reject) => {

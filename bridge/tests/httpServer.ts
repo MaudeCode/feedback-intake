@@ -1,14 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { onTestFinished } from "vitest";
+import { closeServer } from "../health.ts";
 
 export function localOrigin(http: Server) {
-  onTestFinished(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        http.close((error) => (error ? reject(error) : resolve()));
-        http.closeAllConnections();
-      }),
-  );
+  onTestFinished(() => (http.listening ? closeServer(http) : undefined));
   const address = http.address();
   if (!address || typeof address === "string") throw new Error("Expected a TCP address");
   return `http://127.0.0.1:${address.port}`;
