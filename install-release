@@ -1,0 +1,40 @@
+#!/bin/sh
+# Install this release of the relay on its host: ./install-release
+#
+# The deployer (MaudeCode/deployer) runs this as root from the checked-out tag; relay/deploy/README.md covers a new
+# host. The running relay is untouched until the image is here and the new files are valid. A failure after that is
+# never rolled back, because an older relay may not read a newer database.
+set -eu
+cd "$(dirname "$0")/relay/deploy"
+host=${RELAY_DIR:-/srv/feedback-relay}
+units=${SYSTEMD_DIR:-/etc/systemd/system}
+tag=$(git describe --tags --exact-match --match 'v[0-9]*')
+version=ghcr.io/maudecode/feedback-relay:${tag#v}
+
+docker pull --quiet "$version"
+digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$version")
+
+next=$(mktemp -d)
+trap 'rm -rf "$next"' EXIT
+cp Caddyfile compose.yaml egress.sh README.md "$next"
+grep -v '^RELAY_IMAGE=' "$host/.env" > "$next/.env"
+echo "RELAY_IMAGE=$version@${digest#*@}" >> "$next/.env"
+cd "$next"
+sh -n egress.sh
+docker compose config --quiet
+caddy=$(docker compose config --images | grep /caddy:)
+docker run --rm --network none --env-file .env --volume "$next/Caddyfile:/etc/caddy/Caddyfile:ro" "$caddy" \
+  caddy validate --config /etc/caddy/Caddyfile
+cd - > /dev/null
+
+cp "$next/Caddyfile" "$next/compose.yaml" "$next/egress.sh" "$next/README.md" "$next/.env" "$host"
+cp feedback-relay-egress.service "$units"
+cd "$host"
+# The firewall matches the network's bridge, so it goes back up between the two. The volumes stay.
+docker compose down
+systemctl daemon-reload
+systemctl enable feedback-relay-egress
+systemctl restart feedback-relay-egress
+docker compose up --detach --wait --wait-timeout 120
+docker image prune --all --force
+echo "The relay runs $version"

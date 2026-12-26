@@ -39,7 +39,7 @@
     { "paths": ["**/*.md", "docs/**"], "suites": [] },
     { "paths": ["tools/build-image.sh", "tools/node-base-image", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
     { "paths": [".github/actions/check-ts-package/**"], "suites": ["bridge", "relay", "intake"] },
-    { "paths": ["relay/**", "relay/.dockerignore"], "suites": ["relay"] },
+    { "paths": ["relay/**", "relay/.dockerignore", "install-release"], "suites": ["relay"] },
     { "paths": ["bridge/**", "bridge/.dockerignore"], "suites": ["bridge"] },
     { "paths": ["intake/publisher/**"], "suites": ["bridge", "intake"] },
     { "paths": ["intake/tests/feed-v1.json", "intake/tests/update-v1.json"], "suites": ["intake", "swift"] },

@@ -2,7 +2,7 @@
 name: feedback-relay
 services:
   relay:
-    image: ghcr.io/maudecode/feedback-relay:3.0.0@sha256:1e308f89af4bf9aa3a0854e61ffb4811cbd30e12597cd613999ea5ba4b0419dc
+    image: ${RELAY_IMAGE:?run install-release}
     restart: unless-stopped
     user: "1000:1000"
     read_only: true
@@ -37,6 +37,7 @@ services:
       TS_IP: ${TS_IP:?set TS_IP in .env}
       RELAY_HOST: ${RELAY_HOST:?set RELAY_HOST in .env}
       SIGNAL_HOST: ${SIGNAL_HOST:?set SIGNAL_HOST in .env}
+      RELAY_IMAGE: ${RELAY_IMAGE:?run install-release}
     volumes:
       - /srv/feedback-relay/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

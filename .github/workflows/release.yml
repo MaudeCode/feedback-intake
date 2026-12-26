@@ -68,7 +68,8 @@ jobs:
     strategy:
       matrix:
         service: [bridge, relay]
-    needs: [preflight, freeze, verify]
+    # The cluster installs an image as soon as it appears, and the publisher needs its intake first.
+    needs: [preflight, freeze, verify, deploy-intake]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

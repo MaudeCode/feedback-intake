@@ -46,13 +46,21 @@ https://{$SIGNAL_HOST}:9443 {
 	}
 }
 
-# Tailnet only: aggregate counters for the collector.
+# Tailnet only: aggregate counters, and the installed release for the cluster's alert.
 https://{$SIGNAL_HOST}:10443 {
 	bind {$TS_IP}
 	tls internal
 	@metrics expression `{method} == "GET" && {uri} == "/metrics"`
 	handle @metrics {
 		import relay 1KB
+	}
+	@release expression `{method} == "GET" && {uri} == "/release"`
+	handle @release {
+		header Content-Type "text/plain; version=0.0.4"
+		respond <<TEXT
+			feedback_relay_image_info{image="{$RELAY_IMAGE}"} 1
+
+			TEXT
 	}
 	handle {
 		respond 404
