@@ -1,12 +1,11 @@
 import { internal } from "../_generated/api";
-import { httpAction } from "../_generated/server";
 import { asObject, isDeliveryFailureStage, parseAckVerification, record } from "../lib/feedback";
-import { feedbackGate, json, pathParts, readJsonRequest } from "./shared";
+import { feedbackGate, json, noStoreAction, pathParts, readJsonRequest } from "./shared";
 
 const ticketKeyPattern = /^[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,9}$/u;
 
-function operatorAction(handler: Parameters<typeof httpAction>[0]) {
-  return httpAction(async (ctx, request) => {
+function operatorAction(handler: Parameters<typeof noStoreAction>[0]) {
+  return noStoreAction(async (ctx, request) => {
     const closed = await feedbackGate(request, true);
     return closed ?? handler(ctx, request);
   });

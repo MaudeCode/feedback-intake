@@ -1,9 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { submit } from "../convex/feedback";
+import { publisherPost, publisherSetup } from "./publisherFixture";
 import { configuredApps } from "../convex/lib/apps";
 import { api, internal } from "../convex/_generated/api";
 import {
+  type Backend,
   appsConfig,
+  imageAttachment,
+  upload,
   storedReports,
   expectError,
   createBackend,
@@ -293,4 +298,144 @@ it.each([
   expect(await storedReports(backend, "xenon")).toHaveLength(limit);
   vi.setSystemTime(now + 3_600_000);
   expect((await send(limit)).status).toBe(202);
+});
+
+const challenge = (backend: Backend, headers: Record<string, string>) =>
+  backend.fetch("/v1/apps/xenon/attest/challenge", { method: "POST", headers });
+const webReport = (backend: Backend, headers: Record<string, string>) =>
+  backend.fetch("/v1/apps/xenon/feedback", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(makeReport({ client: { platform: "web" } })),
+  });
+
+it("keeps separate default challenge budgets behind a proxy and skips absent addresses", async () => {
+  const backend = createBackend();
+  for (let i = 1; i <= 11; i++) {
+    const headers = { "x-forwarded-for": `192.0.2.${i}, 192.0.2.100` };
+    expect((await challenge(backend, headers)).status).toBe(200);
+    expect((await challenge(backend, {})).status).toBe(200);
+  }
+  const rows = await backend.run(({ db }) => db.query("rateLimits").collect());
+  expect(rows.filter((row) => row.key.startsWith("attest:xenon:address:"))).toHaveLength(11);
+  expect(rows).toContainEqual(
+    expect.objectContaining({ key: "attest:xenon:global", attempts: 22 }),
+  );
+});
+
+it.each([
+  ["cf-connecting-ip", "192.0.2.1"],
+  ["x-forwarded-for-first", "192.0.2.2"],
+  ["x-forwarded-for-last", "192.0.2.3"],
+  ["unrecognized", "192.0.2.1"],
+])("keys both address budgets with the selected %s value", async (source, ip) => {
+  vi.stubEnv("INTAKE_CLIENT_ADDRESS_SOURCE", ` ${source} `);
+  vi.stubEnv("RATE_LIMIT_IP_PEPPER", " synthetic-pepper ");
+  const backend = createBackend();
+  const headers = {
+    "cf-connecting-ip": "192.0.2.1",
+    "x-forwarded-for": ", 192.0.2.2, 192.0.2.3, ,",
+    "x-real-ip": "192.0.2.4",
+  };
+  expect((await challenge(backend, headers)).status).toBe(200);
+  expect((await webReport(backend, headers)).status).toBe(202);
+  const rows = await backend.run(({ db }) => db.query("rateLimits").collect());
+  const digest = createHmac("sha256", "synthetic-pepper").update(ip).digest("hex");
+  expect(
+    rows
+      .map((row) => row.key)
+      .filter((key) => key.includes(":address:"))
+      .sort(),
+  ).toEqual([`attest:xenon:address:${digest}`, `feedback:xenon:address:${digest}`]);
+});
+
+it("uses the operator digest as the fallback address key", async () => {
+  const backend = createBackend();
+  const ip = "192.0.2.5";
+  const hash = createHash("sha256").update(operatorToken).digest("hex");
+  vi.stubEnv("FEEDBACK_OPERATOR_TOKEN_SHA256", ` ${hash} `);
+  expect((await challenge(backend, { "x-real-ip": ip })).status).toBe(200);
+  const rows = await backend.run(({ db }) => db.query("rateLimits").collect());
+  const digest = createHmac("sha256", hash).update(ip).digest("hex");
+  expect(rows.map((row) => row.key)).toContain(`attest:xenon:address:${digest}`);
+});
+
+it("accepts challenges and feedback without either secret while operator access stays closed", async () => {
+  vi.stubEnv("FEEDBACK_OPERATOR_TOKEN_SHA256", undefined);
+  const backend = createBackend();
+  const headers = { "cf-connecting-ip": "192.0.2.1" };
+  expect.soft((await challenge(backend, headers)).status).toBe(200);
+  expect.soft((await webReport(backend, headers)).status).toBe(202);
+  const rows = await backend.run(({ db }) => db.query("rateLimits").collect());
+  expect(rows.some((row) => row.key.includes(":address:"))).toBe(false);
+  await expectError(
+    await backend.fetch("/v1/feedback/pending", {
+      headers: { authorization: `Bearer ${operatorToken}` },
+    }),
+    404,
+    "not_found",
+  );
+});
+
+it("shares unknown address budgets only when the selected header is missing", async () => {
+  vi.stubEnv("INTAKE_CLIENT_ADDRESS_SOURCE", "cf-connecting-ip");
+  const backend = createBackend();
+  const other = (i: number) => ({ "x-forwarded-for": `192.0.2.${i}` });
+  for (let i = 1; i <= 10; i++) expect((await challenge(backend, other(i))).status).toBe(200);
+  for (let i = 1; i <= 5; i++) expect((await webReport(backend, other(i))).status).toBe(202);
+  expect.soft((await challenge(backend, other(11))).status).toBe(429);
+  expect.soft((await webReport(backend, other(6))).status).toBe(429);
+  const known = { "cf-connecting-ip": "192.0.2.12" };
+  expect((await challenge(backend, known)).status).toBe(200);
+  expect((await webReport(backend, known)).status).toBe(202);
+});
+
+it("keeps address hashes out of attested mutation arguments", async () => {
+  const backend = createBackend();
+  const xenon = await registerDevice(backend, "xenon", xenonAppleId);
+  // Observe the real mutation input. Stored reports omit the digest even if HTTP leaked it.
+  const handler = vi.spyOn(
+    submit as typeof submit & { _handler: (ctx: unknown, args: unknown) => unknown },
+    "_handler",
+  );
+  try {
+    const headers = { "cf-connecting-ip": "192.0.2.1" };
+    expect((await webReport(backend, headers)).status).toBe(202);
+    expect((await xenon.submit(makeReport(), headers)).status).toBe(202);
+    expect(handler.mock.calls[0][1]).toHaveProperty("addressHash");
+    expect(handler.mock.calls[1][1]).toHaveProperty("attested");
+    expect(handler.mock.calls[1][1]).not.toHaveProperty("addressHash");
+  } finally {
+    handler.mockRestore();
+  }
+});
+
+it("rejects extra publisher segments and empty bucket queries", async () => {
+  const { backend } = await publisherSetup(0);
+  const post = publisherPost(backend);
+  expect((await post("scan", { bucket: "" })).status).toBe(200);
+  expect.soft((await post("scan/extra", { bucket: "" })).status).toBe(404);
+  const path = "/v1/apps/xenon/buckets";
+  expect((await backend.fetch(path)).status).toBe(200);
+  expect.soft((await backend.fetch(path + "?")).status).toBe(400);
+});
+
+it("prevents caching challenges, upload tokens, uploads and operator responses", async () => {
+  const backend = createBackend();
+  const xenon = await registerDevice(backend, "xenon", xenonAppleId);
+  const response = await xenon.submit(makeReport({ attachments: [imageAttachment()] }));
+  expect(response.status).toBe(202);
+  const { reportId, attachments } = await response.json();
+  const headers = { authorization: `Bearer ${operatorToken}` };
+  const responses = [
+    await challenge(backend, {}),
+    response,
+    await upload(backend, reportId, attachments[0].uploadToken),
+    await backend.fetch(`/v1/feedback/${reportId}/attachments/0`, { headers }),
+    await backend.fetch("/v1/testflight/status", { headers }),
+    await backend.fetch("/v1/feedback/pending"),
+  ];
+  await backend.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(responses.map((r) => r.status)).toEqual([200, 202, 200, 200, 200, 401]);
+  for (const result of responses) expect(result.headers.get("cache-control")).toBe("no-store");
 });

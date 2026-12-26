@@ -1,5 +1,5 @@
 import { internal } from "../_generated/api";
-import { httpAction, type ActionCtx } from "../_generated/server";
+import type { ActionCtx } from "../_generated/server";
 import {
   type AppDefinition,
   isAnonymousReport,
@@ -9,7 +9,7 @@ import {
 } from "../lib/apps";
 import { verifyAssertion, verifyAttestation } from "../lib/appAttest";
 import { appAttestRoot } from "../lib/appAttestRoot";
-import { base64ToBytes, randomToken, sha256, sha256Hex } from "../lib/crypto";
+import { base64ToBytes, hmacSha256Hex, randomToken, sha256, sha256Hex } from "../lib/crypto";
 import {
   matchesAttachmentType,
   maximumDiagnosticReportBytes,
@@ -28,7 +28,7 @@ import {
   parseAppleWebhookEvent,
   verifyAppleWebhookSignature,
 } from "../lib/testflight";
-import { bearer, feedbackGate, json, pathParts, readJsonRequest } from "./shared";
+import { bearer, feedbackGate, json, noStoreAction, pathParts, readJsonRequest } from "./shared";
 
 const corsHeaders = {
   "access-control-allow-origin": "*",
@@ -58,12 +58,32 @@ async function readExactly(
   return length === bytes ? body : null;
 }
 
-function clientAddress(request: Request): string | null {
-  const value =
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0] ??
-    request.headers.get("x-real-ip");
-  return value?.trim() || null;
+async function clientAddress({ headers }: Request): Promise<{ addressHash?: string }> {
+  const source = process.env.INTAKE_CLIENT_ADDRESS_SOURCE?.trim();
+  let address: string | undefined;
+  if (source === "cf-connecting-ip") {
+    address = headers.get(source)?.trim();
+  } else if (source === "x-forwarded-for-first" || source === "x-forwarded-for-last") {
+    const entries = headers
+      .get("x-forwarded-for")
+      ?.split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    address = entries?.at(source === "x-forwarded-for-first" ? 0 : -1);
+  } else {
+    // Preserve the deployed order and missing-header behavior until the proxy chain is verified.
+    address = (
+      headers.get("cf-connecting-ip") ??
+      headers.get("x-forwarded-for")?.split(",")[0] ??
+      headers.get("x-real-ip")
+    )?.trim();
+    if (!address) return {};
+  }
+  if (!address) return { addressHash: "unknown" };
+  const key =
+    process.env.RATE_LIMIT_IP_PEPPER?.trim() || process.env.FEEDBACK_OPERATOR_TOKEN_SHA256?.trim();
+  if (!key) return {};
+  return { addressHash: await hmacSha256Hex(key, new TextEncoder().encode(address)) };
 }
 
 function rootCertificate(): Uint8Array<ArrayBuffer> {
@@ -107,7 +127,7 @@ async function authenticateAssertion(
   return counter === null ? null : { keyId, counter };
 }
 
-export const preflight = httpAction(async (_ctx, request) => {
+export const preflight = noStoreAction(async (_ctx, request) => {
   const parts = pathParts(request);
   if (parts.length === 4 && parts[3] === "feedback") {
     return new Response(null, {
@@ -118,24 +138,25 @@ export const preflight = httpAction(async (_ctx, request) => {
   return json(404, { error: "not_found" });
 });
 
-export const postToApp = httpAction(async (ctx, request) => {
+export const postToApp = noStoreAction(async (ctx, request) => {
   const parts = pathParts(request);
   const appSlug = parts[2];
   const app = appSlug ? resolveApp(appSlug) : null;
   const isFeedback = parts.length === 4 && parts[3] === "feedback";
-  const headers = isFeedback ? corsHeaders : {};
+  if (!app) return json(404, { error: "not_found" }, isFeedback ? corsHeaders : {});
 
-  const closed = await feedbackGate(request, false, headers);
+  // Challenge and feedback admission work even without an operator credential.
+  if (isFeedback) return submitFeedback(ctx, request, app);
+  if (parts.length === 5 && parts[3] === "attest" && parts[4] === "challenge")
+    return issueChallenge(ctx, request, app);
+
+  const closed = await feedbackGate(request, false);
   if (closed) return closed;
-  if (!app) return json(404, { error: "not_found" }, headers);
 
   if (parts.length === 5 && parts[3] === "follow" && parts[4] === "revoke")
     return revokeFollow(ctx, request, app);
-  if (parts.length === 5 && parts[3] === "attest" && parts[4] === "challenge")
-    return issueChallenge(ctx, request, app);
   if (parts.length === 5 && parts[3] === "attest" && parts[4] === "register")
     return registerKey(ctx, request, app);
-  if (isFeedback) return submitFeedback(ctx, request, app);
   if (parts.length === 4 && parts[3] === "testflight") return receiveWebhook(ctx, request, app);
 
   return json(404, { error: "not_found" });
@@ -151,17 +172,16 @@ async function revokeFollow(ctx: ActionCtx, request: Request, app: AppDefinition
     appSlug: app.appId,
     verifier: await sha256(secret),
   });
-  return json(200, { status: "revoked" }, { "cache-control": "no-store" });
+  return json(200, { status: "revoked" });
 }
 
 async function issueChallenge(ctx: ActionCtx, request: Request, app: AppDefinition) {
   if (!app.appleAppIds.length) return json(404, { error: "not_found" });
   const challenge = randomToken(32);
-  const address = clientAddress(request);
   const issued = await ctx.runMutation(internal.attest.issueChallenge, {
     appSlug: app.appId,
     challengeHash: await sha256Hex(challenge),
-    ...(address ? { addressHash: await sha256Hex(address) } : {}),
+    ...(await clientAddress(request)),
     now: Date.now(),
   });
   if (issued.status === "rate_limited") {
@@ -268,7 +288,6 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
   const stored = anonymous ? withoutInstallId(report) : report;
   const diagnosticsText = split.diagnostics ? new TextDecoder().decode(split.diagnostics) : "";
   const uploadTokens = (report.attachments ?? []).map(() => randomToken());
-  const address = clientAddress(request);
   const result = await ctx.runMutation(internal.feedback.submit, {
     appSlug: app.appId,
     report: stored,
@@ -282,11 +301,10 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
       ? { legacyPayloadHash: await sha256(JSON.stringify(report) + diagnosticsText) }
       : {}),
     ...(anonymous ? {} : { installHash: await sha256(report.installId!) }),
-    ...(address ? { addressHash: await sha256Hex(address) } : {}),
+    ...(attested ? { attested } : await clientAddress(request)),
     uploadTokenHashes: await Promise.all(uploadTokens.map((token) => sha256Hex(token))),
     attachmentsDisabled: attachmentsDisabled(),
     now: Date.now(),
-    ...(attested ? { attested } : {}),
   });
   switch (result.status) {
     case "accepted":
@@ -369,7 +387,7 @@ async function receiveWebhook(ctx: ActionCtx, request: Request, app: AppDefiniti
   });
 }
 
-export const uploadAttachment = httpAction(async (ctx, request) => {
+export const uploadAttachment = noStoreAction(async (ctx, request) => {
   const closed = await feedbackGate(request, false);
   if (closed) return closed;
   const parts = pathParts(request);

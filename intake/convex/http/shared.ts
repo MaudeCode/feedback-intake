@@ -1,5 +1,14 @@
+import { httpAction } from "../_generated/server";
 import { operatorAccess } from "../lib/feedback";
 import { readBoundedJson } from "../lib/streams";
+
+export function noStoreAction(handler: Parameters<typeof httpAction>[0]) {
+  return httpAction(async (ctx, request) => {
+    const response = await handler(ctx, request);
+    response.headers.set("cache-control", "no-store");
+    return response;
+  });
+}
 
 export function json(
   status: number,
@@ -43,13 +52,9 @@ export async function readJsonRequest(
   );
 }
 
-export async function feedbackGate(
-  request: Request,
-  requireOperator: boolean,
-  headers: Record<string, string> = {},
-) {
+export async function feedbackGate(request: Request, requireOperator: boolean) {
   const access = await operatorAccess(requireOperator ? bearer(request) : null);
-  if (access === "disabled") return json(404, { error: "not_found" }, headers);
-  if (requireOperator && access !== "granted") return json(401, { error: "unauthorized" }, headers);
+  if (access === "disabled") return json(404, { error: "not_found" });
+  if (requireOperator && access !== "granted") return json(401, { error: "unauthorized" });
   return null;
 }
