@@ -49,9 +49,9 @@ private struct PendingReceipt: Codable {
     let privateKey: Data?
     let secret: String?
 
-    init(fingerprint: Data, supported: Bool) {
+    init(fingerprint: Data, supported: Bool, now: () -> Date) {
         self.fingerprint = fingerprint
-        issuedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        issuedAt = Int64(now().timeIntervalSince1970 * 1000)
         privateKey = supported ? P256.KeyAgreement.PrivateKey().rawRepresentation : nil
         secret = supported ? SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).feedbackBase64URL } : nil
     }
@@ -88,7 +88,8 @@ extension FeedbackClient {
     /// submission and must use a fresh requestId (the payload initializer default).
     public func deliverFollowing(
         _ payload: FeedbackSubmissionPayload, attachments: [Data], attestor: FeedbackAttestor,
-        previouslyUnconfirmed: Bool = false, store: any FeedbackReceiptStore = KeychainFeedbackReceiptStore()
+        previouslyUnconfirmed: Bool = false, store: any FeedbackReceiptStore = KeychainFeedbackReceiptStore(),
+        now: () -> Date = Date.init
     ) async -> FeedbackDeliveryOutcome {
         guard payload.client.platform == "ios" else { return .refused(.invalid, unconfirmed: previouslyUnconfirmed) }
         do {
@@ -97,7 +98,8 @@ extension FeedbackClient {
                 // Older servers reject unknown JSON fields. Pin the negotiated format before the first POST.
                 let (_, response) = try await sendRequest("OPTIONS", endpoint.feedbackPath, body: Data(), expecting: 204)
                 let pending = PendingReceipt(fingerprint: payload.encoded().feedbackSHA256,
-                                             supported: response.value(forHTTPHeaderField: "X-Feedback-Follow") == "1")
+                                             supported: response.value(forHTTPHeaderField: "X-Feedback-Follow") == "1",
+                                             now: now)
                 try store.insertIfAbsent(JSONEncoder().encode(pending), for: key)
             }
             guard let pending = try receipt(key, in: store) else { throw FeedbackRefusal.unavailable }

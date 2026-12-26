@@ -4,5 +4,19 @@
   "roots": ["bridge/tests", "relay/tests", "intake", "swift/Tests"],
   "filePattern": "^(?:[^/]+/tests/.*\\.ts|intake/vitest\\.config\\.ts|swift/Tests/.*\\.swift)$",
   "excludeFilePattern": "/node_modules/|/vite\\.d\\.ts$",
-  "baseline": ".github/test-rules-baseline.json"
+  "baseline": ".github/test-rules-baseline.json",
+  "rules": {
+    "random-hpke-point": {
+      "paths": ["swift/Tests/"],
+      "multiline": true,
+      "patterns": ["\"enc\"\\s*:\\s*Data\\([^\\n]*?\\bUInt8\\.random\\("],
+      "message": "test-audit fake: use a fixed, valid P-256 point so dummy envelopes reach authentication"
+    },
+    "acceptance-round-trip": {
+      "paths": ["swift/Tests/"],
+      "multiline": true,
+      "patterns": ["let\\s+(\\w+)\\s*=\\s*try JSONDecoder\\(\\)\\.decode\\(FeedbackAcceptedResponse\\.self,[^\\n]+\\)\\s+[^\\n]*JSONEncoder\\(\\)\\.encode\\(\\1\\)"],
+      "message": "test-audit vacuous: check the server's decision on the delivery result"
+    }
+  }
 }
