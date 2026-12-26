@@ -86,6 +86,11 @@ function parseConfig(env: NodeJS.ProcessEnv): Config {
     healthPort = Number(port);
   }
 
+  const deliveryzToken =
+    healthPort === undefined
+      ? env.DELIVERYZ_TOKEN?.trim() || undefined
+      : required(env, "DELIVERYZ_TOKEN");
+
   const rawSources = env.BRIDGE_SOURCES?.trim();
   const sourcesFile = env.BRIDGE_SOURCES_FILE?.trim();
   if (rawSources && sourcesFile) invalid("BRIDGE_SOURCES");
@@ -114,10 +119,6 @@ function parseConfig(env: NodeJS.ProcessEnv): Config {
       seenNames.add(source.name);
       sources.push(source);
     }
-    const deliveryzToken =
-      healthPort === undefined
-        ? env.DELIVERYZ_TOKEN?.trim() || undefined
-        : required(env, "DELIVERYZ_TOKEN");
     return {
       multiSource: true,
       kanvilUrl,
@@ -143,7 +144,7 @@ function parseConfig(env: NodeJS.ProcessEnv): Config {
     sanitizerUrl,
     sanitizerToken,
     healthPort,
-    deliveryzToken: env.DELIVERYZ_TOKEN?.trim() || operatorToken,
+    deliveryzToken,
     sources: [
       {
         name: "default",
