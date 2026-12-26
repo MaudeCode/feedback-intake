@@ -727,12 +727,15 @@ describe("TestFlight retrieval", () => {
     expect(log).not.toContain("\uFFFD");
   });
 
-  it("redacts the tester email, signed URLs, bearer tokens and standalone JWTs in comments", () => {
-    const comment =
-      "Contact TESTER@example.test https://cdn.example/file?sig=private Bearer abcdefgh eyJ12345678.abcdefgh.ijklmnop";
-    expect(sanitizeComment(comment, "tester@example.test")).toBe(
-      "Contact [REDACTED_EMAIL] [REDACTED_URL] Bearer [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]",
-    );
+  it("redacts tester email and credentials identically in comments and crash logs", () => {
+    // A single-label domain requires the supplied address even in a crash log.
+    const testerEmail = "tester+tag@local";
+    const text =
+      "Contact TESTER+tag@local https://cdn.example/file?sig=private Bearer abcdefgh eyJ12345678.abcdefgh.ijklmnop";
+    const expected =
+      "Contact [REDACTED_EMAIL] [REDACTED_URL] Bearer [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]";
+    expect(sanitizeComment(text, testerEmail)).toBe(expected);
+    expect(redactCrashLog(text, [testerEmail])).toBe(expected);
   });
 });
 

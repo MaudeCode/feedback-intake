@@ -142,18 +142,25 @@ function truncateUtf8(text: string, maxBytes: number, suffix: string): string {
   return new TextDecoder().decode(encoded.subarray(0, end)) + suffix;
 }
 
-export function redactCrashLog(logText: string, extraEmails: readonly string[] = []): string {
-  let text = logText;
+export function redactCredentials(text: string, extraEmails: readonly string[]): string {
   for (const secret of extraEmails) {
     const trimmed = secret.trim();
     if (trimmed.length >= 3) {
       text = text.replace(new RegExp(escapeRegExp(trimmed), "giu"), "[REDACTED_EMAIL]");
     }
   }
-  text = text
+  return text
     .replace(signedUrlPattern, "[REDACTED_URL]")
     .replace(bearerPattern, "Bearer [REDACTED_CREDENTIAL]")
-    .replace(jwtPattern, "[REDACTED_CREDENTIAL]")
+    .replace(jwtPattern, "[REDACTED_CREDENTIAL]");
+}
+
+export function truncateCodePoints(text: string, maxLength: number): string {
+  return Array.from(text).slice(0, maxLength).join("");
+}
+
+export function redactCrashLog(logText: string, extraEmails: readonly string[] = []): string {
+  const text = redactCredentials(logText, extraEmails)
     .replace(jsonSensitiveEmailPattern, "$1[REDACTED_EMAIL]$2")
     .replace(jsonSensitiveIdPattern, "$1[REDACTED_ID]$2")
     .replace(headerSensitiveIdPattern, "$1[REDACTED_ID]")
@@ -167,16 +174,10 @@ export function sanitizeComment(
   comment: string | undefined,
   testerEmail: string | undefined,
 ): string {
-  let text = (comment ?? "").trim();
+  const text = (comment ?? "").trim();
   if (!text) return "(No tester comment provided)";
-  if (testerEmail && testerEmail.trim().length >= 3) {
-    text = text.replace(new RegExp(escapeRegExp(testerEmail.trim()), "giu"), "[REDACTED_EMAIL]");
-  }
-  text = text
-    .replace(signedUrlPattern, "[REDACTED_URL]")
-    .replace(bearerPattern, "Bearer [REDACTED_CREDENTIAL]")
-    .replace(jwtPattern, "[REDACTED_CREDENTIAL]");
-  return Array.from(text).slice(0, 8_000).join("").trim() || "(No tester comment provided)";
+  const redacted = redactCredentials(text, testerEmail ? [testerEmail] : []);
+  return truncateCodePoints(redacted, 8_000).trim() || "(No tester comment provided)";
 }
 
 export function buildTestFlightTitle(
@@ -192,7 +193,7 @@ export function buildTestFlightTitle(
     .find((line) => line.length > 0 && line !== "(No tester comment provided)");
   if (firstLine) {
     const candidate = `${prefix}: ${firstLine}`;
-    return Array.from(candidate).slice(0, 120).join("").trimEnd();
+    return truncateCodePoints(candidate, 120).trimEnd();
   }
   const versionSuffix =
     appVersion && buildVersion
@@ -202,7 +203,7 @@ export function buildTestFlightTitle(
         : buildVersion
           ? ` (build ${buildVersion})`
           : "";
-  return Array.from(`${prefix} feedback${versionSuffix}`).slice(0, 120).join("").trimEnd();
+  return truncateCodePoints(`${prefix} feedback${versionSuffix}`, 120).trimEnd();
 }
 
 const backoffScheduleMs = [60_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_000] as const;

@@ -1,7 +1,11 @@
 import { base64ToBytes, bytesToBase64Url, sha256Hex } from "./crypto";
 import { readBoundedBody, readBoundedJson } from "./streams";
 import { asObject, attachmentLimits, detectAttachmentType } from "./feedback";
-import { maximumTestFlightScreenshots, type TestFlightSubmissionType } from "./testflight";
+import {
+  maximumTestFlightScreenshots,
+  truncateCodePoints,
+  type TestFlightSubmissionType,
+} from "./testflight";
 
 const defaultAppleApiBase = "https://api.appstoreconnect.apple.com";
 const maxApiResponseBytes = 4 * 1024 * 1024;
@@ -144,17 +148,23 @@ export async function createAppleJwt(
   return `${signingInput}.${bytesToBase64Url(signature)}`;
 }
 
-function resourcePath(submissionType: TestFlightSubmissionType): string {
-  return submissionType === "screenshot"
-    ? "betaFeedbackScreenshotSubmissions"
-    : "betaFeedbackCrashSubmissions";
+function submissionPath(
+  submissionType: TestFlightSubmissionType,
+  submissionId: string,
+  suffix = "",
+): string {
+  const resource =
+    submissionType === "screenshot"
+      ? "betaFeedbackScreenshotSubmissions"
+      : "betaFeedbackCrashSubmissions";
+  return `/v1/${resource}/${encodeURIComponent(submissionId)}${suffix}`;
 }
 
 function cleanString(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  return Array.from(trimmed).slice(0, maxLength).join("");
+  return truncateCodePoints(trimmed, maxLength);
 }
 
 async function appleFetch(
@@ -178,35 +188,43 @@ async function appleFetch(
   }
 }
 
+async function appleFetchJson(
+  credentials: AppleApiCredentials,
+  path: string,
+  now: number,
+  errorPrefix: "apple" | "apple_build" | "apple_crashlog",
+) {
+  const response = await appleFetch(credentials, path, "GET", now);
+  if (!response) return { status: "error", code: `${errorPrefix}_network_error` } as const;
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 404) return { status: "not_found" } as const;
+    return { status: "error", code: `${errorPrefix}_http_${response.status}` } as const;
+  }
+  const body = await readBoundedJson(response, maxApiResponseBytes);
+  if (!body.ok) {
+    const code =
+      body.reason === "too_large" && errorPrefix === "apple"
+        ? "apple_response_too_large"
+        : `${errorPrefix}_${body.reason}`;
+    return { status: "error", code } as const;
+  }
+  return { status: "ok", value: body.value } as const;
+}
+
 export async function fetchTestFlightSubmission(
   credentials: AppleApiCredentials,
   submissionType: TestFlightSubmissionType,
   submissionId: string,
   now: number,
 ): Promise<FetchSubmissionResult> {
-  const encodedId = encodeURIComponent(submissionId);
-  const subResponse = await appleFetch(
+  const subBody = await appleFetchJson(
     credentials,
-    `/v1/${resourcePath(submissionType)}/${encodedId}?include=build`,
-    "GET",
+    submissionPath(submissionType, submissionId, "?include=build"),
     now,
+    "apple",
   );
-  if (!subResponse) return { status: "error", code: "apple_network_error" };
-  if (subResponse.status === 404) {
-    await subResponse.body?.cancel();
-    return { status: "not_found" };
-  }
-  if (!subResponse.ok) {
-    const code = `apple_http_${subResponse.status}`;
-    await subResponse.body?.cancel();
-    return { status: "error", code };
-  }
-  const subBody = await readBoundedJson(subResponse, maxApiResponseBytes);
-  if (!subBody.ok)
-    return {
-      status: "error",
-      code: subBody.reason === "too_large" ? "apple_response_too_large" : "apple_invalid_json",
-    };
+  if (subBody.status !== "ok") return subBody;
   const subRoot = asObject(subBody.value);
   const subData = subRoot && asObject(subRoot.data);
   const subAttrs = (subData && asObject(subData.attributes)) ?? {};
@@ -229,28 +247,14 @@ export async function fetchTestFlightSubmission(
   }
 
   // Independently resolve the build -> app and preReleaseVersion from App Store Connect.
-  const buildResponse = await appleFetch(
+  const buildBody = await appleFetchJson(
     credentials,
     `/v1/builds/${encodeURIComponent(buildId)}?include=app,preReleaseVersion`,
-    "GET",
     now,
+    "apple_build",
   );
-  if (!buildResponse) return { status: "error", code: "apple_build_network_error" };
-  if (buildResponse.status === 404) {
-    await buildResponse.body?.cancel();
-    return { status: "error", code: "apple_build_not_found" };
-  }
-  if (!buildResponse.ok) {
-    const code = `apple_build_http_${buildResponse.status}`;
-    await buildResponse.body?.cancel();
-    return { status: "error", code };
-  }
-  const buildBody = await readBoundedJson(buildResponse, maxApiResponseBytes);
-  if (!buildBody.ok)
-    return {
-      status: "error",
-      code: buildBody.reason === "too_large" ? "apple_build_too_large" : "apple_build_invalid_json",
-    };
+  if (buildBody.status === "not_found") return { status: "error", code: "apple_build_not_found" };
+  if (buildBody.status === "error") return buildBody;
   const buildRoot = asObject(buildBody.value);
   const buildData = buildRoot && asObject(buildRoot.data);
   const buildAttrs = (buildData && asObject(buildData.attributes)) ?? {};
@@ -318,29 +322,14 @@ export async function fetchTestFlightCrashLog(
   submissionId: string,
   now: number,
 ): Promise<FetchCrashLogResult> {
-  const response = await appleFetch(
+  const body = await appleFetchJson(
     credentials,
-    `/v1/betaFeedbackCrashSubmissions/${encodeURIComponent(submissionId)}/crashLog`,
-    "GET",
+    submissionPath("crash", submissionId, "/crashLog"),
     now,
+    "apple_crashlog",
   );
-  if (!response) return { status: "error", code: "apple_crashlog_network_error" };
-  if (response.status === 404) {
-    await response.body?.cancel();
-    return { status: "absent" };
-  }
-  if (!response.ok) {
-    const code = `apple_crashlog_http_${response.status}`;
-    await response.body?.cancel();
-    return { status: "error", code };
-  }
-  const body = await readBoundedJson(response, maxApiResponseBytes);
-  if (!body.ok)
-    return {
-      status: "error",
-      code:
-        body.reason === "too_large" ? "apple_crashlog_too_large" : "apple_crashlog_invalid_json",
-    };
+  if (body.status === "not_found") return { status: "absent" };
+  if (body.status === "error") return body;
   const root = asObject(body.value);
   if (!root) return { status: "error", code: "apple_crashlog_invalid_payload" };
   if (root.data === null) return { status: "absent" };
@@ -398,7 +387,7 @@ export async function deleteTestFlightSubmission(
 ): Promise<DeleteSubmissionResult> {
   const response = await appleFetch(
     credentials,
-    `/v1/${resourcePath(submissionType)}/${encodeURIComponent(submissionId)}`,
+    submissionPath(submissionType, submissionId),
     "DELETE",
     now,
   );
@@ -417,7 +406,7 @@ export async function confirmTestFlightSubmissionAbsent(
 ): Promise<ConfirmAbsenceResult> {
   const response = await appleFetch(
     credentials,
-    `/v1/${resourcePath(submissionType)}/${encodeURIComponent(submissionId)}`,
+    submissionPath(submissionType, submissionId),
     "GET",
     now,
   );

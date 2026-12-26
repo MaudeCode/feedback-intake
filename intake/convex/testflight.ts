@@ -240,6 +240,26 @@ export const stageAsset = internalMutation({
   },
 });
 
+export async function scheduleFetchRetry(
+  ctx: MutationCtx,
+  submission: Submission,
+  errorCode: string,
+  now: number,
+  extraPatch: Pick<Submission, "reportId"> = {},
+) {
+  const nextAttemptAt = now + retryDelayMs(submission.attempts);
+  await patchSubmission(ctx, submission, {
+    ...extraPatch,
+    status: "fetch_failed",
+    lastError: errorCode,
+    leaseUntil: undefined,
+    nextAttemptAt,
+  });
+  await ctx.scheduler.runAt(nextAttemptAt, internal.testflightActions.fetchSubmission, {
+    testflightId: submission._id,
+  });
+}
+
 export const recordFetchFailure = internalMutation({
   args: {
     ...fetchAttempt,
@@ -250,17 +270,7 @@ export const recordFetchFailure = internalMutation({
   handler: async (ctx, { testflightId, attempt, errorCode, now }) => {
     const row = await ctx.db.get(testflightId);
     if (!ownsFetch(row, attempt)) return null;
-    const delay = retryDelayMs(row.attempts);
-    const nextAttemptAt = now + delay;
-    await patchSubmission(ctx, row, {
-      status: "fetch_failed",
-      lastError: errorCode,
-      leaseUntil: undefined,
-      nextAttemptAt,
-    });
-    await ctx.scheduler.runAt(nextAttemptAt, internal.testflightActions.fetchSubmission, {
-      testflightId: row._id,
-    });
+    await scheduleFetchRetry(ctx, row, errorCode, now);
     return null;
   },
 });
@@ -498,6 +508,33 @@ export const completeCleanup = internalMutation({
   },
 });
 
+async function sweepStage(
+  ctx: MutationCtx,
+  status: (typeof activeStatuses)[number],
+  now: number,
+  cursor: string | null,
+) {
+  const submissions = ctx.db.query("testflightSubmissions");
+  const due =
+    status === "fetching" || status === "cleanup_running"
+      ? submissions.withIndex("by_status_and_lease_until", (q) =>
+          q.eq("status", status).lte("leaseUntil", now),
+        )
+      : submissions.withIndex("by_status_and_next_attempt", (q) =>
+          q.eq("status", status).lte("nextAttemptAt", now),
+        );
+  const { page, continueCursor, isDone } = await due.paginate({
+    cursor,
+    numItems: sweepBatchSize,
+  });
+  const fetch = isFetchStatus(status);
+  const action = fetch
+    ? internal.testflightActions.fetchSubmission
+    : internal.testflightActions.cleanupSubmission;
+  for (const row of page) await ctx.scheduler.runAfter(0, action, { testflightId: row._id });
+  return { fetch, count: page.length, continueCursor, isDone };
+}
+
 export const sweepPending = internalMutation({
   args: { cutoff: v.optional(v.number()), cursors: v.optional(v.record(v.string(), v.string())) },
   returns: v.object({ scheduledFetches: v.number(), scheduledCleanups: v.number() }),
@@ -509,28 +546,16 @@ export const sweepPending = internalMutation({
     const next: Record<string, string> = {};
     for (const status of activeStatuses) {
       if (cursors && cursors[status] === undefined) continue;
-      const submissions = ctx.db.query("testflightSubmissions");
-      const due =
-        status === "fetching" || status === "cleanup_running"
-          ? submissions.withIndex("by_status_and_lease_until", (q) =>
-              q.eq("status", status).lte("leaseUntil", now),
-            )
-          : submissions.withIndex("by_status_and_next_attempt", (q) =>
-              q.eq("status", status).lte("nextAttemptAt", now),
-            );
-      const { page, continueCursor, isDone } = await due.paginate({
-        cursor: cursors?.[status] ?? null,
-        numItems: sweepBatchSize,
-      });
-      const fetch = isFetchStatus(status);
-      const action = fetch
-        ? internal.testflightActions.fetchSubmission
-        : internal.testflightActions.cleanupSubmission;
-      for (const row of page) await ctx.scheduler.runAfter(0, action, { testflightId: row._id });
-      if (fetch) scheduledFetches += page.length;
-      else scheduledCleanups += page.length;
+      const { fetch, count, continueCursor, isDone } = await sweepStage(
+        ctx,
+        status,
+        now,
+        cursors?.[status] ?? null,
+      );
+      if (fetch) scheduledFetches += count;
+      else scheduledCleanups += count;
       if (!isDone) next[status] = continueCursor;
-      if (page.length === sweepBatchSize) full = true;
+      if (count === sweepBatchSize) full = true;
     }
     if (full || Object.keys(next).length)
       await ctx.scheduler.runAfter(0, internal.testflight.sweepPending, {
