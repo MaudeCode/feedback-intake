@@ -1,8 +1,15 @@
-"use node";
-
 import { randomBytes } from "node:crypto";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
-import type { Doc } from "../_generated/dataModel";
+
+export const slots = 64;
+const plaintextBytes = 3056;
+
+type Receipt = {
+  appSlug: string;
+  publicKey: string;
+  inbox?: { ticketId: string; kanvilProjectId: string };
+  expiresAt: number;
+};
 
 const suite = new CipherSuite({
   kem: new DhkemP256HkdfSha256(),
@@ -14,18 +21,16 @@ const suite = new CipherSuite({
  * The publisher must recheck the receipt and revision when committing to the feed.
  */
 export async function sealFeedbackUpdate(
-  receipt: Pick<Doc<"feedbackFollows">, "appSlug" | "publicKey" | "inbox" | "expiresAt"> | null,
+  receipt: Receipt | null,
   publisher: { keyId: string; key: CryptoKeyPair },
-  update: { previousRevision: number; revision: number; payload: Uint8Array; padded?: boolean },
+  update: { revision: number; payload: Uint8Array },
   now: number,
 ) {
   if (!receipt?.inbox || receipt.expiresAt <= now) return null;
-  const { previousRevision, revision, payload } = update;
+  const { revision, payload } = update;
   if (
-    !Number.isSafeInteger(previousRevision) ||
-    previousRevision < 0 ||
     !Number.isSafeInteger(revision) ||
-    revision <= previousRevision ||
+    revision < 1 ||
     revision > 0xffffffff ||
     payload.length > 4096 ||
     !/^[A-Za-z0-9_-]{1,32}$/u.test(publisher.keyId) ||
@@ -38,8 +43,8 @@ export async function sealFeedbackUpdate(
   const info = Buffer.from(`feedback-update/v1\n${receipt.appSlug}\n${publisher.keyId}`);
   const message = JSON.stringify({ revision, payload: Buffer.from(payload).toString("base64") });
   // ASCII JSON whitespace keeps v1 readable and hides revision and history lengths.
-  if (update.padded && message.length > 3056) throw new Error("Update exceeds feed budget");
-  const plaintext = Buffer.from(update.padded ? message.padEnd(3056) : message);
+  if (message.length > plaintextBytes) throw new Error("Update exceeds feed budget");
+  const plaintext = Buffer.from(message.padEnd(plaintextBytes));
   const { enc, ct } = await suite.seal(
     { recipientPublicKey, senderKey: publisher.key, info },
     plaintext,
@@ -59,7 +64,7 @@ export async function dummyFeedbackUpdate(keyId: string) {
     version: 1 as const,
     keyId,
     enc: Buffer.from(await suite.kem.serializePublicKey(publicKey)).toString("base64"),
-    // 3056 padded plaintext bytes plus the 16-byte AES-GCM tag.
-    ciphertext: randomBytes(3072).toString("base64"),
+    // Include the 16-byte AES-GCM tag.
+    ciphertext: randomBytes(plaintextBytes + 16).toString("base64"),
   };
 }

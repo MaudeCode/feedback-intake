@@ -58,7 +58,7 @@ async function refusedStartup(env: Record<string, string>) {
   }
 }
 
-it.each([...forbidden, "TESTFLIGHT_WEBHOOK_SECRET_XENON"])(
+it.each([...new Set([...forbidden, "PUBLISHER_CONFIG", "TESTFLIGHT_WEBHOOK_SECRET_XENON"])])(
   "refuses to start with %s, naming it without its value",
   async (name) => {
     const output = await refusedStartup({

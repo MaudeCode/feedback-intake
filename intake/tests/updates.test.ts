@@ -2,7 +2,7 @@ import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/c
 import { createECDH } from "node:crypto";
 import { expect, it } from "vitest";
 import { bucketKey, maximumDepth } from "../convex/lib/feed";
-import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates";
+import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../publisher/updates";
 import feed from "./feed-v1.json";
 import fixture from "./update-v1.json";
 
@@ -39,7 +39,7 @@ it("reproduces the CryptoKit v1 fixture and opens a fresh authenticated update",
     inbox: { ticketId: "1", kanvilProjectId: "project" },
   };
   const key = { keyId: "next", key: publisher };
-  const update = { previousRevision: 6, revision: 7, payload: Buffer.from("ok") };
+  const update = { revision: 7, payload: Buffer.from("ok") };
   const sealed = await sealFeedbackUpdate(receipt, key, update, 99);
   expect(sealed).toMatchObject({ version: 1, keyId: "next" });
   const open = (senderPublicKey: CryptoKey) =>
@@ -47,14 +47,19 @@ it("reproduces the CryptoKit v1 fixture and opens a fresh authenticated update",
       { recipientKey: recipient, senderPublicKey, info, enc: Buffer.from(sealed!.enc, "base64") },
       Buffer.from(sealed!.ciphertext, "base64"),
     );
-  expect(Buffer.from(await open(publisher.publicKey))).toEqual(message);
+  expect(Buffer.from(await open(publisher.publicKey)).toString()).toBe(
+    message.toString().padEnd(3056),
+  );
   await expect(open((await pair(4)).publicKey)).rejects.toThrow();
   expect(await sealFeedbackUpdate(null, key, update, 99)).toBeNull();
   expect(await sealFeedbackUpdate(receipt, key, update, 100)).toBeNull();
-  for (const revision of [6, 0x100000000])
+  for (const revision of [0, 1.5, 0x100000000])
     await expect(sealFeedbackUpdate(receipt, key, { ...update, revision }, 99)).rejects.toThrow(
       "Invalid feedback update",
     );
+  await expect(
+    sealFeedbackUpdate(receipt, key, { revision: 0xffffffff, payload: Buffer.alloc(2300) }, 99),
+  ).rejects.toThrow("Update exceeds feed budget");
 });
 
 it("pads with dummies shaped exactly like a padded sealed update", async () => {
@@ -67,7 +72,7 @@ it("pads with dummies shaped exactly like a padded sealed update", async () => {
     expiresAt: 100,
     inbox: { ticketId: "1", kanvilProjectId: "project" },
   };
-  const update = { previousRevision: 0, revision: 1, payload: Buffer.from("ok"), padded: true };
+  const update = { revision: 1, payload: Buffer.from("ok") };
   const real = (await sealFeedbackUpdate(
     receipt,
     { keyId: "next", key: await pair(2) },

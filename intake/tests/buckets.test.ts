@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { depthFor } from "../convex/lib/feed";
-import { dummyFeedbackUpdate } from "../convex/lib/updates";
+import { dummyFeedbackUpdate } from "../publisher/updates";
 import { createHash } from "node:crypto";
 import { internal } from "../convex/_generated/api";
 import { createBackend, type Backend, now, operatorToken } from "./intakeFixture";

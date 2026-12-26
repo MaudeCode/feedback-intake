@@ -23,7 +23,7 @@ if [[ "$status" != 2 || "$log" != *"missing KANVIL_URL"* ]]; then
 fi
 
 token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-# The isolated publisher must load the shared receipt library and fail closed without configuration.
+# The isolated publisher must load its sealing module and fail closed without configuration.
 status=0
 log=$(run --network none "$ref" node publisher/main.ts 2>&1) || status=$?
 if [[ "$status" != 1 || "$log" != "Feedback publisher configuration invalid" ]]; then
