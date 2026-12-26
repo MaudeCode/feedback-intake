@@ -12,13 +12,15 @@ async function mediaStubs() {
   const directory = await mkdtemp(join(tmpdir(), "feedback-media-stubs-"));
   const stub = (source: string) =>
     `#!${process.execPath}\nconst fs = require("node:fs");\nconst path = require("node:path");\n` +
+    // CoreFoundation adds this key after launch even with an empty child environment.
+    `if (process.platform === "darwin") delete process.env.__CF_USER_TEXT_ENCODING;\n` +
     `const args = process.argv.slice(2);\nfs.appendFileSync(path.join(__dirname, "env.log"), JSON.stringify({ ...process.env, tool: path.basename(process.argv[1]) }) + "\\n");\n${source}\n`;
   await writeFile(
     join(directory, "ffprobe"),
     stub(`const input = fs.readFileSync(args.at(-1), "utf8");
-const [width, height] = input.startsWith("HUGE") ? [10001, 10000] : [64, 64];
+const [width, height] = input.startsWith("HUGE") ? [10001, 10000] : input.startsWith("ZERO") ? [0, 64] : input.startsWith("MISSING") ? [64, undefined] : [64, 64];
 const grid = (index, primary) => ({ index, type: "Tile Grid", disposition: { default: primary ? 1 : 0 }, components: [{ width, height }] });
-const groups = input.startsWith("GRIDHEIC") ? [grid(0, true)] : input.startsWith("GAINHEIC") ? [grid(0, false), grid(1, true)] : [];
+const groups = input.startsWith("NEGATIVE") ? [grid(-1, true)] : input.startsWith("GRIDHEIC") ? [grid(0, true)] : input.startsWith("GAINHEIC") ? [grid(0, false), grid(1, true)] : [];
 process.stdout.write(JSON.stringify({ streams: [{ codec_type: "video", width, height }], stream_groups: groups,
   format: { duration: input.startsWith("LONG") ? "300" : "3.2" } }));`),
   );

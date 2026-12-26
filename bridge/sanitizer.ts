@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import sharp from "sharp";
@@ -26,18 +26,30 @@ export const maxInputBytes: Record<string, number> = {
   "video/webm": 20_000_000,
 };
 const run = promisify(execFile);
+const mediaOptions = (timeout: number, directory: string) => ({
+  env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: directory },
+  timeout,
+  killSignal: "SIGKILL" as const,
+  maxBuffer: 1_000_000,
+});
 const probe = (args: string[]) =>
-  run("ffprobe", ["-v", "error", ...args], {
-    timeout: 30_000,
-    killSignal: "SIGKILL",
-    maxBuffer: 1_000_000,
-  });
+  run("ffprobe", ["-v", "error", ...args], mediaOptions(30_000, tmpdir()));
 
 type Sanitized = { contentType: OutputType; data: Buffer };
 // Its message is the DropReason.
 class Dropped extends Error {}
 
-const images = new Set(["image/png", "image/jpeg", "image/heic", "image/webp"]);
+function checkPixels(pixels: number) {
+  if (!(pixels > 0)) throw new Dropped("failed validation");
+  if (pixels > maxInputPixels) throw new Dropped("too large");
+}
+
+const imageFormats: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpeg",
+  "image/webp": "webp",
+  "image/heic": "png", // decodeHeic supplies a PNG to sharp.
+};
 // Forcing the demuxer keeps ffmpeg from treating a crafted upload as a playlist or another container.
 const demuxers: Record<string, string> = {
   "video/mp4": "mov",
@@ -51,13 +63,13 @@ async function sanitizeImage(input: Buffer, contentType: string): Promise<Saniti
   const options = { limitInputPixels: maxInputPixels, failOn: "error" } as const;
   let pixels: number;
   try {
-    const { width, height } = await sharp(input, { limitInputPixels: false }).metadata();
+    const { width, height, format } = await sharp(input, { limitInputPixels: false }).metadata();
+    if (format !== imageFormats[contentType]) throw new Error();
     pixels = width * height;
   } catch {
     throw new Dropped("failed validation");
   }
-  if (!(pixels > 0)) throw new Dropped("failed validation");
-  if (pixels > maxInputPixels) throw new Dropped("too large");
+  checkPixels(pixels);
   const png = contentType === "image/png";
   let data: Buffer;
   try {
@@ -101,13 +113,13 @@ async function decodeHeic(input: string, output: string): Promise<Buffer> {
     pixels = Math.max(0, ...sizes.map(({ width = 0, height = 0 }) => width * height));
     const grids = (parsed.stream_groups ?? []).filter((group) => group.type === "Tile Grid");
     const grid = grids.find((group) => group.disposition?.default) ?? grids[0];
-    if (grid && !Number.isSafeInteger(grid.index)) throw new Error();
+    if (grid && (grid.index === undefined || !Number.isSafeInteger(grid.index) || grid.index < 0))
+      throw new Error();
     primary = grid ? `[0:g:${grid.index}]` : "[0:v:0]";
   } catch {
     throw new Dropped("failed validation");
   }
-  if (!(pixels > 0)) throw new Dropped("failed validation");
-  if (pixels > maxInputPixels) throw new Dropped("too large");
+  checkPixels(pixels);
   try {
     await run(
       "ffmpeg",
@@ -130,7 +142,7 @@ async function decodeHeic(input: string, output: string): Promise<Buffer> {
         "rgb24",
         output,
       ],
-      { timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 1_000_000 },
+      mediaOptions(60_000, dirname(output)),
     );
     return await readFile(output);
   } catch {
@@ -146,24 +158,30 @@ async function sanitizeVideo(
 ): Promise<Sanitized> {
   const source = ["-protocol_whitelist", "file", "-f", demuxers[contentType]!, "-i", input];
   let duration: number;
+  let pixels: number;
   try {
     const { stdout } = await probe([
       "-show_entries",
-      "stream=codec_type:format=duration",
+      "stream=codec_type,width,height:format=duration",
       "-of",
       "json",
       ...source,
     ]);
     const parsed = JSON.parse(stdout) as {
-      streams?: Array<{ codec_type?: string }>;
+      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
       format?: { duration?: string };
     };
-    if (parsed.streams?.filter((stream) => stream.codec_type === "video").length !== 1)
+    const videos = parsed.streams?.filter((stream) => stream.codec_type === "video");
+    if (videos?.length !== 1) throw new Error();
+    const { width = 0, height = 0 } = videos[0];
+    if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0)
       throw new Error();
+    pixels = width * height;
     duration = Number(parsed.format?.duration);
   } catch {
     throw new Dropped("failed validation");
   }
+  checkPixels(pixels);
   if (!(duration > 0)) throw new Dropped("failed validation");
   if (duration > maxVideoSeconds) throw new Dropped("too long");
   const rate = Math.min(2_500_000, Math.floor((9_000_000 * 8) / duration));
@@ -177,6 +195,8 @@ async function sanitizeVideo(
         ...source,
         "-map",
         "0:v:0",
+        "-t",
+        "121",
         "-an",
         "-sn",
         "-dn",
@@ -202,7 +222,7 @@ async function sanitizeVideo(
         "+faststart",
         output,
       ],
-      { timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 1_000_000 },
+      mediaOptions(180_000, dirname(output)),
     );
   } catch {
     throw new Dropped("failed validation");
@@ -224,7 +244,7 @@ async function sanitize(input: Buffer, contentType: string, directory: string): 
       contentType,
     );
   }
-  if (images.has(contentType)) return await sanitizeImage(input, contentType);
+  if (Object.hasOwn(imageFormats, contentType)) return await sanitizeImage(input, contentType);
   if (Object.hasOwn(demuxers, contentType)) {
     return await sanitizeVideo(await staged(), join(directory, "output.mp4"), contentType);
   }
@@ -254,9 +274,14 @@ export function createSanitizerServer(token: string): Server {
     let result: Sanitized | { dropped: DropReason };
     try {
       const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const input = Buffer.concat(chunks);
-      if (input.length !== length) return refuse(400);
+      let total = 0;
+      for await (const chunk of request) {
+        total += chunk.length;
+        if (total > limit) return refuse(413);
+        chunks.push(chunk as Buffer);
+      }
+      if (total !== length) return refuse(400);
+      const input = Buffer.concat(chunks, total);
       const directory = await mkdtemp(join(tmpdir(), "sanitize-"));
       try {
         result = await sanitize(input, contentType, directory);
@@ -282,7 +307,7 @@ export function createSanitizerServer(token: string): Server {
       })
       .end(result.data);
   };
-  return createServer((request, response) => {
+  return createServer({ requestTimeout: 60_000, maxHeaderSize: 8_192 }, (request, response) => {
     void handle(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500, { connection: "close" }).end();
     });
@@ -294,6 +319,8 @@ export const forbidden = [
   "RELAY_URL",
   "RELAY_SYNC_URL",
   "FEEDBACK_OPERATOR_TOKEN",
+  "FEEDBACK_OPERATOR_TOKEN_SHA256",
+  "CONVEX_DEPLOY_KEY",
   "PUBLISHER_CONFIG",
   "KANVIL_URL",
   "KANVIL_INTAKE_KEY",
@@ -308,7 +335,12 @@ export const forbidden = [
   "TESTFLIGHT_WEBHOOK_SECRET",
 ];
 
-const forbiddenPrefixes = ["APP_STORE_CONNECT_", "TESTFLIGHT_WEBHOOK_SECRET_"];
+const forbiddenPrefixes = [
+  "APP_STORE_CONNECT_",
+  "TESTFLIGHT_WEBHOOK_SECRET_",
+  "FEEDBACK_PUBLISHER_",
+  "WAKE_",
+];
 
 async function main(): Promise<number> {
   for (const name of Object.keys(process.env)) {
@@ -322,7 +354,6 @@ async function main(): Promise<number> {
     console.error("Feedback sanitizer: missing SANITIZER_TOKEN");
     return 2;
   }
-  // ffmpeg and ffprobe inherit this environment; they never need the token.
   delete process.env.SANITIZER_TOKEN;
   const port = process.env.SANITIZER_PORT?.trim() || "8080";
   if (!/^(0|[1-9][0-9]{0,4})$/.test(port) || Number(port) > 65_535) {

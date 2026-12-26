@@ -377,7 +377,7 @@ it("validates single-source and multi-source configuration strictly without leak
       { ...base, HEALTH_PORT: "8080", BRIDGE_SOURCES: JSON.stringify([source]) },
       "missing DELIVERYZ_TOKEN",
     );
-    const valid = readConfig({
+    const single = {
       KANVIL_URL: "http://kanvil.local/",
       SANITIZER_URL: "http://sanitizer.local/",
       SANITIZER_TOKEN: sanitizerToken,
@@ -386,10 +386,16 @@ it("validates single-source and multi-source configuration strictly without leak
       KANVIL_PROJECT_ID: "p1",
       KANVIL_INTAKE_KEY: intakeKey,
       FEEDBACK_APP_ID: "xenon",
-    });
+    };
+    reject({ ...single, HEALTH_PORT: "8080" }, "missing DELIVERYZ_TOKEN");
+    expect(
+      readConfig({ ...single, HEALTH_PORT: "8080", DELIVERYZ_TOKEN: deliveryzToken }),
+    ).toMatchObject({ deliveryzToken });
+    const valid = readConfig(single);
     expect(typeof valid).toBe("object");
     if (typeof valid === "object") {
       expect(valid.multiSource).toBe(false);
+      expect(valid.deliveryzToken).toBeUndefined();
       expect(valid.sources[0]?.appId).toBe("xenon");
     }
   } finally {
@@ -459,7 +465,12 @@ describe("watch and multi-source /deliveryz", () => {
 
   it("reflects current readiness on /healthz", async () => {
     let ready = false;
-    const origin = localOrigin(await serveHealth(0, () => ready));
+    const http = await serveHealth(0, () => ready);
+    const origin = localOrigin(http);
+    expect(
+      (await fetch(origin + "/healthz", { headers: { "x-padding": "x".repeat(8192) } })).status,
+    ).toBe(431);
+    expect(http.requestTimeout).toBe(15_000);
     const health = async () => {
       const r = await fetch(origin + "/healthz");
       return [r.status, await r.text()];
@@ -548,6 +559,13 @@ describe("watch and multi-source /deliveryz", () => {
     );
 
     expect((await fetch(`${origin}/deliveryz`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${origin}/deliveryz`, {
+          headers: { authorization: `Bearer ${deliveryzToken} extra` },
+        })
+      ).status,
+    ).toBe(401);
     const response = await fetch(`${origin}/deliveryz`, {
       headers: { authorization: `Bearer ${deliveryzToken}` },
     });
@@ -618,4 +636,43 @@ it("delivers ordinary reports with a reason for each dropped attachment", async 
       "| 3 | dropped: too long |",
     ].join("\n"),
   );
+});
+
+it.each(["pending", "ticket"])("withholds acknowledgement for oversized %s JSON", async (stage) => {
+  const item = report();
+  const events: unknown[] = [];
+  let oversize = true;
+  const url = await server(async (req, res) => {
+    const path = new URL(req.url!, "http://fixture").pathname;
+    if (path === "/v1/feedback/pending") {
+      if (oversize && stage === "pending") res.write(" ".repeat(4 * 1024 * 1024));
+      res.end(JSON.stringify({ reports: [item] }));
+    } else if (path === "/api/v1/projects/inbox/tickets") {
+      await readJson(req);
+      if (oversize && stage === "ticket") res.write(" ".repeat(1024 * 1024));
+      res.end(JSON.stringify({ id: "ticket", key: "IN-1" }));
+    } else {
+      events.push([path, await readJson(req)]);
+      res.end("{}");
+    }
+  });
+  const deliver = () =>
+    deliverSource(
+      { kanvilUrl: url, sanitizerUrl: sanitizer.url, sanitizerToken },
+      {
+        name: "one",
+        relayUrl: url,
+        operatorToken,
+        kanvilProjectId: "inbox",
+        kanvilIntakeKey: intakeKey,
+      },
+    );
+  const base = "/v1/feedback/" + item.reportId;
+  expect(await deliver()).toBe(1);
+  expect(events).toEqual(
+    stage === "pending" ? [] : [[base + "/defer", { failureStage: "ticket_creation" }]],
+  );
+  oversize = false;
+  expect(await deliver()).toBe(0);
+  expect(events.at(-1)).toEqual([base + "/ack", { ticketKey: "IN-1" }]);
 });

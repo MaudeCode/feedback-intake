@@ -72,7 +72,7 @@ Enrolling a new app requires configuration only—no code changes:
 
 ## Delivery health and observability
 
-All status endpoints require operator authentication (`Authorization: Bearer <token>`) and omit credentials, emails, and signed URLs:
+All status endpoints require `Authorization: Bearer <token>` and omit credentials, emails, and signed URLs. Use the operator token for intake. Whenever `HEALTH_PORT` is configured, set a dedicated `DELIVERYZ_TOKEN` for the bridge and use it for `/deliveryz`, including in single-source mode.
 
 - **`GET /v1/feedback/queue-status?appId=<appSlug>`** — Reports `oldestPendingCreatedAt`, `lastSuccessfulDeliveryAt`, `failureStage`, and an optional `testflight` summary (`pendingFetch`, `failedFetch`, `pendingCleanup`, `failedCleanup`) whenever TestFlight fetch or cleanup work is pending or failing.
 - **`GET /v1/testflight/status?appId=<appSlug>`** — Lists active or failing TestFlight submissions (`submissionType`, `submissionId`, `status`, `attempts`, `cleanupAttempts`, `ticketKey`, `lastError`, `receivedAt`, `verifiedAt`, `nextAttemptAt`).

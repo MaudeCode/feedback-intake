@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { dirname } from "node:path";
 import sharp from "sharp";
 import { expect, it, vi } from "vitest";
 
@@ -58,17 +59,24 @@ async function refusedStartup(env: Record<string, string>) {
   }
 }
 
-it.each([...new Set([...forbidden, "PUBLISHER_CONFIG", "TESTFLIGHT_WEBHOOK_SECRET_XENON"])])(
-  "refuses to start with %s, naming it without its value",
-  async (name) => {
-    const output = await refusedStartup({
-      SANITIZER_TOKEN: sanitizerToken,
-      [name]: "synthetic-forbidden-value",
-    });
-    expect(output).toContain(name);
-    expect(output).not.toContain("synthetic-forbidden-value");
-  },
-);
+it.each([
+  ...new Set([
+    ...forbidden,
+    "PUBLISHER_CONFIG",
+    "TESTFLIGHT_WEBHOOK_SECRET_XENON",
+    "FEEDBACK_PUBLISHER_KEY",
+    "WAKE_SECRET",
+    "FEEDBACK_OPERATOR_TOKEN_SHA256",
+    "CONVEX_DEPLOY_KEY",
+  ]),
+])("refuses to start with %s, naming it without its value", async (name) => {
+  const output = await refusedStartup({
+    SANITIZER_TOKEN: sanitizerToken,
+    [name]: "synthetic-forbidden-value",
+  });
+  expect(output).toContain(name);
+  expect(output).not.toContain("synthetic-forbidden-value");
+});
 
 it("refuses to start without SANITIZER_TOKEN", async () => {
   expect(await refusedStartup({})).toContain("missing SANITIZER_TOKEN");
@@ -161,7 +169,46 @@ it("drops unsafe or unusable attachments with a fixed reason", async () => {
   expect(await readdir(sanitizer.temp)).toEqual([]);
 });
 
-it("transcodes video with file-only access and no sanitizer token in either media process", async () => {
+it.each([
+  ["HUGE", "too large"],
+  ["ZERO", "failed validation"],
+  ["MISSING", "failed validation"],
+])("rejects %s video dimensions before transcoding", async (prefix, reason) => {
+  expect(await dropped(Buffer.from(prefix), "video/mp4")).toBe(reason);
+  expect(await sanitizer.stubs.calls()).toEqual([]);
+});
+
+it("rejects a negative HEIC grid index before decoding", async () => {
+  const heic = Buffer.concat([Buffer.from("NEGATIVE"), await image(40, 30).png().toBuffer()]);
+  expect(await dropped(heic, "image/heic")).toBe("failed validation");
+  expect(await sanitizer.stubs.calls()).toEqual([]);
+});
+
+it("rejects SVG and mismatched raster formats", async () => {
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>',
+  );
+  const png = await image(20, 20).png().toBuffer();
+  for (const [bytes, type] of [
+    [svg, "image/png"],
+    [png, "image/jpeg"],
+    [png, "image/webp"],
+  ] as const) {
+    expect(await dropped(bytes, type)).toBe("failed validation");
+  }
+  expect((await kept(png, "image/png")).type).toBe("image/png");
+});
+
+async function expectMediaEnvironment(args: string[]) {
+  const directory = dirname(args.at(-1)!);
+  expect(dirname(directory)).toBe(sanitizer.temp);
+  expect(await sanitizer.stubs.environments()).toEqual([
+    { tool: "ffprobe", PATH: sanitizer.stubs.path, TMPDIR: sanitizer.temp },
+    { tool: "ffmpeg", PATH: sanitizer.stubs.path, TMPDIR: directory },
+  ]);
+}
+
+it("transcodes video with file-only access, bounded duration and isolated processes", async () => {
   const video = await kept(Buffer.from("synthetic clip"), "video/quicktime");
   expect(video.type).toBe("video/mp4");
   const ffmpeg = JSON.parse(video.body.toString()) as string[];
@@ -175,9 +222,10 @@ it("transcodes video with file-only access and no sanitizer token in either medi
     "mov",
   ]);
 
-  const environments = await sanitizer.stubs.environments();
-  expect(environments.map((env) => env.tool)).toEqual(["ffprobe", "ffmpeg"]);
-  for (const env of environments) expect(env).not.toHaveProperty("SANITIZER_TOKEN");
+  const duration = ffmpeg.indexOf("-t");
+  expect(duration).toBeGreaterThan(ffmpeg.indexOf("-i"));
+  expect(ffmpeg[duration + 1]).toBe("121");
+  await expectMediaEnvironment(ffmpeg);
 });
 
 it.each([
@@ -194,6 +242,7 @@ it.each([
     height: 30,
   });
   const [args] = await sanitizer.stubs.calls();
+  await expectMediaEnvironment(args);
   expect(args[args.indexOf("-filter_complex") + 1]).toBe(
     stream + "scale=2560:2560:force_original_aspect_ratio=decrease[out]",
   );
@@ -232,8 +281,8 @@ async function pngEndpoint() {
   const url = (await listen(http)) + "/v1/sanitize?type=image%2Fpng";
   const png = await image(20, 20).png().toBuffer();
   const headers = { authorization: "Bearer " + sanitizerToken };
-  const post = async () => {
-    const response = await fetch(url, { method: "POST", headers, body: Uint8Array.from(png) });
+  const post = async (data = png) => {
+    const response = await fetch(url, { method: "POST", headers, body: Uint8Array.from(data) });
     await response.arrayBuffer();
     return response.status;
   };
@@ -269,5 +318,22 @@ it("rejects a truncated stream and releases the busy lock", async () => {
     request.headers["content-length"] = String(png.length + 1);
   });
   expect(await post()).toBe(400);
+  expect(await post()).toBe(200);
+});
+
+it("limits sanitizer headers and request duration", async () => {
+  const { http, url, post } = await pngEndpoint();
+  expect((await fetch(url, { headers: { "x-padding": "x".repeat(8192) } })).status).toBe(431);
+  expect(http.requestTimeout).toBe(60_000);
+  expect(await post()).toBe(200);
+});
+
+it("caps streamed bytes independently of the declared size and releases the slot", async () => {
+  const { http, post } = await pngEndpoint();
+  // Override the parsed header as in the short-stream case above.
+  http.prependOnceListener("request", (request) => {
+    request.headers["content-length"] = "1";
+  });
+  expect(await post(Buffer.alloc(maxInputBytes["image/png"]! + 1))).toBe(413);
   expect(await post()).toBe(200);
 });

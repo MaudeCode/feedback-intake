@@ -61,6 +61,16 @@ export async function download(response: Response, limit: number): Promise<Buffe
   return Buffer.concat(chunks);
 }
 
+// Allow room for 50 reports (32 KiB each) plus queue metadata. Kanvil returns only ticket or attachment metadata.
+const maxPendingBytes = 4 * 1024 * 1024;
+const maxKanvilBytes = 1024 * 1024;
+
+export async function downloadJson(response: Response, limit: number): Promise<unknown> {
+  const data = await download(response, limit);
+  if (!data) throw new Error("JSON response too large");
+  return JSON.parse(data.toString());
+}
+
 async function downloadVerified(
   url: string,
   token: string,
@@ -93,7 +103,7 @@ async function sanitized(
   );
   const type = response.headers.get("content-type") ?? "";
   if (type === "application/json") {
-    const { dropped } = JSON.parse((await download(response, 1_000))?.toString() ?? "") as {
+    const { dropped } = (await downloadJson(response, 1_000)) as {
       dropped?: unknown;
     };
     if (!(dropReasons as readonly unknown[]).includes(dropped)) throw new Error();
@@ -180,7 +190,7 @@ async function verifyKanvilTestFlightDelivery(
 ) {
   const ticketUrl = `${project}/tickets/${encodeURIComponent(ticket.id)}`;
   const response = await request(`${ticketUrl}/intake-receipt`, source.kanvilIntakeKey);
-  const receipt = (await response.json()) as Record<string, unknown>;
+  const receipt = (await downloadJson(response, maxKanvilBytes)) as Record<string, unknown>;
   if (
     receipt.id !== ticket.id ||
     receipt.key !== ticket.key ||
@@ -191,7 +201,9 @@ async function verifyKanvilTestFlightDelivery(
   }
 
   const attachmentsResponse = await request(`${ticketUrl}/attachments`, source.kanvilIntakeKey);
-  const stored = (await attachmentsResponse.json()) as Array<Record<string, unknown>>;
+  const stored = (await downloadJson(attachmentsResponse, maxKanvilBytes)) as Array<
+    Record<string, unknown>
+  >;
   if (!Array.isArray(stored)) throw new Error("Kanvil attachments read-back invalid");
 
   const verifiedAttachments: Array<{
@@ -250,7 +262,9 @@ export async function deliverSource(
   let reports: FeedbackReport[];
   try {
     const response = await request(pendingUrl(source), source.operatorToken);
-    const pending = (await response.json()) as { reports?: FeedbackReport[] };
+    const pending = (await downloadJson(response, maxPendingBytes)) as {
+      reports?: FeedbackReport[];
+    };
     if (!Array.isArray(pending.reports) || pending.reports.length > 50) throw new Error();
     reports = pending.reports;
   } catch {
@@ -313,7 +327,10 @@ export async function deliverSource(
         priority: "none",
         labels,
       });
-      const ticket = (await response.json()) as { id?: string; key?: string };
+      const ticket = (await downloadJson(response, maxKanvilBytes)) as {
+        id?: string;
+        key?: string;
+      };
       if (
         typeof ticket.key !== "string" ||
         !/^[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,9}$/.test(ticket.key)
@@ -333,7 +350,10 @@ export async function deliverSource(
           kept.push({ name: "app-diagnostic-reports.json", contentType: "application/json", data });
         }
         const files = `${project}/tickets/${encodeURIComponent(ticket.id)}/attachments`;
-        const existing = (await (await request(files, source.kanvilIntakeKey)).json()) as Array<{
+        const existing = (await downloadJson(
+          await request(files, source.kanvilIntakeKey),
+          maxKanvilBytes,
+        )) as Array<{
           name?: unknown;
         }>;
         if (!Array.isArray(existing)) throw new Error();
