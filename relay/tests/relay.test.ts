@@ -246,6 +246,26 @@ test("refresh accepts a maximum-size token and prefix list during capability rot
   expect(await f.post("unsubscribe", scope, other)).toBe(204);
 });
 
+test("a relay retries on time after the other one recorded the failure and stopped", async () => {
+  const f = await fixture();
+  const peer = await f.peer();
+  const reply = Promise.withResolvers<"retry">();
+  expect(await f.post("register", registration)).toBe(204);
+  f.results.push(() => reply.promise);
+  try {
+    expect(await f.signal(1, undefined, undefined, undefined, peer.base)).toBe(202);
+    // This relay now knows the normal 30-minute wait.
+    expect(await f.signal(2)).toBe(202);
+    await f.tick();
+  } finally {
+    reply.resolve("retry");
+  }
+  await peer.tick();
+  expect(f.deliveries).toHaveLength(1);
+  await f.tick(15);
+  expect(f.deliveries).toHaveLength(2);
+});
+
 test("only the device capability can replace a subscription or revoke it", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);

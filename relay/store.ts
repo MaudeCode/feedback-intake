@@ -44,8 +44,8 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     tag("owner", app, environment, owner);
 
   // Hints only. A cold start or a changed registration falls back to the sealed row.
-  // ponytail: another relay's change leaves this one's hint, which delays a wake only if that relay then stops.
   const notBefore = new Map<number, number>();
+  let version: unknown;
   let statements;
   try {
     db.exec(`
@@ -77,6 +77,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       END;
     `);
     statements = {
+      version: db.prepare("PRAGMA data_version"),
       app: db.prepare("INSERT OR REPLACE INTO apps VALUES (?,?)"),
       generation: db.prepare("SELECT sealed FROM apps WHERE id=?"),
       insert: db.prepare("INSERT INTO subs (app,handle,tag,sealed) VALUES (?,?,?,?) RETURNING id"),
@@ -137,6 +138,10 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   function transaction<T>(fn: () => T): T {
     db.exec("BEGIN IMMEDIATE");
     try {
+      // Changes only when another relay committed, which can make any hint wrong.
+      const current = s.version.get()!.data_version;
+      if (current !== version) notBefore.clear();
+      version = current;
       const value = fn();
       db.exec("COMMIT");
       return value;
