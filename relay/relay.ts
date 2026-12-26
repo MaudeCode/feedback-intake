@@ -183,7 +183,7 @@ export function createRelay(options: {
         if (!credential) return end(401);
         if (request.headers["content-type"] !== "application/json") return end(415);
         const length = Number(request.headers["content-length"]);
-        const limit = action === "signal" ? 16384 : 1024;
+        const limit = action === "signal" ? 16384 : 2048;
         if (!Number.isSafeInteger(length) || length < 1 || length > limit) return end(413);
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(chunk);

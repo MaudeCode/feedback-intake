@@ -8,7 +8,13 @@ ref=$1
 container=$(docker run --detach --platform linux/amd64 --network none --read-only --tmpfs /tmp:size=16m \
   --env WAKE_DATABASE=/tmp/db --env WAKE_ENABLED=true --env WAKE_CONFIG_FILE=/tmp/apps --env WAKE_KEY_FILE=/tmp/key \
   --volume "$here/smoke.ts:/relay/smoke.ts:ro" "$ref" sh -ec 'node smoke.ts && exec node main.ts')
-trap 'docker rm --force "$container" >/dev/null' EXIT
+cleanup() {
+  if (( $? != 0 )); then
+    docker logs "$container" >&2 || true
+  fi
+  docker rm --force "$container" >/dev/null
+}
+trap cleanup EXIT
 for attempt in {1..60}; do
   case $(docker inspect --format '{{.State.Running}}:{{.State.Health.Status}}' "$container") in
     true:healthy) break ;;

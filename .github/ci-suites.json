@@ -39,7 +39,7 @@
     { "paths": ["**/*.md", "docs/**"], "suites": [] },
     { "paths": ["tools/build-image.sh", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
     { "paths": ["relay/**", "relay/.dockerignore"], "suites": ["relay"] },
-    { "paths": ["bridge/**"], "suites": ["bridge"] },
+    { "paths": ["bridge/**", "bridge/.dockerignore"], "suites": ["bridge"] },
     { "paths": ["intake/publisher/**", "intake/convex/lib/updates.ts"], "suites": ["bridge", "intake"] },
     { "paths": ["intake/tests/feed-v1.json", "intake/tests/update-v1.json"], "suites": ["intake", "swift"] },
     { "paths": ["intake/**"], "suites": ["intake"] },

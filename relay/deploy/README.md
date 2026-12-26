@@ -8,13 +8,13 @@ One small Linux host runs the [relay](../../docs/background-updates.md) unchange
 | `SIGNAL_HOST:9443` on `TS_IP`  | tailnet        | POST `/v1/signal`                                     |
 | `SIGNAL_HOST:10443` on `TS_IP` | tailnet        | GET `/metrics`                                        |
 
-Caddy matches the raw request URI, so queries and case or encoding variants get 404. Device bodies over 1 KB and signal bodies over 16 KB get 413. Caddy's admin API and all logs are off, and forwarding headers are stripped.
+Caddy matches the raw request URI, so queries and case or encoding variants get 404. Caddy and the relay return 413 for device bodies over 2048 bytes (2 KiB) and signal bodies over 16384 bytes (16 KiB). Caddy's admin API and all logs are off, and forwarding headers are stripped.
 
 ## Host
 
 1. Allow inbound TCP 443 and Tailscale only. Turn off public SSH and use Tailscale SSH. Turn off provider backups and snapshots: restoring one resurrects revoked tokens and rewinds replay protection.
 2. Give the host a Tailscale tag that no grant uses as a source, so it can answer but never open connections into the tailnet.
-3. Install Docker, Compose and nftables. Copy this directory to `/srv/feedback-relay` and `env.example` to `.env`.
+3. Install Docker, Compose and `iptables` (or `iptables-nft` providing the `iptables` command). Use Docker's iptables backend so `egress.sh` can add its rules to the `DOCKER-USER` chain. Copy this directory to `/srv/feedback-relay` and `env.example` to `.env`.
 4. Create `data/` (owner 1000, 0700) and `config/` (root:1000, 0750). Write `config/apps.json` and `config/storage` (root:1000, 0440) from the secret store. Never commit them.
 5. Install `feedback-relay-egress.service` and enable it. It limits the relay container to TCP 443 on Apple's 17.0.0.0/8.
 6. Point `RELAY_HOST` at the host (DNS only, no proxy), then `docker compose up -d`.
