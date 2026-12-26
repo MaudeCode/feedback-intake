@@ -201,7 +201,8 @@ export function createRelay(options: {
         if (!enabled && action !== "unsubscribe") return end(503);
         const credential = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
         if (!validSecret(credential)) return end(401);
-        if (request.headers["content-type"] !== "application/json") return end(415);
+        const mediaType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+        if (mediaType !== "application/json") return end(415);
         const length = Number(request.headers["content-length"]);
         const limit = action === "signal" ? 16384 : 2048;
         if (!Number.isSafeInteger(length) || length < 1 || length > limit) return end(413);
@@ -269,7 +270,11 @@ export function createRelay(options: {
     if (!enabled) return;
     const time = now();
     // One wake per token per window, however many of its buckets changed. A retry waits 15 minutes.
-    for (const page of pages(app.id, store.queued)) {
+    const queued = pages(app.id, store.queued);
+    while (healthy) {
+      // Advancing the iterator reads the high-water ID and decrypts a page.
+      const { value: page, done } = guard(() => queued.next());
+      if (done) return;
       const due = page.filter((row) => row.sub.last + (row.sub.retry ? 15 : 30) * minute <= time);
       for (let i = 0; i < due.length && healthy; i += 16) {
         // Consume the attempt before network I/O. A crash can lose a generic wake,
@@ -287,7 +292,6 @@ export function createRelay(options: {
         );
         await Promise.all(batch.map(({ id, sub, retry }) => deliver(app, id, sub, retry)));
       }
-      if (!healthy) return;
     }
   }
   let busy = false;
