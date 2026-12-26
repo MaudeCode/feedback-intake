@@ -60,6 +60,23 @@ async function openUpload(bytes = png) {
 }
 
 describe("attachments", () => {
+  it("fingerprints diagnostic changes without decoding the stored JSON again", async () => {
+    const backend = createBackend();
+    const { submit } = await registerDevice(backend, "xenon", xenonAppleId);
+    const reports = diagnostics(["mémoire + 1"]);
+    const report = makeReport({ client: { platform: "ios", diagnosticReports: reports } });
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    try {
+      expect((await submit(report)).status).toBe(202);
+      expect(decode).not.toHaveReturnedWith(JSON.stringify(reports));
+    } finally {
+      decode.mockRestore();
+    }
+    reports[0].frames[0] = "mémoire + 2";
+    await expectError(await submit(report), 409, "idempotency_conflict");
+    expect(await storedReports(backend, "xenon")).toHaveLength(1);
+  });
+
   it("keeps unverified text while refusing images and rejects unverified diagnostics", async () => {
     const backend = createBackend();
 

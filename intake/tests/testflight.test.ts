@@ -685,6 +685,27 @@ describe("TestFlight webhooks", () => {
 });
 
 describe("TestFlight retrieval", () => {
+  it("reuses one Apple JWT per action across retrieval and cleanup", async () => {
+    const { submit, step, verify, apple } = setup(crash);
+    await submit(crash);
+    await step();
+    vi.setSystemTime(now + 1_000);
+    await verify(crash);
+    await step();
+
+    const tokens = apple.fetchMock.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get("authorization"),
+    );
+    expect(tokens).toHaveLength(5);
+    const [retrieval, , , cleanup] = tokens;
+    expect(retrieval).not.toBe(cleanup);
+    expect(tokens).toEqual([retrieval, retrieval, retrieval, cleanup, cleanup]);
+    for (const token of [retrieval, cleanup]) {
+      const { iat, exp } = JSON.parse(Buffer.from(token!.split(".")[1], "base64url").toString());
+      expect(exp - iat).toBe(600);
+    }
+  });
+
   it.each([{}, { data: { relationships: { build: { data: {} } } } }])(
     "retries incomplete Apple build metadata %#",
     async (payload) => {

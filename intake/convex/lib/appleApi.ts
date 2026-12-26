@@ -16,6 +16,8 @@ type AppleApiCredentials = {
   keyId: string;
   privateKeyDer: Uint8Array<ArrayBuffer>;
   apiBaseUrl: string;
+  // Each action reads fresh credentials, so the token never crosses action boundaries.
+  jwt?: { token: string; expiresAt: number };
 };
 
 type FetchedTestFlightSubmission = {
@@ -116,6 +118,8 @@ export function readAppleApiCredentials(
 }
 
 async function createAppleJwt(credentials: AppleApiCredentials, now: number): Promise<string> {
+  if (credentials.jwt && now < credentials.jwt.expiresAt) return credentials.jwt.token;
+
   const key = await crypto.subtle.importKey(
     "pkcs8",
     credentials.privateKeyDer,
@@ -125,6 +129,7 @@ async function createAppleJwt(credentials: AppleApiCredentials, now: number): Pr
   );
   const encoder = new TextEncoder();
   const iat = Math.floor(now / 1_000);
+  const exp = iat + 10 * 60;
   const header = bytesToBase64Url(
     encoder.encode(JSON.stringify({ alg: "ES256", kid: credentials.keyId, typ: "JWT" })),
   );
@@ -133,7 +138,7 @@ async function createAppleJwt(credentials: AppleApiCredentials, now: number): Pr
       JSON.stringify({
         iss: credentials.issuerId,
         iat,
-        exp: iat + 10 * 60,
+        exp,
         aud: "appstoreconnect-v1",
       }),
     ),
@@ -142,7 +147,9 @@ async function createAppleJwt(credentials: AppleApiCredentials, now: number): Pr
   const signature = new Uint8Array(
     await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, encoder.encode(signingInput)),
   );
-  return `${signingInput}.${bytesToBase64Url(signature)}`;
+  const token = `${signingInput}.${bytesToBase64Url(signature)}`;
+  credentials.jwt = { token, expiresAt: exp * 1_000 };
+  return token;
 }
 
 function submissionPath(

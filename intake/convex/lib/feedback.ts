@@ -239,11 +239,11 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | nul
 /** Extracts and validates optional MetricKit `client.diagnosticReports` so the main report stays within 32 KiB. */
 export function splitFeedbackDiagnostics(
   value: unknown,
-): { report: unknown; diagnostics?: ArrayBuffer } | null {
+): { report: unknown; diagnostics?: ArrayBuffer; diagnosticsText: string } | null {
   const report = asObject(value);
   if (!report) return null;
   const client = asObject(report.client);
-  if (!client || !("diagnosticReports" in client)) return { report };
+  if (!client || !("diagnosticReports" in client)) return { report, diagnosticsText: "" };
   const fields = record(client, [
     "platform",
     "appVersion",
@@ -273,9 +273,10 @@ export function splitFeedbackDiagnostics(
       return null;
     }
   }
-  const bytes = new TextEncoder().encode(JSON.stringify(reports));
+  const diagnosticsText = JSON.stringify(reports);
+  const bytes = new TextEncoder().encode(diagnosticsText);
   if (bytes.byteLength > maximumDiagnosticReportBytes) return null;
-  return { report: { ...report, client: metadata }, diagnostics: bytes.buffer };
+  return { report: { ...report, client: metadata }, diagnostics: bytes.buffer, diagnosticsText };
 }
 
 /** Validates a report; `installId` is optional here and required by the caller outside `isAnonymousReport`. */

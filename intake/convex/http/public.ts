@@ -296,7 +296,7 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
   // Anonymous reports drop installId before storage and fingerprinting; the legacy fingerprint
   // still matches retries of reports stored with it.
   const stored = anonymous ? withoutInstallId(report) : report;
-  const diagnosticsText = split.diagnostics ? new TextDecoder().decode(split.diagnostics) : "";
+  const { diagnosticsText } = split;
   const uploadTokens = (report.attachments ?? []).map(() => randomToken());
   const result = await ctx.runMutation(internal.feedback.submit, {
     appSlug: app.appId,
