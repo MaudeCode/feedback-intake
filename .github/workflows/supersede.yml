@@ -1,0 +1,40 @@
+name: Supersede CI
+
+# Keep actions: write outside reusable CI so release verification stays read-only.
+# The requested event excludes reruns. Never check out or run pull request code here.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+
+permissions: {}
+
+jobs:
+  supersede:
+    name: Supersede
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.pull_requests[0].number != null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel this pull request's older runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          gh api --method GET --paginate "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+            -f event=pull_request -f branch="$BRANCH" -F per_page=100 \
+            --jq ".workflow_runs[] | select(.id < $RUN_ID and .status != \"completed\"
+              and any(.pull_requests[]; .number == $PR)) | .id" |
+            while read -r id; do
+              gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null && echo "Cancelled run $id"
+            done

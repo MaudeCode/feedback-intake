@@ -6,6 +6,11 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      sha:
+        description: Commit selected by release preflight
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -17,32 +22,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  supersede:
-    name: Supersede
-    if: github.event_name == 'pull_request' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      actions: write
-    steps:
-      - name: Cancel this pull request's older runs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          BRANCH: ${{ github.head_ref }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          workflow="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .workflow_id)"
-          gh api --method GET --paginate "repos/$REPO/actions/workflows/$workflow/runs" \
-            -f event=pull_request -f branch="$BRANCH" -F per_page=100 \
-            --jq ".workflow_runs[] | select(.id < $RUN_ID and .status != \"completed\"
-              and any(.pull_requests[]; .number == $PR)) | .id" |
-            while read -r id; do
-              gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null && echo "Cancelled run $id"
-            done
-
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -61,6 +40,7 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - id: suites
         uses: MaudeCode/.github/actions/ci-suites@a7e8acfb59c4c4305f9ffaa5eebd8074873031a1
@@ -74,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -94,6 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -114,13 +96,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/skopeo
       - name: Build and smoke-test feedback bridge image
-        run: |
-          if [ -x bridge/build-image.sh ]; then
-            bridge/build-image.sh feedback-bridge:check "$RUNNER_TEMP/bridge"
-          fi
+        run: bridge/build-image.sh feedback-bridge:check "$RUNNER_TEMP/bridge"
 
   relay:
     name: relay / test and image
@@ -131,6 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -153,6 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
@@ -173,6 +155,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
