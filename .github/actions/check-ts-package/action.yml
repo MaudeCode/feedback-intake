@@ -1,0 +1,18 @@
+name: Check TypeScript package
+description: Typecheck a feedback package, run its tests and enforce test duration limits.
+inputs:
+  component:
+    description: Package suffix used for the workspace filter and JUnit report name.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+      run: |
+        package="@maudecode/feedback-$COMPONENT"
+        report="$RUNNER_TEMP/$COMPONENT-tests.xml"
+        pnpm --filter "$package" typecheck
+        pnpm --filter "$package" exec vitest run --reporter=default --reporter=junit --outputFile="$report"
+        pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$report"
