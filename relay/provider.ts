@@ -1,6 +1,6 @@
 import { createPrivateKey } from "node:crypto";
 import { ApnsClient, ApnsError, Errors, Host, SilentNotification } from "apns2";
-import type { App, Route } from "./relay.ts";
+import { type App, type Route, validSecret } from "./relay.ts";
 
 function routeFor(client: ApnsClient, environment: Route["environment"], topic: string): Route {
   return {
@@ -35,8 +35,7 @@ export function configure(raw: string) {
     if (
       typeof topic !== "string" ||
       !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(topic) ||
-      typeof signalKey !== "string" ||
-      !/^[a-f0-9]{64}$/.test(signalKey) ||
+      !validSecret(signalKey) ||
       apps.some((a) => a.id === topic || a.signalKey.toString("hex") === signalKey) ||
       !Array.isArray(providers) ||
       !providers.length

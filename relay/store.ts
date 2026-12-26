@@ -83,14 +83,17 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     const handle = Buffer.from(row.handle as Uint8Array);
     return { id: Number(row.id), handle, sub: open<Subscription>(subAad(app, handle), row.sealed) };
   };
-  function put(app: string, owner: string, sub: Subscription, id?: number) {
-    sub = { ...sub, revision: randomBytes(8).toString("hex") };
-    const handle = handleOf(app, sub.environment, owner);
-    const values = [
+  function rowValues(app: string, handle: Buffer, sub: Subscription) {
+    return [
       handle,
       tag("token", app, sub.environment, sub.token),
       seal(subAad(app, handle), sub),
     ] as const;
+  }
+  function put(app: string, owner: string, sub: Subscription, id?: number) {
+    sub = { ...sub, revision: randomBytes(8).toString("hex") };
+    const handle = handleOf(app, sub.environment, owner);
+    const values = rowValues(app, handle, sub);
     if (id === undefined) id = Number((s.insert.get(app, ...values) as { id: number }).id);
     else s.update.run(...values, id);
     s.clearPrefixes.run(id);
@@ -99,12 +102,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   }
   // The owner digest lives only in the handle, so a rewrite that keeps the owner reuses the handle.
   function rewrite(app: string, row: Row) {
-    s.update.run(
-      row.handle,
-      tag("token", app, row.sub.environment, row.sub.token),
-      seal(subAad(app, row.handle), row.sub),
-      row.id,
-    );
+    s.update.run(...rowValues(app, row.handle, row.sub), row.id);
   }
   function transaction<T>(fn: () => T): T {
     db.exec("BEGIN IMMEDIATE");

@@ -12,9 +12,8 @@ export type App = { id: string; signalKey: Buffer; routes: Route[] };
 
 const minute = 60_000;
 const lifetime = 30 * 24 * 60 * minute;
-const secret = /^[a-f0-9]{64}$/;
-const validSecret = (value: unknown): value is string =>
-  typeof value === "string" && secret.test(value);
+export const validSecret = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 // Bucket prefixes are bit strings of a receipt public key's SHA-256, most significant bit first.
 const prefixList = (value: unknown, max: number): value is string[] =>
@@ -23,6 +22,10 @@ const prefixList = (value: unknown, max: number): value is string[] =>
   value.length <= max &&
   new Set(value).size === value.length &&
   value.every((prefix) => typeof prefix === "string" && /^[01]{0,24}$/.test(prefix));
+
+function isStale(app: App, sub: Subscription, time: number): boolean {
+  return sub.expires <= time || !app.routes.some((route) => route.environment === sub.environment);
+}
 
 function mutate(
   action: string,
@@ -36,10 +39,7 @@ function mutate(
   const exact = (...keys: string[]) =>
     Object.keys(body).length === keys.length && keys.every((key) => Object.hasOwn(body, key));
   const live = (row: ReturnType<Store["byOwner"]>) => {
-    if (
-      row &&
-      (row.sub.expires <= now || !app.routes.some((r) => r.environment === row.sub.environment))
-    ) {
+    if (row && isStale(app, row.sub, now)) {
       store.remove(row.id);
       return undefined;
     }
@@ -152,11 +152,7 @@ export function createRelay(options: {
       if (!enabled) store.clearQueue();
       for (const app of apps)
         for (const row of store.all(app.id)) {
-          if (
-            row.sub.expires <= time ||
-            !app.routes.some((r) => r.environment === row.sub.environment)
-          )
-            store.remove(row.id);
+          if (isStale(app, row.sub, time)) store.remove(row.id);
           else if (!enabled && row.sub.retry)
             store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
         }
@@ -184,8 +180,8 @@ export function createRelay(options: {
         const action = /^\/v1\/(register|refresh|unsubscribe|signal)$/.exec(request.url ?? "")?.[1];
         if (request.method !== "POST" || !action) return end(404);
         if (!enabled && action !== "unsubscribe") return end(503);
-        const credential = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? "")?.[1];
-        if (!credential) return end(401);
+        const credential = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
+        if (!validSecret(credential)) return end(401);
         if (request.headers["content-type"] !== "application/json") return end(415);
         const length = Number(request.headers["content-length"]);
         const limit = action === "signal" ? 16384 : 2048;
