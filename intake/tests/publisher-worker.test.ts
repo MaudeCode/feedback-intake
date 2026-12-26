@@ -6,6 +6,7 @@ import { internal } from "../convex/_generated/api";
 import { makeReport, now } from "./intakeFixture";
 import { followRequest, day } from "./followFixture";
 import { publisherSetup } from "./publisherFixture";
+import signalV2 from "./signal-v2.json";
 
 type SealedUpdate = { keyId: string; enc: string; ciphertext: string };
 
@@ -144,12 +145,13 @@ describe("publisher worker", () => {
     expect(signals).toEqual(Array(2).fill(wakeAll(1)));
   });
 
-  it("splits a wake past 512 buckets into signals a retry repeats, never one for all", async () => {
-    const { run, send, backend, signals, control, config } = await publisherSetup(0);
-    // A head already at depth 10: 1024 buckets, 513 of them alerting.
-    const buckets = Array.from({ length: 1024 }, (_, i) => i.toString(2).padStart(10, "0"));
-    await backend.run(async ({ db }) => {
-      const feed = { appSlug: "xenon", depth: 10 };
+  async function pendingWake(depth: number, alertCount: number) {
+    const setup = await publisherSetup(0);
+    const buckets = Array.from({ length: 2 ** depth }, (_, i) =>
+      i.toString(2).padStart(depth, "0"),
+    );
+    await setup.backend.run(async ({ db }) => {
+      const feed = { appSlug: "xenon", depth };
       await db.insert("feedbackFeeds", { ...feed, generation: buckets.length, observedAt: 0 });
       for (const [i, prefix] of buckets.entries()) {
         // Scans read alert generations, never the padding served to bucket readers.
@@ -158,10 +160,33 @@ describe("publisher worker", () => {
           prefix,
           generation: i + 1,
           dummies: [],
-          ...(i < 513 && { alerted: i + 1 }),
+          ...(i < alertCount && { alerted: i + 1 }),
         });
       }
     });
+    return { ...setup, buckets };
+  }
+
+  it("posts the signed v2 signal from the shared relay vector", async () => {
+    const { run, send, config } = await pendingWake(1, 2);
+    const { signalKey, mac, ...body } = signalV2;
+    config.topic = body.app;
+    config.signalKey = signalKey;
+    const requests: Request[] = [];
+    await run(async (input, init) => {
+      if (String(input) !== config.relay + "/v1/signal") return send(input, init);
+      requests.push(new Request(input, init));
+      return new Response(null, { status: 202 });
+    });
+    expect(requests).toHaveLength(1);
+    const [request] = requests;
+    expect(request.method).toBe("POST");
+    expect(request.headers.get("authorization")).toBe("Bearer " + mac);
+    expect(await request.json()).toEqual(body);
+  });
+
+  it("splits a wake past 512 buckets into signals a retry repeats, never one for all", async () => {
+    const { run, send, backend, signals, control, config, buckets } = await pendingWake(10, 513);
     // With no receipts and no prior signal, all scans in each group return
     // identical JSON. Reuse one real HTTP response per group on each pass.
     const publishWake = async () => {
