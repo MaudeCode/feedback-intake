@@ -4,9 +4,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import { followFor } from "./feedback";
-import { configuredApps } from "./lib/apps";
 import { longestBudgetWindowMs } from "./lib/budget";
-import { bucketKey } from "./lib/feed";
 import {
   addStoredBytes,
   deleteAttachments,
@@ -99,18 +97,6 @@ export const prune = internalMutation({
         .take(batchSize),
     ]);
 
-    // ponytail: backfills follows stored before bucket keys; delete once none remain.
-    const unbucketed = [];
-    for (const appSlug of configuredApps().keys())
-      unbucketed.push(
-        ...(await ctx.db
-          .query("feedbackFollows")
-          .withIndex("by_app_bucket", (q) => q.eq("appSlug", appSlug).eq("bucket", undefined))
-          .take(batchSize)),
-      );
-    for (const follow of unbucketed)
-      await ctx.db.patch(follow._id, { bucket: await bucketKey(follow.publicKey) });
-
     const requeuedReportIds = new Set<Id<"feedbackReports">>();
     let deletedCount = 0;
     let released = 0;
@@ -183,8 +169,7 @@ export const prune = internalMutation({
       [deliveredReports, pendingReports, staleAttachments].some(
         (rows) => rows.length === reportBatchSize,
       ) ||
-      moreDiagnostics ||
-      unbucketed.length >= batchSize
+      moreDiagnostics
     ) {
       await ctx.scheduler.runAfter(0, internal.cleanup.prune, {});
     }

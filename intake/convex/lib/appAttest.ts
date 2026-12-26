@@ -68,7 +68,7 @@ function byteField(map: Cbor, key: string): Uint8Array {
   return value;
 }
 
-export type AttestedKey = {
+type AttestedKey = {
   /** The key's uncompressed P-256 point, base64url. */
   publicKey: string;
   environment: "development" | "production";

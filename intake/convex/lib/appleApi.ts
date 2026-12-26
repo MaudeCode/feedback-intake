@@ -11,14 +11,14 @@ const defaultAppleApiBase = "https://api.appstoreconnect.apple.com";
 const maxApiResponseBytes = 4 * 1024 * 1024;
 const maxScreenshotBytes = Math.max(...Object.values(attachmentLimits.types));
 
-export type AppleApiCredentials = {
+type AppleApiCredentials = {
   issuerId: string;
   keyId: string;
   privateKeyDer: Uint8Array<ArrayBuffer>;
   apiBaseUrl: string;
 };
 
-export type FetchedTestFlightSubmission = {
+type FetchedTestFlightSubmission = {
   ownership: {
     appStoreConnectAppId: string | null;
     appBundleId: string | null;
@@ -36,17 +36,17 @@ export type FetchedTestFlightSubmission = {
   screenshotUrls: string[];
 };
 
-export type FetchSubmissionResult =
+type FetchSubmissionResult =
   | { status: "ok"; submission: FetchedTestFlightSubmission }
   | { status: "not_found" }
   | { status: "error"; code: string };
 
-export type FetchCrashLogResult =
+type FetchCrashLogResult =
   | { status: "found"; logText: string }
   | { status: "absent" }
   | { status: "error"; code: string };
 
-export type DownloadScreenshotResult =
+type DownloadScreenshotResult =
   | {
       status: "ok";
       contentType: "image/png" | "image/jpeg" | "image/heic";
@@ -56,12 +56,12 @@ export type DownloadScreenshotResult =
     }
   | { status: "error"; code: string };
 
-export type DeleteSubmissionResult =
+type DeleteSubmissionResult =
   | { status: "deleted" }
   | { status: "not_found" }
   | { status: "error"; code: string };
 
-export type ConfirmAbsenceResult =
+type ConfirmAbsenceResult =
   | { status: "absent" }
   | { status: "present" }
   | { status: "error"; code: string };
@@ -115,10 +115,7 @@ export function readAppleApiCredentials(
   return { issuerId, keyId, privateKeyDer, apiBaseUrl };
 }
 
-export async function createAppleJwt(
-  credentials: AppleApiCredentials,
-  now: number,
-): Promise<string> {
+async function createAppleJwt(credentials: AppleApiCredentials, now: number): Promise<string> {
   const key = await crypto.subtle.importKey(
     "pkcs8",
     credentials.privateKeyDer,
@@ -220,6 +217,7 @@ export async function fetchTestFlightSubmission(
 ): Promise<FetchSubmissionResult> {
   const subBody = await appleFetchJson(
     credentials,
+    // Apple omits relationships.build.data without include=build.
     submissionPath(submissionType, submissionId, "?include=build"),
     now,
     "apple",

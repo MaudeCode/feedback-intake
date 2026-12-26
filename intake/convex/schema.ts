@@ -130,8 +130,7 @@ export default defineSchema({
     verifier: v.string(),
     expiresAt: v.number(),
     inbox: v.optional(inboxValidator),
-    // `bucketKey(publicKey)`; optional only until the cleanup cron backfills older rows.
-    bucket: v.optional(v.number()),
+    bucket: v.number(),
   })
     .index("by_app_bucket", ["appSlug", "bucket"])
     .index("by_request", ["appSlug", "requestId"])

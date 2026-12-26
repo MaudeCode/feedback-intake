@@ -62,11 +62,11 @@ export async function targetDepth(ctx: Pick<QueryCtx, "db">, appSlug: string, no
   const head = await feedHead(ctx, appSlug);
   const rows = await ctx.db
     .query("feedbackFollows")
-    .withIndex("by_app_bucket", (q) => q.eq("appSlug", appSlug).gte("bucket", 0))
+    .withIndex("by_app_bucket", (q) => q.eq("appSlug", appSlug))
     .filter((q) => q.gt(q.field("expiresAt"), now))
     .take(sample + 1);
   const population =
-    rows.length <= sample ? rows.length : (sample * 2 ** 32) / (rows[sample].bucket! + 1);
+    rows.length <= sample ? rows.length : (sample * 2 ** 32) / (rows[sample].bucket + 1);
   return depthFor(population, head?.depth ?? 0);
 }
 

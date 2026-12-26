@@ -36,11 +36,8 @@ export const testflightSubmissionTypeValidator = v.union(
   v.literal("screenshot"),
   v.literal("crash"),
 );
-export const testflightCrashLogStatusValidator = v.union(
-  v.literal("attached"),
-  v.literal("absent"),
-);
-export const testflightPayloadValidator = v.object({
+const testflightCrashLogStatusValidator = v.union(v.literal("attached"), v.literal("absent"));
+const testflightPayloadValidator = v.object({
   submissionType: testflightSubmissionTypeValidator,
   submissionId: v.string(),
   buildVersion: v.optional(v.string()),

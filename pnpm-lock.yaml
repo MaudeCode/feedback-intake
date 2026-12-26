@@ -209,21 +209,12 @@ importers:
       '@peculiar/x509':
         specifier: 3.1.0
         version: 3.1.0(@peculiar/asn1-schema@3.1.0(asn1js@4.1.0))(asn1js@4.1.0)
-      '@types/node':
-        specifier: 26.6.11
-        version: 26.6.11
       convex-test:
         specifier: 0.0.75
         version: 0.0.75(convex@1.51.0)
       reflect-metadata:
         specifier: 0.2.2
         version: 0.2.2
-      typescript:
-        specifier: 7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: 5.1.2
-        version: 5.1.2(@types/node@26.6.11)(vite@8.4.2(@types/node@26.6.11)(esbuild@0.27.0))
 
   relay:
     dependencies:

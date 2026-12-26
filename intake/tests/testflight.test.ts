@@ -4,11 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
-import {
-  maximumTestFlightCrashLogBytes,
-  redactCrashLog,
-  sanitizeComment,
-} from "../convex/lib/testflight";
+import { redactCrashLog, sanitizeComment } from "../convex/lib/testflight";
 import schema from "../convex/schema";
 
 const modules = import.meta.glob("../convex/**/*.ts");
@@ -309,7 +305,9 @@ function createFakeAppleApi(submissions: FakeAppleSubmission[]) {
                   : {}),
               },
               relationships: {
-                build: { data: { type: "builds", id: item.buildId } },
+                build: parsed.searchParams.get("include")?.split(",").includes("build")
+                  ? { data: { type: "builds", id: item.buildId } }
+                  : undefined,
                 tester: { data: { type: "betaTesters", id: "tester-secret-id-99" } },
               },
             },
@@ -720,9 +718,10 @@ describe("TestFlight retrieval", () => {
 
   it("truncates a 2 MiB log before a partial UTF-8 code point", () => {
     const suffix = "\n[TRUNCATED]\n";
-    const prefix = " ".repeat(maximumTestFlightCrashLogBytes - suffix.length - 2);
+    const limit = 2 * 1024 * 1024;
+    const prefix = " ".repeat(limit - suffix.length - 2);
     const log = redactCrashLog(prefix + "💥".repeat(8));
-    expect(Buffer.byteLength(log)).toBe(2 * 1024 * 1024 - 2);
+    expect(Buffer.byteLength(log)).toBe(limit - 2);
     expect(log.endsWith(" " + suffix)).toBe(true);
     expect(log).not.toContain("\uFFFD");
   });

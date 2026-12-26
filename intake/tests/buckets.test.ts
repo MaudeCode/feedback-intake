@@ -120,12 +120,6 @@ describe("feed buckets", () => {
     expect((await revoke(target.secret)).status).toBe(200);
     const after = (await (await read(home)).json()).envelopes;
     expect(after).toHaveLength(64);
-
-    // Follows stored before bucket keys gain one from the cleanup cron.
-    const [row] = await backend.run((ctx) => ctx.db.query("feedbackFollows").take(1));
-    await backend.run((ctx) => ctx.db.patch(row._id, { bucket: undefined }));
-    await backend.mutation(internal.cleanup.prune, {});
-    expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
   });
 
   it("serves anonymous bucket depth only for enabled apps", async () => {
