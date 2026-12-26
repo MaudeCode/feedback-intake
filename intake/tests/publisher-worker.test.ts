@@ -1,0 +1,578 @@
+import type { Evidence, Outcome } from "../publisher/milestones";
+import { describe, expect, it, vi } from "vitest";
+import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
+import { generateKeyPairSync, randomUUID, type ECDH } from "node:crypto";
+import { internal } from "../convex/_generated/api";
+import { makeReport, now } from "./intakeFixture";
+import { followRequest, day } from "./followFixture";
+import { publisherSetup } from "./publisherFixture";
+
+type SealedUpdate = { keyId: string; enc: string; ciphertext: string };
+
+/** Opens a sealed update as its follower's device does; throws for any other envelope. */
+async function openUpdate(key: ECDH, pin: string, { keyId, enc, ciphertext }: SealedUpdate) {
+  const suite = new CipherSuite({
+    kem: new DhkemP256HkdfSha256(),
+    kdf: new HkdfSha256(),
+    aead: new Aes256Gcm(),
+  });
+  const message = await suite.open(
+    {
+      recipientKey: await suite.kem.deserializePrivateKey(
+        Buffer.from(key.getPrivateKey().toString("hex").padStart(64, "0"), "hex"),
+      ),
+      senderPublicKey: await suite.kem.deserializePublicKey(Buffer.from(pin, "base64")),
+      info: Buffer.from(`feedback-update/v1\nxenon\n${keyId}`),
+      enc: Buffer.from(enc, "base64"),
+    },
+    Buffer.from(ciphertext, "base64"),
+  );
+  const { revision, payload } = JSON.parse(Buffer.from(message).toString());
+  return { revision, payload: JSON.parse(Buffer.from(payload, "base64").toString()) };
+}
+
+describe("publisher worker", () => {
+  // A run's first signal is its generation × 32768; at depth 0 it names the one bucket, "".
+  const wakeAll = (generation: number) => ({
+    app: "app.example",
+    generation: generation * 32768,
+    prefixes: [""],
+  });
+  it("reads only outcomes Kanvil lists as changed, and every outcome when the list fails", async () => {
+    const { run, outcomes, reads, control, backend, cursors } = await publisherSetup(3);
+    const ids = [...outcomes.keys()];
+    const cursor = async () =>
+      (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).cursor;
+    const pass = async () => {
+      reads.length = 0;
+      await run();
+      return reads.sort();
+    };
+    const change = (id: string) =>
+      Object.assign(outcomes.get(id)!, { progress: "in_progress" }).revision++;
+    // The first run has no cursor: it reads every outcome, then keeps the cursor it listed.
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBe("c0");
+    change(ids[1]);
+    expect(await pass()).toEqual([ids[1]]);
+    // A failed commit leaves the cursor, so the next run reads the change again.
+    change(ids[2]);
+    control.beforeCommit = async () => {
+      throw new Error("Intake down");
+    };
+    await expect(run()).rejects.toThrow();
+    expect(await cursor()).toBe("c1");
+    control.beforeCommit = async () => {};
+    expect(await pass()).toEqual([ids[2]]);
+    // A 410 for a foreign cursor reads every outcome and clears the cursor.
+    cursors.clear();
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBeUndefined();
+    expect(await pass()).toEqual([...ids].sort());
+    expect(await cursor()).toBe("c0");
+  });
+
+  it("counts follows still waiting for the bridge's inbox acknowledgement", async () => {
+    const { run, submit } = await publisherSetup();
+    expect(await run()).toEqual({ awaiting: 0 });
+    await submit(makeReport({ follow: followRequest().follow }));
+    expect(await run()).toEqual({ awaiting: 1 });
+  });
+
+  it("publishes the same private history to two devices after a missed beta rebuild", async () => {
+    const { run, page, signals, evidence, build, devices, pin } = await publisherSetup(2);
+    await run();
+    build.number = "43";
+    await run();
+    evidence.changes[0].builds.push({ ...build, channel: "store" });
+    await run();
+    const snapshot = await page();
+    expect(snapshot).toEqual(await page());
+    // Each run commits the depth-0 bucket: two sealed entries and 62 dummies.
+    expect(snapshot.envelopes).toHaveLength(64);
+    expect(signals).toEqual([1, 2, 3].map(wakeAll));
+    for (const envelope of snapshot.envelopes) {
+      expect(Object.keys(envelope).sort()).toEqual(["ciphertext", "enc", "keyId", "version"]);
+      expect(envelope.ciphertext).toHaveLength(4096);
+    }
+
+    for (const { key } of devices) {
+      const matches = await Promise.allSettled(
+        snapshot.envelopes.map((item: SealedUpdate) => openUpdate(key, pin, item)),
+      );
+      const opened = matches.flatMap((m) => (m.status === "fulfilled" ? [m.value] : []));
+      expect(opened).toHaveLength(1);
+      expect(opened[0].revision).toBe(3);
+      expect(opened[0].payload.events).toMatchObject([
+        { stage: "accepted" },
+        { channels: [{ build: "42" }] },
+        { channels: [{ build: "43" }] },
+        {
+          stage: "available",
+          channels: [
+            { channel: "testflight", build: "43" },
+            { channel: "store", build: "43" },
+          ],
+        },
+      ]);
+    }
+  });
+
+  it("reseals every slot under a rotated publisher key without waking devices", async () => {
+    const { run, page, config, signals } = await publisherSetup(17);
+    await run();
+    const replacement = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    config.keyId = "next";
+    config.privatePem = replacement.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await run();
+    const { envelopes } = await page();
+    expect(new Set(envelopes.map((e: { keyId: string }) => e.keyId))).toEqual(new Set(["next"]));
+    expect(signals).toHaveLength(1);
+  });
+
+  it("retries a lost wake without publishing twice or advancing on a failed read", async () => {
+    const { run, control, signals, page } = await publisherSetup();
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    const first = await page();
+    control.relay = 409;
+    await run();
+    await run();
+    control.failure = 503;
+    await expect(run()).rejects.toThrow("Lifecycle unavailable");
+    expect(await page()).toEqual(first);
+    expect(signals).toEqual(Array(2).fill(wakeAll(1)));
+  });
+
+  it("splits a wake past 512 buckets into signals a retry repeats, never one for all", async () => {
+    const { run, send, backend, signals, control, config } = await publisherSetup(0);
+    // A head already at depth 10: 1024 buckets, 513 of them alerting.
+    const buckets = Array.from({ length: 1024 }, (_, i) => i.toString(2).padStart(10, "0"));
+    await backend.run(async ({ db }) => {
+      const feed = { appSlug: "xenon", depth: 10 };
+      await db.insert("feedbackFeeds", { ...feed, generation: buckets.length, observedAt: 0 });
+      for (const [i, prefix] of buckets.entries()) {
+        // Scans read alert generations, never the padding served to bucket readers.
+        await db.insert("feedbackBuckets", {
+          ...feed,
+          prefix,
+          generation: i + 1,
+          dummies: [],
+          ...(i < 513 && { alerted: i + 1 }),
+        });
+      }
+    });
+    // With no receipts and no prior signal, all scans in each group return
+    // identical JSON. Reuse one real HTTP response per group on each pass.
+    const publishWake = async () => {
+      const rows = await backend.run(({ db }) => db.query("feedbackBuckets").collect());
+      const groups = new Map(rows.map((row) => [row.prefix, row.alerted !== undefined]));
+      const scans = new Map<boolean, Promise<unknown>>();
+      await run(async (input, init) => {
+        if (String(input) === config.intake + "/v1/publisher/xenon/scan") {
+          const { bucket } = JSON.parse(String(init?.body));
+          const group = groups.get(bucket);
+          if (group !== undefined) {
+            let response = scans.get(group);
+            if (!response) {
+              response = send(input, init).then((result) => {
+                expect(result.status).toBe(200);
+                return result.json();
+              });
+              scans.set(group, response);
+            }
+            return Response.json(await response);
+          }
+        }
+        return send(input, init);
+      });
+    };
+    control.relay = 503;
+    await expect(publishWake()).rejects.toThrow("Relay unavailable");
+    control.relay = 202;
+    await publishWake();
+    const chunk = (i: number) => ({
+      app: "app.example",
+      generation: 1024 * 32768 + i,
+      prefixes: buckets.slice(512 * i, i ? 513 : 512),
+    });
+    expect(signals).toEqual([chunk(0), chunk(0), chunk(1)]);
+  });
+
+  it("wakes devices only when a report gains a milestone the app alerts on", async () => {
+    const { run, backend, outcomes, signals, control, build, latest } = await publisherSetup();
+    const [outcome] = outcomes.values();
+    const set = (next: Partial<Outcome>) =>
+      Object.assign(outcome, { targetId: undefined, progress: undefined, ...next }).revision++;
+    build.available = false;
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+    outcome.revision++;
+    await run();
+    await run();
+    for (const reason of ["cannot_reproduce", "out_of_scope", "no_action"]) {
+      set({ disposition: "closed", reason });
+      await run();
+      expect(await latest()).toEqual({ stage: "closedWithoutFix", reason, channels: [] });
+    }
+    control.failure = 403;
+    await run();
+    control.failure = 0;
+    const targetId = randomUUID();
+    set({ disposition: "promoted", targetId, progress: "in_progress" });
+    control.relay = 503;
+    await expect(run()).rejects.toThrow("Relay unavailable");
+    control.relay = 202;
+    outcome.revision++;
+    await run();
+    set({ disposition: "promoted", targetId, progress: "cancelled" });
+    await run();
+    await run();
+    expect(await latest()).toEqual({
+      stage: "closedWithoutFix",
+      reason: "no_action",
+      channels: [],
+    });
+    expect(
+      (await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" })).generation,
+    ).toBe(9);
+    expect(signals).toEqual([3, 4, 5, 7, 8, 9].map(wakeAll));
+  });
+
+  it("drops revoked envelopes when revocation races publication and keeps the rest until receipt expiry", async () => {
+    const feed = await publisherSetup(2);
+    const { run, devices, control, sealed, revoke, build, evidence } = feed;
+    vi.setSystemTime((evidence.observedAt = now + 100 * day));
+    await run();
+    expect(await sealed()).toBe(2);
+    control.beforeCommit = async () => {
+      await revoke(devices[0].secret);
+    };
+    build.available = false;
+    await expect(run()).rejects.toThrow("Intake unavailable");
+    expect(await sealed()).toBe(1);
+    // The refused commit changed neither the kept receipt nor its envelope.
+    const [expiresAt] = await validity(feed);
+    expect(expiresAt).toBe(now + 190 * day);
+    vi.setSystemTime(expiresAt - 1);
+    expect(await sealed()).toBe(1);
+    vi.setSystemTime(expiresAt);
+    expect(await sealed()).toBe(0);
+  });
+
+  /** Each receipt's validity, once its row, its envelope and its sealed payload agree on it. */
+  async function validity({ backend, devices, pin }: Awaited<ReturnType<typeof publisherSetup>>) {
+    const rows = await backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+    for (const { publicKey, expiresAt, bucketPublication } of rows) {
+      const { key } = devices.find((d) => d.follow.publicKey === publicKey)!;
+      const { envelope, validUntil } = bucketPublication!;
+      const { payload } = await openUpdate(key, pin, envelope);
+      expect([validUntil, payload.expiresAt]).toEqual([expiresAt, expiresAt]);
+    }
+    return rows.map((row) => row.expiresAt);
+  }
+
+  it("keeps an open report's updates going, then expires it 90 days after its fix", async () => {
+    const feed = await publisherSetup();
+    const { run, outcomes, evidence, build, latest, sealed, backend } = feed;
+    const [outcome] = outcomes.values();
+    const at = (days: number) => vi.setSystemTime((evidence.observedAt = now + days * day));
+    outcome.progress = "open";
+    await run();
+    expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER]);
+
+    at(200);
+    await backend.mutation(internal.cleanup.prune, {});
+    outcome.progress = "done";
+    outcome.revision++;
+    await run();
+    expect((await latest()).stage).toBe("available");
+    expect(await validity(feed)).toEqual([now + 290 * day]);
+    // Neither the same evidence nor a rebuild of the same fix restarts the 90 days.
+    at(230);
+    await run();
+    build.number = "43";
+    await run();
+    expect((await latest()).channels[0].build).toBe("43");
+    expect(await validity(feed)).toEqual([now + 290 * day]);
+
+    // The page and the sweep both keep the receipt until its expiry and both drop it then.
+    vi.setSystemTime(now + 289 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await sealed()).toBe(1);
+    vi.setSystemTime(now + 290 * day);
+    expect(await sealed()).toBe(0);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await validity(feed)).toEqual([]);
+  });
+
+  it.each([
+    ["testflight", "store"],
+    ["store", "testflight"],
+  ] as const)(
+    "expires a fix on %s only once it has also been on %s for 90 days, when both are live",
+    async (first, second) => {
+      const feed = await publisherSetup();
+      const { run, evidence, build, latest, sealed, signals, backend } = feed;
+      const at = (days: number) => vi.setSystemTime((evidence.observedAt = now + days * day));
+      const [fix] = evidence.changes;
+      fix.builds = [{ ...build, channel: first }];
+      await run();
+      expect(await validity(feed)).toEqual([now + 90 * day]);
+
+      // The second channel goes live with another change: the 90 days stop, with no event or wake.
+      at(80);
+      const before = await latest();
+      const other = { commit: "e".repeat(40), pr: 9, anchors: ["note-" + "2".repeat(32)] };
+      evidence.changes.push({
+        ...other,
+        state: "present",
+        builds: [
+          { ...build, channel: second, anchors: other.anchors, hostedAnchors: other.anchors },
+        ],
+      });
+      await run();
+      expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER]);
+      expect(await latest()).toEqual(before);
+      expect(signals).toEqual([wakeAll(1)]);
+
+      // Past the first channel's 90 days the receipt still gets the second channel's update.
+      at(200);
+      await backend.mutation(internal.cleanup.prune, {});
+      fix.builds.push({ ...build, channel: second });
+      await run();
+      expect((await latest()).channels).toHaveLength(2);
+      expect(signals).toEqual([1, 3].map(wakeAll));
+      expect(await validity(feed)).toEqual([now + 290 * day]);
+      // Neither the same evidence nor a rebuild of the same fix restarts the 90 days.
+      at(230);
+      await run();
+      fix.builds[1].number = "43";
+      await run();
+      expect(await validity(feed)).toEqual([now + 290 * day]);
+
+      vi.setSystemTime(now + 290 * day);
+      expect(await sealed()).toBe(0);
+      await backend.mutation(internal.cleanup.prune, {});
+      expect(await validity(feed)).toEqual([]);
+    },
+  );
+
+  it("starts the 90 days at each final status and stops them when a report reopens", async () => {
+    const feed = await publisherSetup();
+    const { run, outcomes, evidence, latest } = feed;
+    const [outcome] = outcomes.values();
+    evidence.links = [];
+    evidence.finished = [outcome.targetId!];
+    const open = Number.MAX_SAFE_INTEGER;
+    const steps: [number, Partial<Outcome>, string, number][] = [
+      [0, { progress: "done" }, "resolved", now + 90 * day],
+      [80, { progress: "in_progress" }, "inProgress", open],
+      [200, { progress: "cancelled" }, "closedWithoutFix", now + 290 * day],
+      [210, { progress: "done" }, "resolved", now + 300 * day],
+      [220, { progress: "open" }, "ticketCreated", open],
+    ];
+    for (const [days, next, stage, expiresAt] of steps) {
+      vi.setSystemTime((evidence.observedAt = now + days * day));
+      Object.assign(outcome, next).revision++;
+      await run();
+      expect((await latest()).stage).toBe(stage);
+      expect(await validity(feed), stage).toEqual([expiresAt]);
+    }
+  });
+
+  it("extends receipts issued under the 90-day rule on the first run, with no wake or event", async () => {
+    const feed = await publisherSetup(2);
+    const { run, outcomes, evidence, signals, backend } = feed;
+    const [, closed] = outcomes.values();
+    [...outcomes.values()][0].progress = "open";
+    Object.assign(closed, { disposition: "closed", reason: "no_action", targetId: undefined });
+    await run();
+    const follows = () => backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+    const events = async () =>
+      (await follows()).map((f) => JSON.parse(f.bucketPublication!.state).events);
+    const before = await events();
+    // What the old rule stored: 90 days from admission, and no record of the final status's time.
+    await backend.run(async (ctx) => {
+      for (const { _id, bucketPublication: p } of await ctx.db.query("feedbackFollows").collect()) {
+        const { closedAt: _, ...state } = JSON.parse(p!.state);
+        const validUntil = now + 90 * day;
+        await ctx.db.patch(_id, {
+          expiresAt: validUntil,
+          bucketPublication: { ...p!, state: JSON.stringify(state), validUntil },
+        });
+      }
+    });
+    vi.setSystemTime((evidence.observedAt = now + 89 * day));
+    await run();
+    expect(await validity(feed)).toEqual([Number.MAX_SAFE_INTEGER, now + 179 * day]);
+    expect(await events()).toEqual(before);
+    expect(signals).toEqual([wakeAll(1)]);
+  });
+
+  it("publishes newer corrections for reopening, reversion, reassignment and access loss", async () => {
+    const { run, backend, outcomes, evidence, build, control } = await publisherSetup();
+    const outcome = [...outcomes.values()][0];
+    async function check(generation: number, stage: string) {
+      await run();
+      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+      expect(scan.generation).toBe(generation);
+      expect(JSON.parse(scan.receipts[0].state!).events.at(-1).stage).toBe(stage);
+    }
+    await check(1, "available");
+    build.available = false;
+    await check(2, "fixReady");
+    evidence.changes[0].state = "removed";
+    await check(3, "ticketCreated");
+    outcome.progress = "in_progress";
+    outcome.revision++;
+    await check(4, "inProgress");
+    evidence.changes[0].state = "present";
+    outcome.targetId = randomUUID();
+    outcome.disposition = "confirmed_duplicate";
+    outcome.progress = "done";
+    outcome.revision++;
+    await check(5, "confirmedExisting");
+    outcome.revision--;
+    await expect(run()).rejects.toThrow("Invalid lifecycle revision");
+    outcomes.set(outcome.reportId, {
+      reportId: outcome.reportId,
+      revision: 4,
+      disposition: "closed",
+      reason: "cannot_reproduce",
+    });
+    await check(6, "closedWithoutFix");
+    control.failure = 403;
+    await check(7, "accepted");
+  });
+
+  it("corrects a stored report when its merge also carries another ticket's note", async () => {
+    const { run, evidence, backend } = await publisherSetup();
+    const stage = async () => {
+      await run();
+      const scan = await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+      return JSON.parse(scan.receipts[0].state!).events.at(-1).stage;
+    };
+    const { links } = evidence;
+    evidence.links = [];
+    expect(await stage()).toBe("ticketCreated");
+    evidence.links = links;
+    const sibling = {
+      ...evidence.changes[0],
+      anchors: ["note-" + "2".repeat(32)],
+      builds: [],
+    };
+    evidence.changes.unshift(sibling);
+    expect(await stage()).toBe("available");
+    sibling.state = "removed";
+    evidence.changes[1].builds = [];
+    expect(await stage()).toBe("fixReady");
+    // The same pull request at another commit is a different merge.
+    sibling.commit = "d".repeat(40);
+    expect(await stage()).toBe("ticketCreated");
+  });
+
+  it("suppresses ambiguous release and merge claims", async () => {
+    const { run, evidence, latest } = await publisherSetup();
+    const change = evidence.changes[0];
+    change.builds.push({ ...change.builds[0], number: "43" });
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+    evidence.links.push({ ...evidence.links[0], pr: 3 });
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+  });
+
+  it("publishes a skipped note's release without a note, only from its own fragment's record", async () => {
+    const { run, evidence, build, signals, latest } = await publisherSetup();
+    const release = { channel: "testflight", version: "1.2.0", build: "42" };
+    const [link] = evidence.links;
+    const [noted] = evidence.changes;
+    // One merge carries a fragment with a note and one that skipped its note.
+    noted.fragment = link.fragment = "XEN-1.json";
+    evidence.changes.push({
+      ...noted,
+      fragment: "XEN-2.json",
+      state: "skipped",
+      anchors: [],
+      builds: [{ ...build, anchors: [], hostedAnchors: [] }],
+    });
+    await run();
+    expect(await latest()).toEqual({
+      stage: "available",
+      channels: [{ ...release, note: link.anchor }],
+    });
+    evidence.links = [{ ...link, fragment: "XEN-2.json", anchor: null }];
+    const available = { stage: "available", channels: [release] };
+    await run();
+    await run();
+    expect(await latest()).toEqual(available);
+    expect(signals).toEqual([1, 2].map(wakeAll));
+
+    const proven = structuredClone(evidence);
+    const refusals: [string, (skipped: Evidence["changes"][number]) => unknown][] = [
+      ["ticketCreated", (c) => (c.state = "present")],
+      ["ticketCreated", (c) => (c.state = "removed")],
+      ["ticketCreated", (c) => (c.state = "ambiguous")],
+      ["ticketCreated", (c) => (c.anchors = [link.anchor!])],
+      ["ticketCreated", (c) => evidence.changes.push(c)],
+      ["ticketCreated", () => delete evidence.links[0].fragment],
+      ["fixReady", (c) => (c.builds[0].available = false)],
+      ["fixReady", (c) => (c.builds[0].sha = "unverified")],
+      ["fixReady", (c) => (c.builds[0].publishedAt = new Date(now + 1).toISOString())],
+      ["fixReady", () => (evidence.consistent = false)],
+    ];
+    for (const [stage, change] of refusals) {
+      Object.assign(evidence, structuredClone(proven));
+      change(evidence.changes[1]);
+      await run();
+      expect(await latest(), String(change)).toEqual({ stage, channels: [] });
+    }
+    Object.assign(evidence, proven);
+    await run();
+    expect(await latest()).toEqual(available);
+  });
+
+  it("publishes a fix from before note anchors without a note, never past another build's notes", async () => {
+    const { run, evidence, build, latest } = await publisherSetup();
+    const [link] = evidence.links;
+    build.anchors = build.hostedAnchors = [];
+    // Without a fragment, a build has to name the link's note.
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+    evidence.changes[0].fragment = link.fragment = "XEN-1.json";
+    await run();
+    expect(await latest()).toEqual({
+      stage: "available",
+      channels: [{ channel: "testflight", version: "1.2.0", build: "42" }],
+    });
+    build.anchors = ["note-" + "2".repeat(32)];
+    await run();
+    expect(await latest()).toEqual({ stage: "fixReady", channels: [] });
+  });
+
+  it("resolves a finished ticket that needs no app change, and wakes once", async () => {
+    const { run, evidence, outcomes, signals, latest } = await publisherSetup();
+    const [outcome] = outcomes.values();
+    const { links } = evidence;
+    evidence.links = [];
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+    evidence.finished = [outcome.targetId!];
+    await run();
+    await run();
+    expect(await latest()).toEqual({ stage: "resolved", channels: [] });
+    outcome.progress = "open";
+    outcome.revision++;
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+    expect(signals).toEqual([1, 2, 3].map(wakeAll));
+    // A link means an app change, even one whose merge proves nothing.
+    outcome.progress = "done";
+    outcome.revision++;
+    evidence.links = links;
+    evidence.changes[0].state = "removed";
+    await run();
+    expect(await latest()).toEqual({ stage: "ticketCreated", channels: [] });
+  });
+});

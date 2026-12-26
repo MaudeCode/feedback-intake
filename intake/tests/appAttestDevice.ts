@@ -58,7 +58,7 @@ const ecdsa = (namedCurve: "P-256" | "P-384") =>
   ]) as Promise<CryptoKeyPair>;
 
 /** A root and one intermediate shaped like Apple's: P-384 keys, the root self-signed with SHA-384. */
-export async function createAuthority(at: number) {
+export async function createAuthority(at: number, intermediateValidForMs = 365 * day) {
   const [rootKeys, intermediateKeys] = [await ecdsa("P-384"), await ecdsa("P-384")];
   const validity = { notBefore: new Date(at - 365 * day), notAfter: new Date(at + 365 * day) };
   const authority = [new x509.BasicConstraintsExtension(true, undefined, true)];
@@ -75,6 +75,7 @@ export async function createAuthority(at: number) {
     publicKey: intermediateKeys.publicKey,
     signingKey: rootKeys.privateKey,
     ...validity,
+    notAfter: new Date(at + intermediateValidForMs),
     signingAlgorithm: { name: "ECDSA", hash: "SHA-384" },
     extensions: authority,
   });
@@ -91,6 +92,7 @@ export type AttestOptions = {
   certifiedKey?: CryptoKey;
   /** The certificate's validity ends this long after `at`. */
   validForMs?: number;
+  initialCounter?: number;
 };
 
 /** One install's App Attest key, with the counter its Secure Enclave keeps. */
@@ -100,16 +102,16 @@ export async function createDevice() {
   const keyId = sha256(publicKey);
   let counter = 0;
   return {
+    publicKey: keys.publicKey,
     keyId: Buffer.from(keyId).toString("base64"),
     /** `DCAppAttestService.attestKey` for `challenge`, issued at `at`, base64. */
     async attest(authority: Authority, challenge: string, at: number, options: AttestOptions = {}) {
+      const initialCounter = Buffer.alloc(4);
+      initialCounter.writeUInt32BE(options.initialCounter ?? 0);
       const authData = Uint8Array.from([
         ...sha256(options.appId ?? appId),
         0x40,
-        0,
-        0,
-        0,
-        0,
+        ...initialCounter,
         ...Buffer.from(options.environment ?? "appattest\0\0\0\0\0\0\0", "latin1"),
         0,
         32,
