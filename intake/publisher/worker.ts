@@ -161,6 +161,8 @@ export async function publish(
   const outcomes = new Map<string, Outcome | null>();
   async function collect(prefix: string) {
     const bucket = depth ? await scan(prefix) : head;
+    if (bucket.depth !== depth || bucket.generation !== head.generation)
+      throw new Error("Feed changed during scan");
     awaiting += bucket.awaiting;
     if (bucket.alert) wakes.add(prefix);
     if (bucket.committed && !bucket.receipts.length) return;
@@ -188,9 +190,20 @@ export async function publish(
     );
     for (const bucket of await pool(prefixes, collect)) if (bucket) pending.push(bucket);
   }
+  // A rejected credential invalidates the entire run, including the full-read fallback.
+  const unauthorized = new Error("Lifecycle unavailable");
+  async function lifecycle(url: string) {
+    const res = await request(url, c.feedbackToken);
+    if (res.status !== 401) return res;
+    await res.body?.cancel().catch(() => {});
+    throw unauthorized;
+  }
   // Read only the outcomes Kanvil lists as changed since the saved cursor. Without a cursor
   // or a usable list, read every followed report's outcome, eight at a time.
-  const listing = await changes(head.cursor).catch(() => null);
+  const listing = await changes(head.cursor).catch((error) => {
+    if (error === unauthorized) throw error;
+    return null;
+  });
   const full = head.cursor === undefined || !listing;
   if (head.cursor !== undefined && !listing)
     console.warn("Feedback change list unavailable; reading every outcome");
@@ -208,7 +221,7 @@ export async function publish(
       const url = new URL(c.kanvil + "/api/v1/projects/" + inboxId + "/feedback-outcomes");
       url.searchParams.set("limit", "500");
       if (cursor !== undefined) url.searchParams.set("cursor", cursor);
-      const res = await request(url.href, c.feedbackToken);
+      const res = await lifecycle(url.href);
       // 410 means a cursor from another route: list again from the start next run.
       if (res.status !== 200) {
         await res.body?.cancel();
@@ -238,9 +251,8 @@ export async function publish(
     throw new Error("Change list too long");
   }
   async function outcome(id: string) {
-    const res = await request(
+    const res = await lifecycle(
       c.kanvil + "/api/v1/projects/" + inboxId + "/tickets/" + id + "/feedback-outcome",
-      c.feedbackToken,
     );
     if (res.status === 200) {
       const outcome = await boundedJSON<Outcome>(res, 2048);
@@ -248,7 +260,7 @@ export async function publish(
       return outcome;
     }
     await res.body?.cancel();
-    if (![401, 403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
+    if (![403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
     return null;
   }
   function reseal(receipts: Bucket["receipts"]) {

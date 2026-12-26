@@ -152,7 +152,21 @@ describe("feed buckets", () => {
     expect((await scan("publisher")).status).toBe(401);
   });
 
-  it("rejects unknown publisher operations and bodies above 960 KiB", async () => {
+  it("accepts publisher commits up to 2.5 MiB", async () => {
+    const { run, send, sealed } = await publisherSetup();
+    await run(async (input, init) => {
+      if (!String(input).endsWith("/commit")) return send(input, init);
+      // Pad a valid ASCII commit with JSON whitespace to test the exact wire limit.
+      const body = String(init?.body).padEnd(2_621_440);
+      expect((await send(input, { ...init, body: body + " " })).status).toBe(413);
+      const response = await send(input, { ...init, body });
+      expect(response.status).toBe(200);
+      return response;
+    });
+    expect(await sealed()).toBe(1);
+  });
+
+  it("rejects unknown publisher operations and scans above 960 KiB", async () => {
     const { backend } = await publisherSetup();
     const { post } = bucketPublisher(backend);
     const scan = { bucket: "" };
