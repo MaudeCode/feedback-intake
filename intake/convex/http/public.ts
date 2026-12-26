@@ -20,6 +20,7 @@ import {
   splitFeedbackDiagnostics,
   withoutInstallId,
 } from "../lib/feedback";
+import { attachmentsDisabled } from "../lib/storage";
 import { parseJsonBody, readBoundedBody } from "../lib/streams";
 import {
   deterministicRequestId,
@@ -63,10 +64,6 @@ function clientAddress(request: Request): string | null {
     request.headers.get("x-forwarded-for")?.split(",")[0] ??
     request.headers.get("x-real-ip");
   return value?.trim() || null;
-}
-
-function attachmentsDisabled(): boolean {
-  return process.env.FEEDBACK_ATTACHMENTS_DISABLED?.trim() === "1";
 }
 
 function rootCertificate(): Uint8Array<ArrayBuffer> {

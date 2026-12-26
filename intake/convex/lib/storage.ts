@@ -1,5 +1,71 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { openBudget, type Budget } from "./budget";
+
+const megabyte = 1_000_000;
+const storedBytesCeiling = 2_000 * megabyte;
+const hour = 60 * 60 * 1_000;
+const day = 24 * hour;
+
+export function attachmentsDisabled(): boolean {
+  return process.env.FEEDBACK_ATTACHMENTS_DISABLED?.trim() === "1";
+}
+
+function byteBudgets(appSlug: string, keyId?: string): Budget[] {
+  return [
+    ...(keyId
+      ? [
+          {
+            key: `feedback-bytes:${appSlug}:key:${keyId}`,
+            windowMs: day,
+            limit: 50 * megabyte,
+          },
+        ]
+      : []),
+    { key: `feedback-bytes:${appSlug}:global`, windowMs: day, limit: 200 * megabyte },
+    { key: "feedback-bytes:all:global", windowMs: day, limit: 600 * megabyte },
+  ];
+}
+
+// Charge in manifest order against the same transaction snapshot for both intake paths.
+export async function openMediaBudget(
+  ctx: MutationCtx,
+  now: number,
+  appSlug: string,
+  keyId?: string,
+) {
+  const budget = await openBudget(ctx, now, byteBudgets(appSlug, keyId));
+  let committed = await storedBytes(ctx);
+  return {
+    charge(bytes: number) {
+      if (committed + bytes > storedBytesCeiling) return { ok: false as const, retryAfterMs: hour };
+      const result = budget.charge(bytes);
+      if (result.ok) committed += bytes;
+      return result;
+    },
+    commit: budget.commit,
+  };
+}
+
+// Roll back only provisional charges. A later window may already hold unrelated traffic.
+export async function refundMediaBudget(
+  ctx: MutationCtx,
+  appSlug: string,
+  reservations: readonly { bytes: number; reservedAt: number }[],
+) {
+  for (const { key } of byteBudgets(appSlug)) {
+    const row = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_key", (q) => q.eq("key", key))
+      .unique();
+    if (!row) continue;
+    const refund = reservations.reduce(
+      (total, asset) => total + (asset.reservedAt >= row.windowStartedAt ? asset.bytes : 0),
+      0,
+    );
+    if (refund) await ctx.db.patch(row._id, { attempts: row.attempts - refund });
+  }
+}
 
 export async function attachmentsOf(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
   return await ctx.db
@@ -8,7 +74,7 @@ export async function attachmentsOf(ctx: { db: QueryCtx["db"] }, reportId: Id<"f
     .collect();
 }
 
-export async function storedBytes(ctx: { db: QueryCtx["db"] }) {
+async function storedBytes(ctx: { db: QueryCtx["db"] }) {
   return (await ctx.db.query("feedbackAttachmentUsage").first())?.storedBytes ?? 0;
 }
 
