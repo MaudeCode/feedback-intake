@@ -1,4 +1,4 @@
-import { bucketKey } from "./lib/feed";
+import { bucketKey, neverExpires } from "./lib/feed";
 import { ConvexError, v, type Infer } from "convex/values";
 
 import { internal } from "./_generated/api";
@@ -284,7 +284,7 @@ export const submit = internalMutation({
         publicKey: follow.publicKey,
         verifier: follow.verifier,
         // Never, until the publisher commits a final status.
-        expiresAt: Number.MAX_SAFE_INTEGER,
+        expiresAt: neverExpires,
         bucket: await bucketKey(follow.publicKey),
       });
     }

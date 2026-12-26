@@ -5,6 +5,7 @@ import {
   bucketFollows,
   envelope,
   feedHead,
+  maxCursorLength,
   published,
   slots,
   targetDepth,
@@ -186,7 +187,7 @@ export const cursor = internalMutation({
   returns: v.null(),
   handler: async (ctx, { appSlug, generation, cursor }) => {
     const head = await feedHead(ctx, appSlug);
-    if (cursor !== undefined && (!cursor || cursor.length > 1024))
+    if (cursor !== undefined && (!cursor || cursor.length > maxCursorLength))
       throw new Error("Invalid cursor");
     if (head?.generation === generation) await ctx.db.patch(head._id, { outcomeCursor: cursor });
     return null;

@@ -5,11 +5,18 @@ import { base64ToBytes, sha256Bytes } from "./crypto";
 
 // Every bucket page carries exactly this many envelopes, real and dummy.
 export const slots = 64;
+export const maximumDepth = 24;
+export const maxCursorLength = 1024;
+export const neverExpires = Number.MAX_SAFE_INTEGER;
+export const keyIdPattern = /^[A-Za-z0-9_-]{1,32}$/u;
+export const paddedPlaintextBytes = 3056;
+export const ciphertextBytes = paddedPlaintextBytes + 16; // AES-GCM tag
+export const ciphertextBase64Length = (ciphertextBytes / 3) * 4;
+
 // A bucket rarely holds more than 40 real receipts; reads stop well above that.
 const bucketReadLimit = 4 * slots;
 // Follows read to estimate the population, in bucket-key order.
 const sample = 256;
-export const maximumDepth = 24;
 
 export const envelope = v.object({
   version: v.literal(1),
@@ -29,9 +36,10 @@ export const bucket = v.string();
 
 export function validEnvelope(e: { keyId: string; enc: string; ciphertext: string }) {
   return (
-    /^[A-Za-z0-9_-]{1,32}$/u.test(e.keyId) &&
+    keyIdPattern.test(e.keyId) &&
     /^[A-Za-z0-9+/]{87}=$/u.test(e.enc) &&
-    /^[A-Za-z0-9+/]{4096}$/u.test(e.ciphertext)
+    e.ciphertext.length === ciphertextBase64Length &&
+    /^[A-Za-z0-9+/]+$/u.test(e.ciphertext)
   );
 }
 

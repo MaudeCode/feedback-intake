@@ -2,6 +2,7 @@ import { internal } from "../_generated/api";
 import { httpAction } from "../_generated/server";
 import { resolveApp } from "../lib/apps";
 import { bytesToBase64Url, sha256Bytes } from "../lib/crypto";
+import { validBucket } from "../lib/feed";
 import { json } from "./shared";
 
 /** Public, anonymous and shared by every reader: cacheable for at most 60 seconds. */
@@ -17,8 +18,13 @@ async function feedResponse(request: Request, body: unknown) {
 
 export const readFeed = httpAction(async (ctx, request) => {
   const url = new URL(request.url);
-  const match = /^\/v1\/apps\/([a-z0-9_-]+)\/buckets(?:\/p([01]{0,24}))?$/u.exec(url.pathname);
-  if (!match || !resolveApp(match[1])?.allowFollowing) return json(404, {});
+  const match = /^\/v1\/apps\/([a-z0-9_-]+)\/buckets(?:\/p([^/]*))?$/u.exec(url.pathname);
+  if (
+    !match ||
+    (match[2] !== undefined && !validBucket(match[2])) ||
+    !resolveApp(match[1])?.allowFollowing
+  )
+    return json(404, {});
   if (url.search || request.headers.has("cookie") || request.headers.has("authorization"))
     return json(400, {});
   const appSlug = match[1];
