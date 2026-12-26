@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { createRelay, type Route } from "../relay.ts";
+import { openStore } from "../store.ts";
 import signalV2 from "../../intake/tests/signal-v2.json" with { type: "json" };
 
 const token = "ab".repeat(32);
@@ -33,7 +34,11 @@ function signature(generation: number, app: string, secret: Buffer, prefixes: st
     .digest("hex");
 }
 
-async function fixture(enabled = true) {
+async function fixture({
+  maxSubscriptions,
+  minPrefixLength,
+}: { maxSubscriptions?: number; minPrefixLength?: number } = {}) {
+  let enabled = true;
   const directory = mkdtempSync(join(tmpdir(), "wake-"));
   const path = join(directory, "state");
   let now = start;
@@ -50,13 +55,21 @@ async function fixture(enabled = true) {
   const apps = [
     {
       id: "one",
+      minPrefixLength,
       signalKey,
       routes: [route("example.one", "sandbox"), route("example.one", "production")],
     },
     { id: "two", signalKey: Buffer.alloc(32, 3), routes: [route("example.two", "production")] },
   ];
   function open(storageKey = key, configured = apps) {
-    return createRelay({ apps: configured, key: storageKey, path, enabled, now: () => now });
+    return createRelay({
+      apps: configured,
+      key: storageKey,
+      path,
+      enabled,
+      maxSubscriptions,
+      now: () => now,
+    });
   }
   let relay = open();
   async function listen() {
@@ -91,6 +104,9 @@ async function fixture(enabled = true) {
     signal(generation, "one", signalKey, prefixes);
   return {
     bucketSignal,
+    get server() {
+      return relay.server;
+    },
     apps,
     secondWriter() {
       const second = open();
@@ -120,6 +136,75 @@ async function fixture(enabled = true) {
     },
   };
 }
+
+test("the subscription cap limits only new owners across an app's environments", async () => {
+  const f = await fixture({ maxSubscriptions: 1 });
+  const second = { ...registration, environment: "production" };
+  expect(await f.post("register", registration)).toBe(204);
+  await f.restart();
+  expect(await f.post("register", second, other)).toBe(503);
+  expect(await f.post("refresh", second, other)).toBe(403);
+  expect(await f.post("register", { ...second, app: "two" }, other)).toBe(204);
+  expect(await f.post("register", registration)).toBe(204);
+  expect(await f.post("refresh", { ...follow, token: replacement })).toBe(204);
+  expect(await f.signal(1)).toBe(202);
+  await f.tick();
+  expect(f.deliveries).toEqual([`example.one/sandbox/${replacement}/${start / 1000 + 300}`]);
+  expect(await f.post("unsubscribe", scope)).toBe(204);
+  expect(await f.post("register", second, other)).toBe(204);
+});
+
+test("a prefix minimum rejects short device prefixes without changing the subscription", async () => {
+  const f = await fixture({ minPrefixLength: 2 });
+  const valid = { ...registration, prefixes: ["10"] };
+  expect(await f.post("register", registration)).toBe(400);
+  expect(await f.post("register", valid, other)).toBe(204);
+  expect(await f.post("refresh", { ...valid, prefixes: ["10", "1"] }, other)).toBe(400);
+  expect(await f.bucketSignal(1, ["11"])).toBe(202);
+  await f.tick();
+  expect(f.deliveries).toEqual([]);
+  expect(await f.post("refresh", { ...valid, prefixes: ["11"] }, other)).toBe(204);
+  expect(await f.bucketSignal(2, ["110"])).toBe(202);
+  await f.tick();
+  expect(f.deliveries).toHaveLength(1);
+});
+
+test("sweep and drain process bounded pages even when the first page is deleted", async () => {
+  const f = await fixture({ maxSubscriptions: 514 });
+  const tokens = Array.from({ length: 513 }, (_, i) => i.toString(16).padStart(64, "0"));
+  await f.restart(true, (path) => {
+    const store = openStore(path, key, ["one"]);
+    try {
+      store.transaction(() => {
+        for (const [i, device] of [...tokens, replacement].entries()) {
+          store.put("one", String(i), {
+            environment: "sandbox",
+            token: device,
+            prefixes: [""],
+            last: 0,
+            expires: i === tokens.length ? start : start + minute,
+          });
+        }
+        store.signal("one", [""]);
+      });
+      expect(store.all("one", 0, Number.MAX_SAFE_INTEGER)).toHaveLength(512);
+      expect(store.queued("one", 0, Number.MAX_SAFE_INTEGER)).toHaveLength(512);
+    } finally {
+      store.close();
+    }
+  });
+  // Only a sweep reaching the expired tail can make room for this owner.
+  const status: number[] = [];
+  f.results.push(async () => {
+    status.push(await f.post("register", registration), await f.signal(1));
+    return "sent";
+  });
+  await f.tick();
+  expect(status).toEqual([204, 202]);
+  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual(tokens);
+  await f.tick();
+  expect(f.deliveries.at(-1)).toContain(token);
+});
 
 test("refresh accepts a maximum-size token and prefix list during capability rotation", async () => {
   const f = await fixture();
@@ -342,6 +427,8 @@ test("bucket signals wake only subscriptions whose prefix covers a changed bucke
     204,
   );
   expect(await f.post("register", { ...follow, token: third }, "56".repeat(32))).toBe(204);
+  expect(await f.post("refresh", { ...follow, token: third }, "56".repeat(32))).toBe(204);
+  expect(await f.post("refresh", { ...registration, prefixes: ["10"] })).toBe(204);
   expect(
     await f.post("register", { ...follow, token: "aa".repeat(32), prefixes: [] }, "78".repeat(32)),
   ).toBe(400);
@@ -427,6 +514,28 @@ test.each(["app", "environment"])(
 );
 
 const auth = { authorization: "Bearer " + owner, "content-type": "application/json" };
+test.each([
+  [200, 201, 400],
+  [201, 200, 400],
+  [2049, 2048, 413],
+] as const)(
+  "streamed body of %i bytes with declared length %i returns %i",
+  async (size, length, status) => {
+    const f = await fixture();
+    // Node frames the wire request first. Vary the handler's header independently of EOF.
+    f.server.prependOnceListener("request", (req) => {
+      req.headers["content-length"] = String(length);
+    });
+    const response = await fetch(f.url() + "/v1/register", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify(registration).padEnd(size),
+    });
+    expect(response.status).toBe(status);
+    expect(await f.post("register", registration, other)).toBe(204);
+  },
+);
+
 test.each([
   ["non-POST", 404, "register", { method: "GET" }],
   ["unknown path", 404, "unknown", {}],

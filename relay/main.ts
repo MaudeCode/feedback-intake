@@ -27,6 +27,8 @@ export function readStartup(env: NodeJS.ProcessEnv) {
     apps,
     key: Buffer.from(key, "hex"),
     path: WAKE_DATABASE,
+    maxSubscriptions:
+      env.WAKE_MAX_SUBSCRIPTIONS === undefined ? undefined : Number(env.WAKE_MAX_SUBSCRIPTIONS),
     enabled: WAKE_ENABLED === "true",
   };
 }

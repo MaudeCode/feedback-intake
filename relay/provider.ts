@@ -30,11 +30,14 @@ export function configure(raw: string) {
   const apps: App[] = [];
   const config = JSON.parse(raw);
   if (!Array.isArray(config) || !config.length) throw new Error("missing configuration");
-  for (const { topic, signalKey, providers } of config) {
+  for (const { topic, signalKey, providers, minPrefixLength = 0 } of config) {
     if (
       typeof topic !== "string" ||
       !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(topic) ||
       !validSecret(signalKey) ||
+      !Number.isInteger(minPrefixLength) ||
+      minPrefixLength < 0 ||
+      minPrefixLength > 24 ||
       apps.some((a) => a.id === topic || a.signalKey.toString("hex") === signalKey) ||
       !Array.isArray(providers) ||
       !providers.length
@@ -64,7 +67,7 @@ export function configure(raw: string) {
       clients.push(client);
       routes.push(routeFor(client, environment));
     }
-    apps.push({ id: topic, signalKey: Buffer.from(signalKey, "hex"), routes });
+    apps.push({ id: topic, signalKey: Buffer.from(signalKey, "hex"), routes, minPrefixLength });
   }
   return { clients, apps };
 }

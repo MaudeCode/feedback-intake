@@ -95,6 +95,15 @@ test("requires at least one configured topic", () => {
   expect(() => configure("[]")).toThrow("missing configuration");
 });
 
+test.each([-1, 1.5, 25, "1", null])(
+  "refuses an invalid minimum prefix length %j",
+  (minPrefixLength) => {
+    expect(() => configure(JSON.stringify([{ ...config(), minPrefixLength }]))).toThrow(
+      "invalid app",
+    );
+  },
+);
+
 test.each(["topic", "signalKey"] as const)("refuses a duplicate %s across apps", (field) => {
   const app = config();
   const second = { ...app, topic: "example.two", signalKey: "ef".repeat(32), [field]: app[field] };
@@ -121,7 +130,7 @@ test("validates startup paths, enablement and independent storage key before lis
     WAKE_CONFIG_FILE: join(dir, "apps"),
   };
   try {
-    const app = config();
+    const app = { ...config(), minPrefixLength: 24 };
     writeFileSync(env.WAKE_CONFIG_FILE, JSON.stringify([app]));
     writeFileSync(env.WAKE_KEY_FILE, "zz".repeat(32));
     expect(() => readStartup(env)).toThrow("invalid storage key");
@@ -133,13 +142,14 @@ test("validates startup paths, enablement and independent storage key before lis
       "invalid relay environment",
     );
     expect(() => readStartup({ ...env, WAKE_ENABLED: "yes" })).toThrow("invalid relay environment");
-    const startup = readStartup(env);
+    const startup = readStartup({ ...env, WAKE_MAX_SUBSCRIPTIONS: "123" });
     try {
       expect(startup).toMatchObject({
         path: env.WAKE_DATABASE,
         enabled: false,
         key: Buffer.from(key, "hex"),
-        apps: [{ id: app.topic }],
+        maxSubscriptions: 123,
+        apps: [{ id: app.topic, minPrefixLength: 24 }],
       });
     } finally {
       await Promise.all(startup.clients.map((c) => c.close()));
