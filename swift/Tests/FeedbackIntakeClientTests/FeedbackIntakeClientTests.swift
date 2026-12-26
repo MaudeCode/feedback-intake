@@ -81,22 +81,41 @@ private final class ChunkedResponseProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+// Rendezvous inside the transport, so neither response is available until both requests arrive.
+private actor RequestPair {
+    private let caller = withUnsafeCurrentTask { $0?.hashValue }
+    private var first: CheckedContinuation<Void, Never>?
+    private(set) var overlapped = false
+
+    func meet() async {
+        // A serial call on the parent cannot reach its sibling while suspended here.
+        guard withUnsafeCurrentTask(body: { $0?.hashValue }) != caller else { return }
+        if let first {
+            overlapped = true
+            self.first = nil
+            first.resume()
+        } else {
+            await withCheckedContinuation { first = $0 }
+        }
+    }
+}
+
 private final class RecordedTransport: @unchecked Sendable {
     private let lock = NSLock()
-    private var handlers: [(URLRequest) throws -> (Data, Int, [String: String])]
+    private var handlers: [(URLRequest) async throws -> (Data, Int, [String: String])]
     var requests: [URLRequest] = []
 
-    init(_ handlers: [(URLRequest) throws -> (Data, Int, [String: String])]) {
+    init(_ handlers: [(URLRequest) async throws -> (Data, Int, [String: String])]) {
         self.handlers = handlers
     }
 
     func call(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let handler = lock.withLock { () -> ((URLRequest) throws -> (Data, Int, [String: String])) in
+        let handler = lock.withLock { () -> ((URLRequest) async throws -> (Data, Int, [String: String])) in
             requests.append(request)
             precondition(!handlers.isEmpty, "Unexpected request: \(request.httpMethod ?? "?") \(request.url?.path ?? "?")")
             return handlers.removeFirst()
         }
-        let (data, status, headers) = try handler(request)
+        let (data, status, headers) = try await handler(request)
         let response = HTTPURLResponse(
             url: request.url ?? URL(string: "https://intake.example.com")!,
             statusCode: status,
@@ -126,6 +145,11 @@ final class FeedbackIntakeClientTests: XCTestCase {
     }
 
     func testUTF16PrefixKeepsWholeCharacters() {
+        let prefix = String(repeating: "é", count: 16_382)
+        let text = prefix + "e\u{301}😀"
+        XCTAssertEqual(text.utf16Prefix(16_383), prefix)
+        XCTAssertEqual(text.utf16Prefix(16_384), prefix + "e\u{301}")
+        XCTAssertEqual(text.utf16Prefix(-1), "")
         XCTAssertEqual("A😀B".utf16Prefix(2), "A")
         XCTAssertEqual("A😀B".utf16Prefix(3), "A😀")
         XCTAssertEqual("👩‍💻!".utf16Prefix(4), "")
@@ -252,7 +276,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
         )
     }
 
-    func testImagePreparerDownsamplesAndStripsExifMetadata() throws {
+    func testImagePreparerDownsamplesAndStripsExifMetadata() async throws {
         let width = 3_000
         let height = 1_500
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -296,7 +320,10 @@ final class FeedbackIntakeClientTests: XCTestCase {
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
         XCTAssertNil(exif?[kCGImagePropertyExifUserComment])
 
-        let png = try XCTUnwrap(FeedbackImagePreparer.prepare(sourceData as Data, format: .png, maxPixelSize: 32))
+        let thumbnail = await FeedbackImagePreparer.prepareAsync(sourceData as Data, format: .png, maxPixelSize: 32)
+        let png = try XCTUnwrap(thumbnail)
+        XCTAssertEqual(png.image.bytes, png.data.count)
+        XCTAssertEqual(png.image.sha256, png.data.feedbackSHA256Hex)
         XCTAssertEqual(png.image.contentType, "image/png")
         let pngSource = try XCTUnwrap(CGImageSourceCreateWithData(png.data as CFData, nil))
         XCTAssertEqual(CGImageSourceGetType(pngSource) as String?, UTType.png.identifier)
@@ -496,6 +523,30 @@ final class FeedbackIntakeClientTests: XCTestCase {
         XCTAssertEqual(device.generatedKeys, ["key-1"])
     }
 
+    func testDiagnosticCacheTracksRecordsAndExpiry() throws {
+        let directory = diagnosticDirectory()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func report(_ date: Date) -> FeedbackDiagnosticReport {
+            .init(kind: .hang, start: now.ISO8601Format(), end: date.ISO8601Format(), build: "1", frames: [])
+        }
+        let old = report(now)
+        FeedbackDiagnosticStore(directory: directory).record([old], now: now)
+        let store = FeedbackDiagnosticStore(directory: directory)
+        let cached = try XCTUnwrap(store.recent(now: now).first)
+        let file = directory.appending(path: "\(cached.id).json")
+        // An external edit cannot change the already loaded snapshot.
+        try Data("invalid".utf8).write(to: file)
+        XCTAssertEqual(store.recent(now: now), [cached])
+        let later = now.addingTimeInterval(60)
+        let new = report(later)
+        store.record([new], now: later)
+        XCTAssertEqual(store.recent(now: later).map(\.report), [new, old])
+        let cutoff = later.addingTimeInterval(FeedbackDiagnosticStore.maximumAge)
+        XCTAssertEqual(store.recent(now: cutoff).map(\.report), [new])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(FeedbackDiagnosticStore(directory: directory).recent(now: cutoff).map(\.report), [new])
+    }
+
     private func diagnosticDirectory() -> URL {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "FeedbackDiagnosticStoreTests-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -503,7 +554,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
         return tempDir
     }
 
-    func testDiagnosticStoreRetainsFractionalSecondsAcrossReload() throws {
+    func testDiagnosticStoreRetainsFractionalSecondsAcrossReload() async throws {
         let directory = diagnosticDirectory()
         let report = FeedbackDiagnosticReport(
             kind: .crash, start: "2026-01-01T00:00:00Z", end: "2026-01-01T00:00:00.123Z",
@@ -512,7 +563,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_767_225_601)
         FeedbackDiagnosticStore(directory: directory).record([report], now: now)
 
-        let recent = FeedbackDiagnosticStore(directory: directory).recent(now: now)
+        let recent = await FeedbackDiagnosticStore(directory: directory).recentAsync(now: now)
         XCTAssertEqual(recent.map(\.report), [report])
         XCTAssertEqual(try XCTUnwrap(recent.first).end.timeIntervalSince1970, 1_767_225_600.123, accuracy: 0.000_001)
     }
@@ -603,6 +654,7 @@ private final class ReceiptVault: FeedbackKeychainItems, @unchecked Sendable {
     private var values: [String: Data] = [:]
     private var reads = 0
     var isEmpty: Bool { lock.withLock { values.isEmpty } }
+    var firstReceipt: (key: String, value: Data)? { lock.withLock { values.first } }
     var readCount: Int { lock.withLock { reads } }
     func read(_ key: String) -> Data? {
         lock.withLock {
@@ -611,10 +663,18 @@ private final class ReceiptVault: FeedbackKeychainItems, @unchecked Sendable {
         }
     }
     func insertIfAbsent(_ data: Data, for key: String) {
-        write(data, for: key, replacing: false)
+        _ = insertOrRead(data, for: key)
     }
     func write(_ data: Data, for key: String, replacing: Bool) {
-        lock.withLock { if replacing || values[key] == nil { values[key] = data } }
+        if replacing { lock.withLock { values[key] = data } }
+        else { insertIfAbsent(data, for: key) }
+    }
+    func insertOrRead(_ data: Data, for key: String) -> Data {
+        lock.withLock {
+            if let winner = values[key] { return winner }
+            values[key] = data
+            return data
+        }
     }
     func remove(_ key: String) { lock.withLock { values[key] = nil } }
 }
@@ -682,6 +742,31 @@ extension FeedbackIntakeClientTests {
         guard case .unconfirmed(let error) = outcome else { return XCTFail("Unexpected outcome \(outcome)") }
         XCTAssertTrue(error is FeedbackAttestor.UnsupportedError)
         XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testAdmittedUploadsOverlapAndCountRefusals() async throws {
+        let pair = RequestPair()
+        let files = [Data("a".utf8), Data("b".utf8), Data("c".utf8)]
+        let accepted = try JSONEncoder().encode(FeedbackAcceptedResponse(reportId: "report", attachments: [
+            .init(index: 0, status: "accepted", uploadToken: "zero"),
+            .init(index: 1, status: "accepted", uploadToken: "one"),
+            .init(index: 2, status: "refused"),
+        ]))
+        func upload(_ request: URLRequest) async throws -> (Data, Int, [String: String]) {
+            await pair.meet()
+            let index = try XCTUnwrap(request.url?.lastPathComponent)
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertEqual(request.httpBody, files[index == "0" ? 0 : 1])
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), index == "0" ? "Bearer zero" : "Bearer one")
+            return (Data(), index == "0" ? 200 : 410, [:])
+        }
+        let transport = RecordedTransport([{ _ in (accepted, 202, [:]) }, upload, upload])
+        let (client, attestor) = makeClient(transport: transport)
+        let outcome = await client.deliver(body: Data("{}".utf8), attachments: files, attestor: attestor)
+        guard case .confirmed(let result) = outcome else { return XCTFail("Delivery failed") }
+        let overlapped = await pair.overlapped
+        XCTAssertTrue(overlapped, "Both uploads must start before either returns")
+        XCTAssertEqual(result.droppedAttachments, 2)
     }
 
     func testRefusedUploadDropsOnlyTheAttachment() async {
@@ -862,7 +947,10 @@ extension FeedbackIntakeClientTests {
     func testReceiptSurvivesLostResponsePartialUploadAndRelaunch() async throws {
         let store = ReceiptVault()
         let image = Data("photo".utf8)
-        let payload = FeedbackSubmissionPayload(kind: .bug, title: "First", body: "Detail", client: .init(),
+        let diagnostic = FeedbackDiagnosticReport(kind: .crash, start: "2026-01-01T00:00:00Z", end: "2026-01-01T00:01:00Z",
+                                                  build: "1", frames: ["frame/1"])
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "First", body: #"Detail,"kind":"example""#,
+            client: .init(diagnosticReports: [diagnostic]), diagnostics: "detail/1",
             attachments: [.init(contentType: "image/jpeg", bytes: image.count, sha256: image.feedbackSHA256Hex)])
         let first = RecordedTransport([
             { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
@@ -876,6 +964,7 @@ extension FeedbackIntakeClientTests {
             now: { Date(timeIntervalSince1970: 1_800_000_000.125) }
         ) else { return XCTFail("An interrupted upload must be retryable") }
         XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        XCTAssertEqual(store.readCount, 1, "Fresh receipt must not require a second read")
         let body = try XCTUnwrap(first.requests[1].httpBody)
         let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let follow = try XCTUnwrap(wire["follow"] as? [String: Any])
@@ -893,6 +982,42 @@ extension FeedbackIntakeClientTests {
         XCTAssertEqual(result.follow, .accepted)
         XCTAssertEqual(result.reference, "abcdefgh")
         XCTAssertEqual(retry.requests[0].httpBody, body)
+        XCTAssertEqual(store.readCount, 2)
+    }
+
+    func testFollowUsesReceiptInsertedDuringNegotiation() async throws {
+        let store = ReceiptVault()
+        let payload = FeedbackSubmissionPayload(installId: UUID(), kind: .other, title: "Title", body: "Body", client: .init())
+        let supported = (Data(), 204, ["X-Feedback-Follow": "1"])
+        let accepted = Data(#"{"reportId":"report","follow":"accepted"}"#.utf8)
+        let winner = RecordedTransport([{ _ in supported }, { _ in (accepted, 202, [:]) }])
+        let (other, otherAttestor) = makeClient(transport: winner)
+        let otherStore = ReceiptVault()
+        guard case .confirmed = await other.deliverFollowing(payload, attachments: [], attestor: otherAttestor,
+            store: otherStore, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        else { return XCTFail("Expected the other sender to be accepted") }
+        let receipt = try XCTUnwrap(otherStore.firstReceipt)
+        let transport = RecordedTransport([
+            { _ in
+                // A different process can insert during OPTIONS despite the in-process receipt gate.
+                store.insertIfAbsent(receipt.value, for: receipt.key)
+                return supported
+            },
+            { _ in (Data(), 503, [:]) },
+        ])
+        let (client, attestor) = makeClient(transport: transport)
+        let outcome = await client.deliverFollowing(payload, attachments: [], attestor: attestor,
+            store: store, now: { Date(timeIntervalSince1970: 1_800_000_001) })
+        XCTAssertEqual(store.firstReceipt?.value, receipt.value, "A refusal must preserve the winning receipt")
+        guard case .refused(.unavailable, unconfirmed: true) = outcome else {
+            return XCTFail("A competing send may already have been accepted")
+        }
+        let body = try XCTUnwrap(transport.requests.last?.httpBody)
+        XCTAssertEqual(body, winner.requests.last?.httpBody)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(wire["installId"] as? String, payload.installId)
+        XCTAssertNotNil(wire["follow"])
+        XCTAssertEqual(body, try JSONSerialization.data(withJSONObject: wire, options: [.sortedKeys, .withoutEscapingSlashes]))
     }
 
     func testEditedDraftAndIndependentRevocation() async throws {
@@ -1099,9 +1224,27 @@ extension FeedbackIntakeClientTests {
         }
     }
 
+    func testDistinctBucketsOverlap() async throws {
+        let (vector, _) = try feedFixture()
+        let readers = try vector.keys.map { try FeedbackUpdateReader(privateKey: $0, appId: "xenon", after: 0) }
+        let pair = RequestPair()
+        func uncommitted(_ request: URLRequest) async -> (Data, Int, [String: String]) {
+            await pair.meet()
+            return (Data(), 409, [:])
+        }
+        let transport = RecordedTransport([
+            { _ in (Data(#"{"depth":4}"#.utf8), 200, [:]) }, uncommitted, uncommitted,
+        ])
+        let (client, _) = makeClient(transport: transport)
+        _ = try await client.feedbackBuckets(for: readers + readers)
+        let overlapped = await pair.overlapped
+        XCTAssertTrue(overlapped, "Both buckets must start before either returns")
+        XCTAssertEqual(transport.requests.dropFirst().compactMap { $0.url?.lastPathComponent }.sorted(), ["p1000", "p1001"])
+    }
+
     func testBucketReadersFetchOnlyTheirBucketsAndFollowDepthGrowth() async throws {
         let (vector, envelopes) = try feedFixture()
-        let pins = ["first": vector.pin]
+        let pins = ["first": vector.pin, "invalid": Data()]
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let readers = try vector.keys.map { try FeedbackUpdateReader(privateKey: $0, appId: "xenon", after: 1) }
         XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 24) }, vector.prefixes)
@@ -1119,6 +1262,14 @@ extension FeedbackIntakeClientTests {
             let body = try bucketPage(bucket, envelopes: [dummy] + real + Array(repeating: dummy, count: 63 - real.count))
             return (body, 200, ["ETag": tag])
         }
+        let firstPage = try page("1000", [envelopes[0]], tag: #""b1000""#)
+        let secondPage = try page("1001", [envelopes[1]], tag: #""b1001""#)
+        func growing(_ request: URLRequest) -> (Data, Int, [String: String]) {
+            request.url?.lastPathComponent == "p1000" ? firstPage : (Data(), 409, [:])
+        }
+        func committed(_ request: URLRequest) -> (Data, Int, [String: String]) {
+            request.url?.lastPathComponent == "p1000" ? (Data(), 304, [:]) : secondPage
+        }
         let transport = RecordedTransport([
             // Depth 1: both receipts share bucket 1, fetched once.
             { _ in (Data(#"{"depth":1}"#.utf8), 200, ["ETag": #""d1""#]) },
@@ -1128,12 +1279,10 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(), 304, ["ETag": #""b1""#]) },
             // Depth grows to 4 while followed; bucket 1001 is not committed yet.
             { _ in (Data(#"{"depth":4}"#.utf8), 200, ["ETag": #""d4""#]) },
-            { _ in try page("1000", [envelopes[0]], tag: #""b1000""#) },
-            { _ in (Data("{}".utf8), 409, [:]) },
+            growing, growing,
             // Next refresh: 1000 unchanged, 1001 committed.
             { _ in (Data(), 304, ["ETag": #""d4""#]) },
-            { _ in (Data(), 304, ["ETag": #""b1000""#]) },
-            { _ in try page("1001", [envelopes[1]], tag: #""b1001""#) },
+            committed, committed,
         ])
         let (client, _) = makeClient(transport: transport)
         var matched = readers
@@ -1162,15 +1311,24 @@ extension FeedbackIntakeClientTests {
         XCTAssertEqual(try XCTUnwrap(a.match(grown, publishers: pins, now: now)).count, 4)
         XCTAssertNil(b.match(grown, publishers: pins, now: now), "An uncommitted bucket waits for the next refresh")
         let settled = try await client.feedbackBuckets(for: readers, previous: grown)
-        XCTAssertEqual(try XCTUnwrap(b.match(settled, publishers: pins, now: now)).count, 4)
+        let events = await b.matchAsync(settled, publishers: pins, now: now)
+        XCTAssertEqual(try XCTUnwrap(events).count, 4)
+        XCTAssertEqual(b.revision, 3)
 
-        XCTAssertEqual(transport.requests.map { $0.url?.path }, [
+        // Preserve refresh order while allowing each pair of independent GETs to start in either order.
+        var requests = transport.requests
+        XCTAssertEqual(requests.count, 10)
+        guard requests.count == 10 else { return }
+        for range in [5...6, 8...9] {
+            requests[range].sort { $0.url!.path < $1.url!.path }
+        }
+        XCTAssertEqual(requests.map { $0.url?.path }, [
             "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1",
             "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1",
             "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1000", "/v1/apps/xenon/buckets/p1001",
             "/v1/apps/xenon/buckets", "/v1/apps/xenon/buckets/p1000", "/v1/apps/xenon/buckets/p1001",
         ])
-        XCTAssertEqual(transport.requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }, [
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }, [
             nil, nil, #""d1""#, #""b1""#, #""d1""#, nil, nil, #""d4""#, #""b1000""#, nil,
         ])
         for request in transport.requests {

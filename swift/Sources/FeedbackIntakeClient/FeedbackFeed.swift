@@ -46,7 +46,8 @@ public struct FeedbackBuckets: Sendable {
     static let pageLimit = 1070 * 1024
     public let depth: Int
     fileprivate let tag: String?
-    fileprivate let pages: [String: (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])]
+    fileprivate typealias Page = (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])
+    fileprivate let pages: [String: Page]
 }
 
 extension FeedbackClient {
@@ -62,21 +63,18 @@ extension FeedbackClient {
         guard let head = try await feedGet(root, tag: previous?.tag, limit: 1024) else { throw FeedbackRefusal.unavailable }
         let depth = try head.data.map { try JSONDecoder().decode(Depth.self, from: $0).depth } ?? previous!.depth
         guard (0...24).contains(depth) else { throw FeedbackRefusal.invalid }
-        var pages: [String: (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])] = [:]
-        for prefix in Set(readers.map { $0.bucketPrefix(depth: depth) }).sorted() {
+        let prefixes = Set(readers.map { $0.bucketPrefix(depth: depth) })
+        let pages = try await concurrentResults(Array(prefixes), limit: 6) { prefix -> (String, FeedbackBuckets.Page)? in
             let cached = previous?.depth == depth ? previous?.pages[prefix] : nil
             guard let reply = try await feedGet(endpoint.bucketsPath(prefix: prefix), tag: cached?.tag, limit: FeedbackBuckets.pageLimit) else {
-                continue
+                return nil
             }
-            guard let data = reply.data else {
-                pages[prefix] = (reply.tag, cached!.envelopes)
-                continue
-            }
+            guard let data = reply.data else { return cached.map { (prefix, $0) } }
             let page = try JSONDecoder().decode(Page.self, from: data)
             guard page.bucket == prefix, (64...256).contains(page.envelopes.count) else { throw FeedbackRefusal.invalid }
-            pages[prefix] = (reply.tag, page.envelopes)
+            return (prefix, (reply.tag, page.envelopes))
         }
-        return FeedbackBuckets(depth: depth, tag: head.tag, pages: pages)
+        return FeedbackBuckets(depth: depth, tag: head.tag, pages: Dictionary(uniqueKeysWithValues: pages.compactMap { $0 }))
     }
 
     /// An anonymous GET with no cookies or credentials. `data` is nil for 304, which only a
@@ -107,8 +105,7 @@ extension FeedbackUpdateReader {
     /// This receipt's bucket at `depth` (0 to 24): the leading `depth` bits of SHA-256 over
     /// its raw public key, as `0`/`1` text, most significant bit first. Register these with the relay.
     public func bucketPrefix(depth: Int) -> String {
-        let digest = Array(SHA256.hash(data: key.publicKey.x963Representation))
-        return String((0..<min(max(depth, 0), 24)).map { digest[$0 / 8] & (0x80 >> ($0 % 8)) == 0 ? "0" : "1" })
+        return String((0..<min(max(depth, 0), 24)).map { bucketDigest[$0 / 8] & (0x80 >> ($0 % 8)) == 0 ? "0" : "1" })
     }
 
     /// Matches only this receipt's own bucket. Its authenticated revision is that bucket's generation.
@@ -120,9 +117,10 @@ extension FeedbackUpdateReader {
             let events: [FeedbackMilestone]
         }
         guard let page = buckets.pages[bucketPrefix(depth: buckets.depth)] else { return nil }
+        let pins = preparedPublishers(publishers)
         for envelope in page.envelopes where envelope.ciphertext.count == 3072 {
             var candidate = self
-            guard let data = try? candidate.open(envelope, publishers: publishers),
+            guard let data = try? candidate.open(envelope, publishers: pins),
                   let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
                   Double(snapshot.expiresAt) > now.timeIntervalSince1970 * 1000,
                   (1...4).contains(snapshot.events.count), snapshot.events.allSatisfy(\.valid) else { continue }
@@ -130,5 +128,12 @@ extension FeedbackUpdateReader {
             return snapshot.events
         }
         return nil
+    }
+
+    /// Match away from the caller's actor, advancing the revision only for a valid snapshot.
+    public mutating func matchAsync(
+        _ buckets: FeedbackBuckets, publishers: [String: Data], now: Date = Date()
+    ) async -> [FeedbackMilestone]? {
+        match(buckets, publishers: publishers, now: now)
     }
 }

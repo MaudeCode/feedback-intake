@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if os(iOS)
 import MetricKit
 #endif
@@ -14,8 +15,12 @@ public final class FeedbackDiagnosticStore: Sendable {
     public static let maximumBytes = 2 * 1_024 * 1_024
 
     private let directory: URL
-    private let lock = NSLock()
+    // One store owns the directory. Keep only entries that survived retention and persistence.
+    private let cache = OSAllocatedUnfairLock<[Entry]?>(initialState: nil)
+    private static let timestamp = Date.ISO8601FormatStyle()
+    private static let fractionalTimestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
+    /// Reuse one instance per directory. Entries are loaded once, then updated by this store.
     public init(directory: URL) {
         self.directory = directory
     }
@@ -28,39 +33,63 @@ public final class FeedbackDiagnosticStore: Sendable {
     }
 
     public func recent(now: Date = .now) -> [Entry] {
-        lock.withLock { retain([], now: now) }
+        cache.withLock { entries in
+            if let entries, entries.last.map({ $0.end >= now.addingTimeInterval(-Self.maximumAge) }) ?? true {
+                return entries
+            }
+            return retain([], now: now, cache: &entries)
+        }
+    }
+
+    /// Load and prune diagnostics away from the caller's actor.
+    public func recentAsync(now: Date = .now) async -> [Entry] {
+        recent(now: now)
     }
 
     public func record(_ reports: [FeedbackDiagnosticReport], now: Date = .now) {
-        lock.withLock { _ = retain(reports, now: now) }
+        cache.withLock { _ = retain(reports, now: now, cache: &$0) }
     }
 
     private func parseISO8601(_ value: String) -> Date? {
         // Older Foundation versions require an explicit fractional-seconds style.
-        (try? Date.ISO8601FormatStyle().parse(value))
-            ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+        (try? Self.timestamp.parse(value))
+            ?? (try? Self.fractionalTimestamp.parse(value))
     }
 
-    private func retain(_ reports: [FeedbackDiagnosticReport], now: Date) -> [Entry] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        var entries: [String: Entry] = [:]
-        let cutoff = now.addingTimeInterval(-Self.maximumAge)
+    private func load(complete: inout Bool) -> [Entry] {
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        } catch {
+            complete = (error as? CocoaError)?.code == .fileReadNoSuchFile
+            return []
+        }
         let decoder = JSONDecoder()
-
+        var entries: [Entry] = []
         for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file) else { continue }
+            guard let data = try? Data(contentsOf: file) else {
+                complete = false
+                continue
+            }
             guard let report = try? decoder.decode(FeedbackDiagnosticReport.self, from: data),
-                  let end = parseISO8601(report.end),
-                  end >= cutoff
-            else {
+                  let end = parseISO8601(report.end) else {
                 try? FileManager.default.removeItem(at: file)
                 continue
             }
             let id = file.deletingPathExtension().lastPathComponent
-            entries[id] = Entry(id: id, report: report, end: end, data: data)
+            entries.append(Entry(id: id, report: report, end: end, data: data))
         }
+        return entries
+    }
 
-        let existingIDs = Set(entries.keys)
+    private func retain(_ reports: [FeedbackDiagnosticReport], now: Date, cache: inout [Entry]?) -> [Entry] {
+        // Retry transient file protection failures on the next access instead of caching an empty store.
+        var complete = true
+        let current = cache ?? load(complete: &complete)
+        let cutoff = now.addingTimeInterval(-Self.maximumAge)
+        let existingIDs = Set(current.map(\.id))
+        var entries: [String: Entry] = [:]
+        for entry in current where entry.end >= cutoff { entries[entry.id] = entry }
         let encoder = JSONEncoder.feedbackCanonical()
         for report in reports {
             guard let end = parseISO8601(report.end),
@@ -90,22 +119,33 @@ public final class FeedbackDiagnosticStore: Sendable {
             try? FileManager.default.removeItem(at: reportURL(id))
         }
 
-        return retained.filter { entry in
-            existingIDs.contains(entry.id) || write(entry)
+        if !keptIDs.isSubset(of: existingIDs) {
+            let ready = prepareDirectory()
+            retained = retained.filter { existingIDs.contains($0.id) || (ready && write($0)) }
         }
+        cache = complete ? retained : nil
+        return retained
     }
 
     private func reportURL(_ id: String) -> URL {
         directory.appending(path: "\(id).json")
     }
 
-    private func write(_ entry: Entry) -> Bool {
+    private func prepareDirectory() -> Bool {
         do {
             var targetDir = directory
             try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try targetDir.setResourceValues(values)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func write(_ entry: Entry) -> Bool {
+        do {
             #if os(iOS)
             try entry.data.write(to: reportURL(entry.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             #else
