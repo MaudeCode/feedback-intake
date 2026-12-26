@@ -30,8 +30,14 @@ export function randomToken(byteCount = 32): string {
   return bytesToBase64Url(bytes);
 }
 
+function toBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+}
+
 export async function sha256Bytes(value: string | Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-  const bytes = typeof value === "string" ? encoder.encode(value) : Uint8Array.from(value);
+  const bytes = typeof value === "string" ? encoder.encode(value) : toBufferSource(value);
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
@@ -68,7 +74,7 @@ export async function hmacSha256Hex(secret: string, data: Uint8Array): Promise<s
     false,
     ["sign"],
   );
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, Uint8Array.from(data)));
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, toBufferSource(data)));
   return bytesToHex(signature);
 }
 

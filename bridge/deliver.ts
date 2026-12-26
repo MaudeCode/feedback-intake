@@ -40,12 +40,11 @@ export async function request(
         ? {}
         : { "content-type": raw ? "application/octet-stream" : "application/json" }),
     },
-    body:
-      input === undefined
-        ? undefined
-        : raw
-          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-          : JSON.stringify(input),
+    body: raw
+      ? input.buffer instanceof ArrayBuffer
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input)
+      : JSON.stringify(input),
     redirect: "error",
   };
   for (let attempt = 0; ; attempt++) {
