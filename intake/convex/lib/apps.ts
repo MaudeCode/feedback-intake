@@ -5,7 +5,7 @@ const ascAppIdPattern = /^[0-9]{1,32}$/;
 const bundleIdPattern = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
 const envNamePattern = /^[A-Z][A-Z0-9_]{0,127}$/;
 
-export type TestFlightAppConfig = {
+type TestFlightAppConfig = {
   enabled: boolean;
   appStoreConnectAppId: string;
   bundleId: string;
@@ -13,7 +13,7 @@ export type TestFlightAppConfig = {
   webhookSecret?: string;
 };
 
-export type ResolvedTestFlightConfig = {
+type ResolvedTestFlightConfig = {
   appSlug: string;
   appStoreConnectAppId: string;
   bundleId: string;

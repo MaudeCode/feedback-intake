@@ -11,12 +11,12 @@ import {
 } from "./crypto";
 
 export const maximumTestFlightWebhookBytes = 64 * 1_024;
-export const maximumTestFlightCrashLogBytes = 2 * 1024 * 1024;
+const maximumTestFlightCrashLogBytes = 2 * 1024 * 1024;
 export const maximumTestFlightScreenshots = 10;
 
 export type TestFlightSubmissionType = "screenshot" | "crash";
 
-export type ParsedAppleWebhookEvent =
+type ParsedAppleWebhookEvent =
   | { kind: "ping"; eventId: string }
   | {
       kind: "submission";
