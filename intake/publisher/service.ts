@@ -24,11 +24,14 @@ export function coalesce(task: () => Promise<void>) {
   };
 }
 
-const same = (a: string, b: string) =>
-  Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const mac = (secret: string, body: string | Buffer) =>
-  createHmac("sha256", secret).update(body).digest("hex");
+function same(a: string, b: string) {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
 
+// GitHub allows a delivery up to 25 MiB.
+export const deliveryLimit = 25 * 1024 * 1024;
 export const triggerPaths = { github: "/v1/triggers/github", kanvil: "/v1/triggers/kanvil" };
 export type Secrets = { github: string; kanvil: string };
 type Headers = Record<string, string | string[] | undefined>;
@@ -37,29 +40,34 @@ const header = (h: Headers, name: string) => {
   return typeof value === "string" ? value : "";
 };
 
-// Which verified deliveries start a reconcile. Payloads are never read: the
-// reconcile rebuilds every input, so a replayed or reordered event cannot move
-// the feed backwards.
-export function authorize(
+// Verify the original bytes without parsing or retaining the payload. Only start
+// reading after the source and signed headers pass preflight.
+export async function authorize(
   path: string,
   headers: Headers,
-  body: Buffer,
+  body: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   secrets: Secrets,
   now = Date.now(),
-): "run" | "ignore" | "deny" {
-  if (path === triggerPaths.github) {
-    if (!same(header(headers, "x-hub-signature-256"), "sha256=" + mac(secrets.github, body)))
-      return "deny";
-    return header(headers, "x-github-event") === "ping" ? "ignore" : "run";
-  }
-  if (path === triggerPaths.kanvil) {
+): Promise<"run" | "ignore" | "deny" | "oversized"> {
+  const github = path === triggerPaths.github;
+  if (!github && path !== triggerPaths.kanvil) return "deny";
+  const signature = header(headers, github ? "x-hub-signature-256" : "kanvil-signature");
+  const prefix = github ? "sha256=" : "v1=";
+  if (!signature.startsWith(prefix) || !/^[a-f0-9]{64}$/u.test(signature.slice(prefix.length)))
+    return "deny";
+  const mac = createHmac("sha256", github ? secrets.github : secrets.kanvil);
+  if (!github) {
     const timestamp = header(headers, "kanvil-timestamp");
     if (!/^\d{1,12}$/u.test(timestamp) || Math.abs(now / 1000 - Number(timestamp)) > 300)
       return "deny";
-    const signed = Buffer.concat([Buffer.from(timestamp + "."), body]);
-    return same(header(headers, "kanvil-signature"), "v1=" + mac(secrets.kanvil, signed))
-      ? "run"
-      : "deny";
+    mac.update(timestamp + ".");
   }
-  return "deny";
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.byteLength;
+    if (size > deliveryLimit) return "oversized";
+    mac.update(chunk);
+  }
+  if (!same(signature, prefix + mac.digest("hex"))) return "deny";
+  return github && header(headers, "x-github-event") === "ping" ? "ignore" : "run";
 }

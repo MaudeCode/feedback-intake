@@ -1,5 +1,6 @@
 import type { Evidence, Outcome } from "../publisher/milestones";
-import { describe, expect, it, vi } from "vitest";
+import * as updates from "../publisher/updates";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { generateKeyPairSync, randomUUID, type ECDH } from "node:crypto";
 import { internal } from "../convex/_generated/api";
@@ -39,6 +40,100 @@ describe("publisher worker", () => {
     generation: generation * 32768,
     prefixes: [""],
   });
+  it("shares one release lookup across followers while counting live channels from other merges", async () => {
+    const feed = await publisherSetup(3);
+    const { evidence, build, run, latest } = feed;
+    const anchor = "note-" + "2".repeat(32);
+    const other = { commit: "e".repeat(40), pr: 9 };
+    evidence.links.push({ ...other, targetId: randomUUID(), anchor });
+    evidence.changes.push({
+      ...other,
+      state: "present",
+      anchors: [anchor],
+      builds: [{ ...build, channel: "store", anchors: [anchor], hostedAnchors: [anchor] }],
+    });
+    const links = evidence.links;
+    let reads = 0;
+    Object.defineProperty(evidence, "links", {
+      get() {
+        reads++;
+        return links;
+      },
+    });
+    await run();
+    expect((await latest()).channels).toMatchObject([{ channel: "testflight", build: "42" }]);
+    expect(await validity(feed)).toEqual(Array(3).fill(Number.MAX_SAFE_INTEGER));
+    expect(reads).toBe(1);
+  });
+
+  it("gives every publisher request its own 30 second deadline", async () => {
+    const { run, send } = await publisherSetup();
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    onTestFinished(() => timeout.mockRestore());
+    const requests: (AbortSignal | null | undefined)[] = [];
+    await run(async (input, init) => {
+      requests.push(init?.signal);
+      return send(input, init);
+    });
+    expect(new Set(requests).size).toBe(requests.length);
+    const deadlines = timeout.mock.results.flatMap((result, i) =>
+      timeout.mock.calls[i][0] === 30_000 ? [result.value] : [],
+    );
+    for (const signal of requests) expect(deadlines).toContain(signal);
+  });
+
+  it("seals padding and receipts concurrently within a bucket", async () => {
+    const { run, sealed } = await publisherSetup(2);
+    const { dummyFeedbackUpdate, sealFeedbackUpdate } = updates;
+    let padding = 0,
+      entries = 0,
+      peakPadding = 0,
+      peakEntries = 0;
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    vi.spyOn(updates, "dummyFeedbackUpdate").mockImplementation(async (id) => {
+      peakPadding = Math.max(peakPadding, ++padding);
+      try {
+        return await dummyFeedbackUpdate(id);
+      } finally {
+        padding--;
+      }
+    });
+    vi.spyOn(updates, "sealFeedbackUpdate").mockImplementation(async (...args) => {
+      peakEntries = Math.max(peakEntries, ++entries);
+      try {
+        return await sealFeedbackUpdate(...args);
+      } finally {
+        entries--;
+      }
+    });
+    await run();
+    expect(await sealed()).toBe(2);
+    expect([peakPadding, peakEntries]).toEqual([64, 2]);
+  });
+
+  it("starts the next bucket's padding during the preceding commit", async () => {
+    const { run, backend, control } = await publisherSetup(0);
+    await backend.run(({ db }) =>
+      db.insert("feedbackFeeds", {
+        appSlug: "xenon",
+        depth: 1,
+        generation: 0,
+        observedAt: 0,
+      }),
+    );
+    const padding = vi.spyOn(updates, "dummyFeedbackUpdate");
+    onTestFinished(() => padding.mockRestore());
+    const counts: number[] = [];
+    control.beforeCommit = async () => {
+      await Promise.resolve();
+      counts.push(padding.mock.calls.length);
+    };
+    await run();
+    expect(counts).toEqual([128, 128]);
+  });
+
   it("reads only outcomes Kanvil lists as changed, and every outcome when the list fails", async () => {
     const { run, outcomes, reads, control, backend, cursors } = await publisherSetup(3);
     const ids = [...outcomes.keys()];
