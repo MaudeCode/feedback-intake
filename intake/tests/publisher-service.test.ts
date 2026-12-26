@@ -1,17 +1,20 @@
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request as post } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { localOrigin } from "../../bridge/tests/httpServer";
 import { createPublisher, loadConfig } from "../publisher/main";
-import { now } from "./intakeFixture";
+import { followRequest } from "./followFixture";
+import { makeReport, now } from "./intakeFixture";
 import { publisherSetup } from "./publisherFixture";
 import { authorize, coalesce } from "../publisher/service";
 
 const secrets = { github: "g".repeat(32), kanvil: "k".repeat(32) };
 const body = Buffer.from('{"ref":"refs/heads/main"}');
+const chunks = [body.subarray(0, 3), body.subarray(3)];
 const hex = (secret: string, data: string | Buffer) =>
   createHmac("sha256", secret).update(data).digest("hex");
 
@@ -22,51 +25,68 @@ const delivery = (timestamp: string) => ({
 });
 
 describe("publisher triggers", () => {
-  it("runs only for a GitHub delivery signed with the hook secret", () => {
+  it("runs only for a GitHub delivery signed with the hook secret", async () => {
     const signed = {
       "x-github-event": "push",
       ...github,
     };
-    expect(authorize("/v1/triggers/github", signed, body, secrets)).toBe("run");
+    expect(await authorize("/v1/triggers/github", signed, chunks, secrets)).toBe("run");
     expect(
-      authorize("/v1/triggers/github", { ...signed, "x-github-event": "ping" }, body, secrets),
+      await authorize(
+        "/v1/triggers/github",
+        { ...signed, "x-github-event": "ping" },
+        chunks,
+        secrets,
+      ),
     ).toBe("ignore");
-    expect(authorize("/v1/triggers/github", signed, Buffer.from("{}"), secrets)).toBe("deny");
-    expect(authorize("/v1/triggers/kanvil", signed, body, secrets)).toBe("deny");
+    expect(await authorize("/v1/triggers/github", signed, [Buffer.from("{}")], secrets)).toBe(
+      "deny",
+    );
+    expect(await authorize("/v1/triggers/kanvil", signed, chunks, secrets)).toBe("deny");
   });
 
-  it("runs a Kanvil delivery only within five minutes of its signed timestamp", () => {
+  it("runs a Kanvil delivery only within five minutes of its signed timestamp", async () => {
     const at = (time: number) => delivery(String(time / 1000));
-    expect(authorize("/v1/triggers/kanvil", at(now - 300_000), body, secrets, now)).toBe("run");
-    expect(authorize("/v1/triggers/kanvil", at(now - 301_000), body, secrets, now)).toBe("deny");
+    expect(await authorize("/v1/triggers/kanvil", at(now - 300_000), chunks, secrets, now)).toBe(
+      "run",
+    );
+    expect(await authorize("/v1/triggers/kanvil", at(now - 301_000), chunks, secrets, now)).toBe(
+      "deny",
+    );
     const moved = { ...at(now), "kanvil-timestamp": String(now / 1000 + 1) };
-    expect(authorize("/v1/triggers/kanvil", moved, body, secrets, now)).toBe("deny");
+    expect(await authorize("/v1/triggers/kanvil", moved, chunks, secrets, now)).toBe("deny");
   });
 
   it.each([String(now / 1000 + 301), "1800000000.0", "0001800000000"])(
     "denies signed Kanvil timestamp %s",
-    (timestamp) => {
-      expect(authorize("/v1/triggers/kanvil", delivery(timestamp), body, secrets, now)).toBe(
-        "deny",
-      );
+    async (timestamp) => {
+      expect(
+        await authorize("/v1/triggers/kanvil", delivery(timestamp), chunks, secrets, now),
+      ).toBe("deny");
     },
   );
 
-  it("denies ambiguous headers and unknown sources", () => {
+  it("denies ambiguous headers and unknown sources", async () => {
     const signed = delivery(String(now / 1000));
     for (const [key, value] of Object.entries(signed)) {
       expect(
-        authorize("/v1/triggers/kanvil", { ...signed, [key]: [value] }, body, secrets, now),
+        await authorize("/v1/triggers/kanvil", { ...signed, [key]: [value] }, chunks, secrets, now),
       ).toBe("deny");
     }
-    expect(authorize("/v1/triggers/other", github, body, secrets, now)).toBe("deny");
+    expect(await authorize("/v1/triggers/other", github, chunks, secrets, now)).toBe("deny");
   });
 
   it.each(["short", "é".repeat(71)])(
     "denies signatures with unequal byte lengths (%s)",
-    (value) => {
+    async (value) => {
       expect(
-        authorize("/v1/triggers/github", { "x-hub-signature-256": value }, body, secrets, now),
+        await authorize(
+          "/v1/triggers/github",
+          { "x-hub-signature-256": value },
+          chunks,
+          secrets,
+          now,
+        ),
       ).toBe("deny");
     },
   );
@@ -104,6 +124,7 @@ async function configFile() {
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "config.json");
   vi.stubEnv("PUBLISHER_CONFIG", file);
+  vi.stubEnv("PORT", undefined);
   return (text: string) => writeFile(file, text);
 }
 
@@ -111,6 +132,15 @@ describe("publisher configuration", () => {
   it("requires PUBLISHER_CONFIG", async () => {
     vi.stubEnv("PUBLISHER_CONFIG", undefined);
     await expect(loadConfig()).rejects.toThrow("Missing input");
+  });
+
+  it.each(["", "0", "-1", "65536", "1.5", "1e3", " 80"])("rejects PORT %j", async (port) => {
+    const write = await configFile();
+    await write(JSON.stringify(service));
+    vi.stubEnv("PORT", port);
+    await expect(loadConfig()).rejects.toThrow("Invalid configuration");
+    vi.stubEnv("PORT", "65535");
+    expect((await loadConfig()).port).toBe(65535);
   });
 
   it("enforces the 16 KiB limit in UTF-8 bytes", async () => {
@@ -126,6 +156,10 @@ describe("publisher configuration", () => {
   it.each([
     { evidence: "http://evidence.example" },
     { evidence: "ftp://127.0.0.1" },
+    { evidence: "https://user@evidence.example" },
+    { evidence: "https://:pass@evidence.example" },
+    { evidence: service.evidence + "?query" },
+    { evidence: service.evidence + "#fragment" },
     { githubSecret: secrets.github.slice(1) },
     { kanvilSecret: secrets.kanvil.slice(1) },
   ])("rejects invalid service settings %j", async (invalid) => {
@@ -134,24 +168,26 @@ describe("publisher configuration", () => {
     await expect(loadConfig()).rejects.toThrow("Invalid configuration");
     const valid = { ...service, evidence: "http://127.0.0.1:8081" };
     await write(JSON.stringify(valid));
-    expect(await loadConfig()).toEqual(valid);
+    expect(await loadConfig()).toEqual({ ...valid, port: 8080 });
   });
 });
 
 async function startPublisher() {
-  const { config, send, evidence } = await publisherSetup(0);
+  const { config, send, evidence, submit } = await publisherSetup(0);
   const write = await configFile();
   await write(JSON.stringify({ ...config, ...service }));
   const { server, reconcile } = createPublisher(await loadConfig());
   const request = fetch;
-  const evidenceRequest = vi.fn(async () => Response.json(evidence));
+  const evidenceRequest = vi.fn(async (_init?: RequestInit) => Response.json(evidence));
   vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) =>
-    String(input) === service.evidence ? evidenceRequest() : send(input, init),
+    String(input) === service.evidence ? evidenceRequest(init) : send(input, init),
   );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const origin = localOrigin(server);
   return {
+    origin,
+    submit,
     request: (path: string, init?: RequestInit) => request(origin + path, init),
     reconcile,
     evidenceRequest,
@@ -190,14 +226,93 @@ describe("publisher HTTP service", () => {
     expect(error).toHaveBeenCalledWith("Feedback reconciliation failed");
   });
 
-  it("refuses a delivery larger than 25 MiB before authentication", async () => {
-    const { request, evidenceRequest } = await startPublisher();
-    const response = await request("/v1/triggers/github", {
+  // Waiting for 100 Continue distinguishes refusal at the headers from reading the upload.
+  function preflight(origin: string, source: string, headers: Record<string, string>) {
+    const req = post(origin + "/v1/triggers/" + source, {
       method: "POST",
-      body: new Uint8Array(25 * 1024 * 1024 + 1),
+      headers: { Expect: "100-continue", ...headers },
     });
-    expect(response.status).toBe(413);
+    onTestFinished(() => {
+      req.destroy();
+    });
+    return new Promise<number>((resolve, reject) => {
+      req.on("error", reject);
+      req.on("continue", () => resolve(100));
+      req.on("response", (res) => {
+        res.resume();
+        resolve(res.statusCode!);
+      });
+      req.flushHeaders();
+    });
+  }
+
+  it.each([
+    ["github?extra", github, 404],
+    ["github", {}, 401],
+    ["github", { "x-hub-signature-256": "é".repeat(71) }, 401],
+    ["kanvil", delivery(String(now / 1000 - 301)), 401],
+    ["github", { ...github, "content-length": String(25 * 1024 * 1024 + 1) }, 413],
+  ] as const)("refuses %s headers %# before accepting a body", async (source, headers, status) => {
+    const { origin, evidenceRequest } = await startPublisher();
+    expect(await preflight(origin, source, headers)).toBe(status);
+    expect(await preflight(origin, "github", github)).toBe(100);
     expect(evidenceRequest).not.toHaveBeenCalled();
+  });
+
+  it("limits concurrent webhook uploads while keeping health available", async () => {
+    const { origin, request } = await startPublisher();
+    for (let i = 0; i < 16; i++) expect(await preflight(origin, "github", github)).toBe(100);
+    expect(await preflight(origin, "github", github)).toBe(503);
+    expect((await request("/healthz")).status).toBe(200);
+  });
+
+  it("closes an oversized chunked delivery at 25 MiB", async () => {
+    const { origin, evidenceRequest } = await startPublisher();
+    const req = post(origin + "/v1/triggers/github", { method: "POST", headers: github });
+    const received = once(req, "response");
+    try {
+      const block = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < 25; i++) req.write(block);
+      req.end("!");
+      const [response] = await received;
+      response.resume();
+      expect(response.statusCode).toBe(413);
+      expect(response.headers.connection).toBe("close");
+      expect(evidenceRequest).not.toHaveBeenCalled();
+    } finally {
+      req.destroy();
+    }
+  });
+
+  it("polls pending acknowledgements every minute after recovering from an error", async () => {
+    const { submit, reconcile, evidenceRequest } = await startPublisher();
+    await submit(makeReport({ follow: followRequest().follow }));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    evidenceRequest.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(reconcile()).rejects.toThrow("Evidence unavailable");
+    // Finish both successful runs before advancing the clock. The next
+    // failure also starts at one minute, regardless of earlier attempts.
+    await reconcile();
+    await reconcile();
+    evidenceRequest.mockImplementation(async () => new Response(null, { status: 503 }));
+    for (const failures of [2, 3]) {
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(error).toHaveBeenCalledTimes(failures - 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(error).toHaveBeenCalledTimes(failures);
+    }
+  });
+
+  it("fetches fresh evidence without credentials", async () => {
+    const { reconcile, evidenceRequest } = await startPublisher();
+    await reconcile();
+    expect(evidenceRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      }),
+    );
   });
 
   it("exposes the last success, last failure and cumulative failures as Prometheus text", async () => {

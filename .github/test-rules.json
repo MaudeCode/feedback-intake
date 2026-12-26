@@ -49,6 +49,14 @@
       "patterns": ["let\\s+(\\w+)\\s*=\\s*try JSONDecoder\\(\\)\\.decode\\(FeedbackAcceptedResponse\\.self,[^\\n]+\\)\\s+[^\\n]*JSONEncoder\\(\\)\\.encode\\(\\1\\)"],
       "message": "test-audit vacuous: check the server's decision on the delivery result"
     },
+    "publisher-poll-clock": {
+      "paths": ["intake/tests/publisher-service.test.ts"],
+      "multiline": true,
+      "patterns": [
+        "await vi\\.advanceTimersByTimeAsync\\(\\s*[\\d_]+\\s*\\);\\s*expect\\(evidenceRequest\\)\\.toHaveBeenCalledTimes\\([^;]+;\\s*await vi\\.advanceTimersByTimeAsync\\("
+      ],
+      "message": "test-audit clock: await a completed reconcile before advancing to the next poll. Evidence fetch counts only prove a run started."
+    },
     "heavy-feed-seeding": {
       "paths": ["intake/tests/"],
       "multiline": true,

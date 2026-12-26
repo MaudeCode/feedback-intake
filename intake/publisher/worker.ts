@@ -7,7 +7,14 @@ import {
   slots,
 } from "./contract.ts";
 import { dummyFeedbackUpdate, sealFeedbackUpdate } from "./updates.ts";
-import { cachedOutcome, reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
+import {
+  indexEvidence,
+  parseHistory,
+  reconcile,
+  uuid,
+  type Evidence,
+  type Outcome,
+} from "./milestones.ts";
 import type { internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
@@ -88,13 +95,12 @@ export async function publish(
     c.publisherToken === c.feedbackToken
   )
     throw new Error("Invalid configuration");
-  const signal = AbortSignal.timeout(120_000);
   const request = (url: string, token: string, body?: unknown) =>
     send(url, {
       redirect: "error",
       credentials: "omit",
       cache: "no-store",
-      signal,
+      signal: AbortSignal.timeout(30_000),
       headers: { authorization: "Bearer " + token, "content-type": "application/json" },
       ...(body !== undefined && { method: "POST", body: JSON.stringify(body) }),
     });
@@ -146,39 +152,53 @@ export async function publish(
   )
     throw new Error("Invalid evidence");
 
+  const indexed = indexEvidence(evidence);
   const { depth } = head;
-  const prefixes = Array.from({ length: 2 ** depth }, (_, i) =>
-    depth ? i.toString(2).padStart(depth, "0") : "",
-  );
-  const buckets = depth ? await pool(prefixes, scan) : [head];
-  const reports = new Map<string, Scan["receipts"][number]["inbox"]>();
-  // The outcome every receipt of a report last reconciled; null when one lacks it or they differ.
-  const cached = new Map<string, Outcome | null>();
-  for (const { receipts } of buckets)
-    for (const { inbox, state } of receipts) {
+  const wakes = new Set<string>();
+  let awaiting = 0;
+  // Keep just the work needed after fetching outcomes. Committed empty buckets
+  // contribute to wakes and awaiting, but need no further processing.
+  const outcomes = new Map<string, Outcome | null>();
+  async function collect(prefix: string) {
+    const bucket = depth ? await scan(prefix) : head;
+    awaiting += bucket.awaiting;
+    if (bucket.alert) wakes.add(prefix);
+    if (bucket.committed && !bucket.receipts.length) return;
+    const receipts = bucket.receipts.map((receipt) => {
+      const { inbox, state } = receipt;
       if (inbox.kanvilProjectId !== inboxId || !uuid.test(inbox.ticketId))
         throw new Error("Unexpected inbox");
-      const id = inbox.ticketId;
-      reports.set(id, inbox);
-      const kept = cachedOutcome(state);
-      const prior = cached.get(id);
+      // Reuse an outcome only when every receipt of this report kept the same one.
+      const history = parseHistory(state);
+      const kept = history?.outcome;
+      const prior = outcomes.get(inbox.ticketId);
       const same = prior === undefined || JSON.stringify(prior) === JSON.stringify(kept);
-      cached.set(id, kept && same ? kept : null);
-    }
+      outcomes.set(inbox.ticketId, kept && same ? kept : null);
+      return { ...receipt, history };
+    });
+    return { prefix, committed: bucket.committed, receipts };
+  }
+  type Bucket = NonNullable<Awaited<ReturnType<typeof collect>>>;
+  const pending: Bucket[] = [];
+  const count = 2 ** depth;
+  const batchSize = 256;
+  for (let start = 0; start < count; start += batchSize) {
+    const prefixes = Array.from({ length: Math.min(count - start, batchSize) }, (_, i) =>
+      depth ? (start + i).toString(2).padStart(depth, "0") : "",
+    );
+    for (const bucket of await pool(prefixes, collect)) if (bucket) pending.push(bucket);
+  }
   // Read only the outcomes Kanvil lists as changed since the saved cursor. Without a cursor
   // or a usable list, read every followed report's outcome, eight at a time.
   const listing = await changes(head.cursor).catch(() => null);
   const full = head.cursor === undefined || !listing;
   if (head.cursor !== undefined && !listing)
     console.warn("Feedback change list unavailable; reading every outcome");
-  const read = [...reports.keys()].filter((id) => {
-    const kept = cached.get(id);
+  const read = [...outcomes.keys()].filter((id) => {
+    const kept = outcomes.get(id);
     const listed = listing?.revisions.get(id);
     return full || !kept || (listed !== undefined && listed !== kept.revision);
   });
-  const outcomes = new Map<string, Outcome | null>(
-    [...reports.keys()].map((id) => [id, cached.get(id)!]),
-  );
   for (const [id, fresh] of await pool(read, async (id) => [id, await outcome(id)] as const))
     outcomes.set(id, fresh);
   async function changes(cursor?: string) {
@@ -231,7 +251,7 @@ export async function publish(
     if (![401, 403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
     return null;
   }
-  function reseal(receipts: Scan["receipts"]) {
+  function reseal(receipts: Bucket["receipts"]) {
     let changes = false,
       renew = false,
       alert = false;
@@ -242,7 +262,7 @@ export async function publish(
         events,
         alert: alerts,
         validUntil,
-      } = reconcile(receipt.state, outcomes.get(inbox.ticketId)!, evidence);
+      } = reconcile(receipt.history, outcomes.get(inbox.ticketId)!, indexed);
       changes ||= state !== receipt.state;
       alert ||= !!alerts;
       renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;
@@ -252,48 +272,56 @@ export async function publish(
   }
   let generation = head.generation;
   let publisher: { keyId: string; key: CryptoKeyPair } | undefined;
-  async function seal(entries: ReturnType<typeof reseal>["entries"]) {
-    publisher ??= { keyId: c.keyId, key: await publisherKey(c.privatePem) };
-    const sealed = [];
-    for (const { events, ...entry } of entries) {
-      const payload = Buffer.from(JSON.stringify({ expiresAt: entry.validUntil, events }));
-      const envelope = await sealFeedbackUpdate(
-        { ...entry, appSlug },
-        publisher,
-        { revision: generation, payload },
-        now,
-      );
-      if (!envelope) throw new Error("Receipt retired");
-      sealed.push({ ...entry, envelope });
+  pending.reverse();
+  async function prepareNext() {
+    while (pending.length) {
+      const { prefix, receipts, committed } = pending.pop()!;
+      const { entries, alert, stale } = reseal(receipts);
+      if (!stale && committed) continue;
+      const revision = ++generation;
+      publisher ??= { keyId: c.keyId, key: await publisherKey(c.privatePem) };
+      const sender = publisher;
+      const [dummies, sealed] = await Promise.all([
+        Promise.all(Array.from({ length: slots }, () => dummyFeedbackUpdate(c.keyId))),
+        Promise.all(
+          entries.map(async ({ events, ...entry }) => {
+            const payload = Buffer.from(JSON.stringify({ expiresAt: entry.validUntil, events }));
+            const envelope = await sealFeedbackUpdate(
+              { ...entry, appSlug },
+              sender,
+              { revision, payload },
+              now,
+            );
+            if (!envelope) throw new Error("Receipt retired");
+            return { ...entry, envelope };
+          }),
+        ),
+      ]);
+      return {
+        generation: revision,
+        observedAt,
+        bucket: prefix,
+        changes: alert,
+        dummies,
+        entries: sealed,
+      };
     }
-    return sealed;
   }
-  // A wake stays pending in intake until a signal for it succeeds.
-  const wakes = new Set(prefixes.filter((_, i) => buckets[i].alert));
 
-  // Reseal only buckets whose receipts changed, plus any not yet committed at this depth.
-  for (const [i, bucket] of buckets.entries()) {
-    const prefix = prefixes[i];
-    const { entries, alert, stale } = reseal(bucket.receipts);
-    if (!stale && bucket.committed) continue;
-    generation++;
-    const dummies = [];
-    for (let n = 0; n < slots; n++) dummies.push(await dummyFeedbackUpdate(c.keyId));
-    await intake("commit", {
-      generation,
-      observedAt,
-      bucket: prefix,
-      changes: alert,
-      dummies,
-      entries: await seal(entries),
-    });
-    if (alert) wakes.add(prefix);
+  // Intake requires consecutive generations. Overlap only the next bucket's
+  // crypto, and drain the current write even when that preparation fails.
+  let current = await prepareNext();
+  while (current) {
+    const [commit, next] = await Promise.allSettled([intake("commit", current), prepareNext()]);
+    if (commit.status === "rejected") throw commit.reason;
+    if (current.changes) wakes.add(current.bucket);
+    if (next.status === "rejected") throw next.reason;
+    current = next.value;
   }
   // Save the cursor only once every commit landed; a failed list clears it for a full read.
   if (listing?.cursor !== head.cursor)
     await intake("cursor", { generation, cursor: listing?.cursor });
   if (wakes.size) await wake(generation, [...wakes]);
-  const awaiting = buckets.reduce((sum, b) => sum + b.awaiting, 0);
   return { awaiting };
 }
 

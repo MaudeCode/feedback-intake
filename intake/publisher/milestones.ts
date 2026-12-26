@@ -75,14 +75,45 @@ const sha = /^[a-f0-9]{40}$/u;
 const note = /^note-[a-f0-9]{32}$/u;
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
-function releases(e: Evidence, id: string, now: number): Channel[] | null {
-  const links = e.links.filter((l) => l.targetId === id);
-  if (links.length !== 1) return null;
-  const { pr, commit, fragment, anchor } = links[0];
+// Resolve each target once, including ambiguous links (null). An absent link
+// is different: only an unlinked target can resolve without an app change.
+export function indexEvidence(e: Evidence) {
+  const changesByCommit = Map.groupBy(e.changes, (change) => change.commit);
+  const changesByPr = Map.groupBy(e.changes, (change) => change.pr);
+  const liveChannels = new Set<Build["channel"]>();
+  for (const change of e.changes)
+    for (const build of change.builds) if (build.available) liveChannels.add(build.channel);
+
+  const linksByTargetId = new Map<string, Channel[] | null>();
+  for (const [id, links] of Map.groupBy(e.links, (link) => link.targetId)) {
+    const link = links[0];
+    const merge = changesByCommit.get(link.commit) ?? [];
+    // The two lookups must identify exactly the same merge, including every fragment.
+    const matches =
+      links.length === 1 &&
+      merge.length === changesByPr.get(link.pr)?.length &&
+      merge.every((change) => change.pr === link.pr);
+    linksByTargetId.set(id, matches ? releases(e, link, merge) : null);
+  }
+  return {
+    observedAt: e.observedAt,
+    linksByTargetId,
+    finishedSet: new Set(e.finished),
+    liveChannels,
+  };
+}
+
+type IndexedEvidence = ReturnType<typeof indexEvidence>;
+
+function releases(
+  e: Evidence,
+  link: Evidence["links"][number],
+  merge: Evidence["changes"],
+): Channel[] | null {
+  const { pr, commit, fragment, anchor } = link;
   if (!Number.isSafeInteger(pr) || pr <= 0 || !sha.test(commit) || !sha.test(e.main)) return null;
   // One merge has a record per changelog fragment; the link's fragment, or without one its note,
   // names the target's own.
-  const merge = e.changes.filter((c) => c.commit === commit || c.pr === pr);
   const own = merge.filter((c) =>
     fragment === undefined
       ? anchor !== null && c.anchors.includes(anchor)
@@ -90,7 +121,6 @@ function releases(e: Evidence, id: string, now: number): Channel[] | null {
   );
   const change = own[0];
   if (
-    merge.some((c) => c.pr !== pr || c.commit !== commit) ||
     own.length !== 1 ||
     // Only a skipped note leaves a link without an anchor.
     (anchor === null
@@ -111,7 +141,7 @@ function releases(e: Evidence, id: string, now: number): Channel[] | null {
       !/^\d{1,12}(?:\.\d{1,8}){0,2}$/u.test(b.number) ||
       !sha.test(b.sha) ||
       !b.publishedAt ||
-      !(Date.parse(b.publishedAt) <= now)
+      !(Date.parse(b.publishedAt) <= e.observedAt)
     )
       continue;
     const release: Channel = { channel, version: b.version, build: b.number };
@@ -129,7 +159,7 @@ function releases(e: Evidence, id: string, now: number): Channel[] | null {
   return channels;
 }
 
-function milestone(outcome: Outcome | null, e: Evidence): Event {
+function milestone(outcome: Outcome | null, e: IndexedEvidence): Event {
   const simple = (stage: Stage): Event => ({ stage, channels: [] });
   const accepted = simple("accepted");
   if (!outcome) return accepted;
@@ -150,27 +180,35 @@ function milestone(outcome: Outcome | null, e: Evidence): Event {
   if (progress === "in_progress") return simple("inProgress");
   if (progress !== "open" && progress !== "done") return accepted;
   if (progress === "done") {
-    const channels = releases(e, targetId, e.observedAt);
+    const channels = e.linksByTargetId.get(targetId);
     if (channels) return { stage: channels.length ? "available" : "fixReady", channels };
     // A link means an app change, so its target waits for a release instead.
-    if (e.finished?.includes(targetId) && !e.links.some((l) => l.targetId === targetId))
-      return simple("resolved");
+    if (channels === undefined && e.finishedSet.has(targetId)) return simple("resolved");
   }
   return simple(disposition === "promoted" ? "ticketCreated" : "confirmedExisting");
 }
 
 /** Whether a milestone settles its report for everyone, on whichever channel they installed from. */
-function settled({ stage, channels }: Event, e: Evidence): boolean {
+function settled({ stage, channels }: Event, e: IndexedEvidence): boolean {
   if (stage !== "available") return stage === "closedWithoutFix" || stage === "resolved";
-  const fixed = new Set(channels.map((c) => c.channel));
-  // A channel is live once any change has an available build on it.
-  return e.changes.every((c) => c.builds.every((b) => !b.available || fixed.has(b.channel)));
+  for (const live of e.liveChannels) if (!channels.some((c) => c.channel === live)) return false;
+  return true;
 }
 
-export function reconcile(previous: string | undefined, outcome: Outcome | null, e: Evidence) {
-  const history: History = previous
-    ? JSON.parse(previous)
-    : { revision: 0, events: [milestone(null, e)] };
+export function parseHistory(state?: string): History | undefined {
+  return state ? JSON.parse(state) : undefined;
+}
+
+export function reconcile(
+  previous: string | History | undefined,
+  outcome: Outcome | null,
+  evidence: Evidence | IndexedEvidence,
+) {
+  const e = "linksByTargetId" in evidence ? evidence : indexEvidence(evidence);
+  const history: History = (typeof previous === "string" ? parseHistory(previous) : previous) ?? {
+    revision: 0,
+    events: [milestone(null, e)],
+  };
   if (outcome) {
     if (
       !Number.isSafeInteger(outcome.revision) ||
@@ -202,7 +240,3 @@ export function reconcile(previous: string | undefined, outcome: Outcome | null,
   const validUntil = history.closedAt === undefined ? neverExpires : history.closedAt + retention;
   return { state, events: history.events, alert, validUntil };
 }
-
-/** The outcome a receipt's state was last reconciled with, if it kept one. */
-export const cachedOutcome = (state?: string): Outcome | undefined =>
-  state ? (JSON.parse(state) as History).outcome : undefined;
