@@ -168,6 +168,27 @@ describe("publisher worker", () => {
     expect(await cursor()).toBe("c0");
   });
 
+  it.each(["feedback-outcomes", "feedback-outcome"])(
+    "preserves receipts and the cursor on a 401 from %s",
+    async (route) => {
+      const { run, send, backend, outcomes, signals } = await publisherSetup();
+      const scan = () => backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+      await run();
+      const before = await scan();
+      expect(before.cursor).toBe("c0");
+      const [outcome] = outcomes.values();
+      outcome.revision++;
+      outcome.progress = "in_progress";
+      const denied: typeof fetch = (input, init) =>
+        new URL(String(input)).pathname.endsWith("/" + route)
+          ? Promise.resolve(new Response(null, { status: 401 }))
+          : send(input, init);
+      await expect(run(denied)).rejects.toThrow("Lifecycle unavailable");
+      expect(await scan()).toEqual(before);
+      expect(signals).toEqual([wakeAll(1)]);
+    },
+  );
+
   it("counts follows still waiting for the bridge's inbox acknowledgement", async () => {
     const { run, submit } = await publisherSetup();
     expect(await run()).toEqual({ awaiting: 0 });
@@ -186,7 +207,7 @@ describe("publisher worker", () => {
     expect(snapshot).toEqual(await page());
     // Each run commits the depth-0 bucket: two sealed entries and 62 dummies.
     expect(snapshot.envelopes).toHaveLength(64);
-    expect(signals).toEqual([1, 2, 3].map(wakeAll));
+    expect(signals).toEqual([1, 3].map(wakeAll));
     for (const envelope of snapshot.envelopes) {
       expect(Object.keys(envelope).sort()).toEqual(["ciphertext", "enc", "keyId", "version"]);
       expect(envelope.ciphertext).toHaveLength(4096);
@@ -201,8 +222,7 @@ describe("publisher worker", () => {
       expect(opened[0].revision).toBe(3);
       expect(opened[0].payload.events).toMatchObject([
         { stage: "accepted" },
-        { channels: [{ build: "42" }] },
-        { channels: [{ build: "43" }] },
+        { stage: "available", channels: [{ channel: "testflight", build: "43" }] },
         {
           stage: "available",
           channels: [
@@ -261,6 +281,27 @@ describe("publisher worker", () => {
     });
     return { ...setup, buckets };
   }
+
+  it.each(["depth", "generation"])(
+    "leaves pending wakes intact when %s changes during a bucket scan",
+    async (field) => {
+      const { run, send, signals } = await pendingWake(1, 1);
+      const writes: string[] = [];
+      const drift: typeof fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (init?.method === "POST" && !path.endsWith("/scan")) writes.push(path);
+        const response = await send(input, init);
+        if (!path.endsWith("/scan") || JSON.parse(String(init?.body)).bucket !== "1")
+          return response;
+        const scan = await response.json();
+        return Response.json({ ...scan, [field]: scan[field] + 1, committed: false });
+      };
+      await expect(run(drift)).rejects.toThrow("Feed changed during scan");
+      expect(writes).toEqual([]);
+      await run();
+      expect(signals).toEqual([{ app: "app.example", generation: 2 * 32768, prefixes: ["0"] }]);
+    },
+  );
 
   it("posts the signed v2 signal from the shared relay vector", async () => {
     const { run, send, config } = await pendingWake(1, 2);
@@ -627,7 +668,7 @@ describe("publisher worker", () => {
     await run();
     await run();
     expect(await latest()).toEqual(available);
-    expect(signals).toEqual([1, 2].map(wakeAll));
+    expect(signals).toEqual([wakeAll(1)]);
 
     const proven = structuredClone(evidence);
     const refusals: [string, (skipped: Evidence["changes"][number]) => unknown][] = [

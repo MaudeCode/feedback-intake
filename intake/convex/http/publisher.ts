@@ -25,7 +25,9 @@ export const publish = noStoreAction(async (ctx, request) => {
   }
   if (!(await verifySha256Token(bearer(request), process.env[publisherEnv]))) return json(401, {});
   if (!["scan", "commit", "signalled", "cursor"].includes(operation)) return json(404, {});
-  const parsed = await readBoundedJson(request, 960 * 1024, { allowEmpty: true });
+  // A full commit carries up to 256 sealed receipts and 64 padding envelopes.
+  const limit = operation === "commit" ? 2.5 * 1024 * 1024 : 960 * 1024;
+  const parsed = await readBoundedJson(request, limit, { allowEmpty: true });
   if (!parsed.ok) return json(parsed.reason === "too_large" ? 413 : 400, {});
   const body = asObject(parsed.value);
   if (!body) return json(400, {});

@@ -221,12 +221,18 @@ export function reconcile(
   } else delete history.outcome;
   const current = milestone(outcome, e);
   const last = history.events.at(-1);
-  const reached = JSON.stringify(last) !== JSON.stringify(current);
+  // Refresh the existing release unless a follower can install it on a new channel.
+  const refresh =
+    last?.stage === "available" &&
+    current.stage === "available" &&
+    current.channels.every((c) => last.channels.some((prior) => prior.channel === c.channel));
+  const reached = !refresh && JSON.stringify(last) !== JSON.stringify(current);
   // A new build of the same fix keeps the time. A history from before `closedAt` starts now.
   if (!settled(current, e)) delete history.closedAt;
   else if (history.closedAt === undefined || last?.stage !== current.stage)
     history.closedAt = e.observedAt;
-  if (reached) history.events.push(current);
+  if (refresh) history.events[history.events.length - 1] = current;
+  else if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
   let state = JSON.stringify(history);

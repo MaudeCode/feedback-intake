@@ -184,12 +184,16 @@ outcome; every other receipt reconciles against the outcome its state kept.
 A scan returns the cursor as `cursor`; after every commit of the run lands,
 POST `cursor` with the final `generation` saves it, and intake drops it if a
 commit came in between. A run without a cursor reads every followed outcome,
-then saves the cursor its list returned. A 410 (a cursor from another route),
-any other failed list, or more than 200 pages reads every followed outcome
-for that run and clears the cursor, so the next run starts over.
+then saves the cursor its list returned. A 401 from either Kanvil route stops
+the run and preserves receipt history and the cursor. A 403 or 404 for one
+report still means its outcome is unavailable. Other list failures, including
+a 410 (a cursor from another route) or more than 200 pages, trigger a full
+read and clear the cursor so the next run starts over.
 
-In each `publish()` call, all Intake, Kanvil and Relay requests share one
-`AbortSignal` with a 120-second deadline. A commit checks its bucket's complete
+Each Intake, Kanvil and Relay request in `publish()` has its own 30-second
+deadline. If any bucket's depth or generation
+differs from the initial scan, the run stops before publishing or signalling.
+Commit requests can carry up to 2.5 MiB. A commit checks its bucket's complete
 active, acknowledged set, receipt identities and generation in one transaction.
 
 An alerted bucket stays pending in intake until a signal for it succeeds, so a
@@ -203,7 +207,9 @@ still pending when the depth grows goes with its bucket; those devices see
 the change on their next foreground refresh. A repeated generation after a
 lost response is safe. Only a newly reached
 `ticketCreated`, `confirmedExisting`, `inProgress`, `closedWithoutFix`,
-`resolved` or `available` milestone wakes devices. `closedWithoutFix` always carries its
+`resolved` or `available` milestone wakes devices. For an already available fix,
+only a newly added channel triggers another event and wake. A rebuild or
+note correction updates the last event in place. `closedWithoutFix` always carries its
 reason; a target cancelled after promotion closes with `no_action`. `fixReady`
 stays in the feed without a wake, so fix alerts wait until an update is
 available. Other changes reach devices on their next refresh.
