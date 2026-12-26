@@ -3,6 +3,12 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
+import {
+  maximumTestFlightCrashLogBytes,
+  redactCrashLog,
+  sanitizeComment,
+} from "../convex/lib/testflight";
 import schema from "../convex/schema";
 
 const modules = import.meta.glob("../convex/**/*.ts");
@@ -136,7 +142,10 @@ function createFakeAppleApi(submissions: FakeAppleSubmission[]) {
     submissions.map((item) => [`${item.type}:${item.id}`, item]),
   );
   const calls: Array<{ method: string; url: string }> = [];
-  const deleteFailures = new Map<string, Array<"error" | "still_present" | "confirm_error">>();
+  const deleteFailures = new Map<
+    string,
+    Array<"error" | "still_present" | "confirm_error" | "deleted_timeout">
+  >();
   const screenshotFailures = new Map<string, number>();
 
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -245,6 +254,10 @@ function createFakeAppleApi(submissions: FakeAppleSubmission[]) {
       const item = byKey.get(`${subMatch.type}:${subMatch.id}`);
       if (method === "DELETE") {
         const queuedFailure = deleteFailures.get(subMatch.id)?.shift();
+        if (queuedFailure === "deleted_timeout" && item) {
+          item.deleted = true;
+          return new Response("gateway timeout after delete", { status: 504 });
+        }
         if (queuedFailure === "error") {
           return new Response("transient apple error", { status: 503 });
         }
@@ -329,203 +342,209 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("TestFlight webhook routing, verification, and cleanup", () => {
-  it("routes signed screenshot and crash webhooks per app, ignores signed pings, and rejects invalid or cross-app deliveries", async () => {
-    const screenshotSignedUrl =
-      "https://apple-cdn.example/signed/xenon-shot.png?token=secret-signed-asset-token";
-    const apple = createFakeAppleApi([
-      {
-        type: "screenshot",
-        id: "shot-xenon-1",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-1",
-        appVersion: "2.4.0",
-        buildVersion: "108",
-        comment: "Tab bar clips on split screen",
-        email: "tester-xenon@example.test",
-        deviceModel: "iPhone17,1",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T11:55:00Z",
-        screenshotUrl: screenshotSignedUrl,
-      },
-      {
-        type: "crash",
-        id: "crash-leonida-1",
-        appStoreConnectAppId: leonidaAscAppId,
-        bundleId: leonidaBundleId,
-        buildId: "build-leonida-1",
-        appVersion: "1.1.0",
-        buildVersion: "22",
-        comment: "Crashed opening map",
-        email: "tester-leonida@example.test",
-        deviceModel: "iPhone16,2",
-        osVersion: "18.3",
-        createdDate: "2026-12-16T11:58:00Z",
-        crashLogText: [
-          '{"incident_id":"11111111-AAAA-BBBB-CCCC-222222222222","deviceIdentifierForVendor":"33333333-DDDD-EEEE-FFFF-444444444444","crashReporterKey":"5555555566666666777777778888888899999999","betaIdentifier":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","anonymousUUID":"99999999-8888-7777-6666-555555555555","udid":"deadbeef123456"}',
-          "Incident Identifier: 11111111-AAAA-BBBB-CCCC-222222222222",
-          "Beta Identifier:     FEDCBA98-7654-3210-FEDC-BA9876543210",
-          "CrashReporter Key:   0123456789abcdef0123456789abcdef01234567",
-          "Anonymous UUID:      12345678-90AB-CDEF-1234-567890ABCDEF",
-          "Exception Type: EXC_BAD_ACCESS",
-          "Contact: tester-leonida@example.test",
-          "Path: /Users/privateuser/Library/Application Support/app",
-          "Auth: Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturevalue",
-          "Asset: https://apple-cdn.example/asset?signature=topsecret123",
-        ].join("\n"),
-      },
-    ]);
-    vi.stubGlobal("fetch", apple.fetchMock);
+const screenshotSignedUrl =
+  "https://apple-cdn.example/signed/xenon-shot.png?token=secret-signed-asset-token";
+const shot: FakeAppleSubmission = {
+  type: "screenshot",
+  id: "shot-xenon-1",
+  appStoreConnectAppId: xenonAscAppId,
+  bundleId: xenonBundleId,
+  buildId: "build-xenon-1",
+  appVersion: "2.4.0",
+  buildVersion: "108",
+  comment: "Tab bar clips on split screen",
+  email: "tester-xenon@example.test",
+  deviceModel: "iPhone17,1",
+  osVersion: "18.4",
+  createdDate: "2026-12-16T11:55:00Z",
+  screenshotUrl: screenshotSignedUrl,
+};
+const leonida: FakeAppleSubmission = {
+  type: "crash",
+  id: "crash-leonida-1",
+  appStoreConnectAppId: leonidaAscAppId,
+  bundleId: leonidaBundleId,
+  buildId: "build-leonida-1",
+  appVersion: "1.1.0",
+  buildVersion: "22",
+  comment: "Crashed opening map",
+  email: "tester-leonida@example.test",
+  deviceModel: "iPhone16,2",
+  osVersion: "18.3",
+  createdDate: "2026-12-16T11:58:00Z",
+  crashLogText: [
+    '{"incident_id":"11111111-AAAA-BBBB-CCCC-222222222222","deviceIdentifierForVendor":"33333333-DDDD-EEEE-FFFF-444444444444","crashReporterKey":"5555555566666666777777778888888899999999","betaIdentifier":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","anonymousUUID":"99999999-8888-7777-6666-555555555555","udid":"deadbeef123456"}',
+    "Incident Identifier: 11111111-AAAA-BBBB-CCCC-222222222222",
+    "Beta Identifier:     FEDCBA98-7654-3210-FEDC-BA9876543210",
+    "CrashReporter Key:   0123456789abcdef0123456789abcdef01234567",
+    "Anonymous UUID:      12345678-90AB-CDEF-1234-567890ABCDEF",
+    "Exception Type: EXC_BAD_ACCESS",
+    "Contact: tester-leonida@example.test",
+    "Path: /Users/privateuser/Library/Application Support/app",
+    "Auth: Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturevalue",
+    "Asset: https://apple-cdn.example/asset?signature=topsecret123",
+  ].join("\n"),
+};
+const crash: FakeAppleSubmission = {
+  ...shot,
+  type: "crash",
+  id: "crash-missing-log",
+  crashLogText: null,
+};
+const day = 86_400_000;
+const operator = { authorization: "Bearer " + operatorToken };
 
-    const backend = convexTest(schema, modules);
-
-    // Signed test ping succeeds with zero intake side effects.
-    const pingBody = webhookEvent("webhookPingCreated");
-    const pingRes = await backend.fetch("/v1/apps/xenon/testflight", {
+function setup(...submissions: FakeAppleSubmission[]) {
+  const backend = convexTest(schema, modules);
+  const apple = createFakeAppleApi(submissions.map((item) => ({ ...item })));
+  vi.stubGlobal("fetch", apple.fetchMock);
+  const post = (
+    body: string,
+    app = "xenon",
+    secret = app === "xenon" ? xenonWebhookSecret : leonidaWebhookSecret,
+  ) =>
+    backend.fetch("/v1/apps/" + app + "/testflight", {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-apple-signature": signAppleWebhook(pingBody, xenonWebhookSecret),
+        "x-apple-signature": signAppleWebhook(body, secret),
       },
-      body: pingBody,
+      body,
     });
-    expect(pingRes.status).toBe(200);
-    expect(
-      await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
-    ).toEqual([]);
-
-    // Invalid signature, malformed JSON, unsupported event, and disabled app are refused.
-    const validShotBody = webhookEvent("betaFeedbackScreenshotSubmissionCreated", "shot-xenon-1");
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(validShotBody, leonidaWebhookSecret),
-          },
-          body: validShotBody,
-        })
-      ).status,
-    ).toBe(401);
-
-    const malformed = "{not-json";
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(malformed, xenonWebhookSecret),
-          },
-          body: malformed,
-        })
-      ).status,
-    ).toBe(400);
-
-    const unsupported = webhookEvent("appStoreVersionAppVersionStateUpdated");
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(unsupported, xenonWebhookSecret),
-          },
-          body: unsupported,
-        })
-      ).status,
-    ).toBe(400);
-
-    // Cross-app event: signed for Xenon webhook, but points to Leonida's submission ID.
-    const crossAppBody = webhookEvent("betaFeedbackCrashSubmissionCreated", "crash-leonida-1");
-    const crossAppRes = await backend.fetch("/v1/apps/xenon/testflight", {
+  const submit = async (item: FakeAppleSubmission, app = "xenon") => {
+    const event =
+      item.type === "screenshot"
+        ? "betaFeedbackScreenshotSubmissionCreated"
+        : "betaFeedbackCrashSubmissionCreated";
+    expect((await post(webhookEvent(event, item.id), app)).status).toBe(202);
+  };
+  const step = async () => {
+    vi.runOnlyPendingTimers();
+    await backend.finishInProgressScheduledFunctions();
+  };
+  const drain = () => backend.finishAllScheduledFunctions(vi.runAllTimers);
+  const state = () => backend.run(({ db }) => db.query("testflightSubmissions").unique());
+  const signal = () =>
+    backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" });
+  const read = async (path: string) => {
+    const response = await backend.fetch(path, { headers: operator });
+    expect(response.status).toBe(200);
+    return response;
+  };
+  const queue = async () => (await read("/v1/feedback/queue-status?appId=xenon")).json();
+  const status = async () => (await read("/v1/testflight/status?appId=xenon")).json();
+  const pending = async (
+    app = "xenon",
+  ): Promise<FunctionReturnType<typeof internal.feedback.listPending>> => {
+    const response = await read("/v1/feedback/pending?limit=50&appId=" + app);
+    return (await response.json()).reports;
+  };
+  const ack = (reportId: string, verification?: object) =>
+    backend.fetch("/v1/feedback/" + reportId + "/ack", {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-apple-signature": signAppleWebhook(crossAppBody, xenonWebhookSecret),
-      },
-      body: crossAppBody,
+      headers: { ...operator, "content-type": "application/json" },
+      body: JSON.stringify({ ticketKey: "XENIN-99", verification }),
     });
-    expect(crossAppRes.status).toBe(202);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(
-      await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
-    ).toEqual([]);
-    expect(apple.byKey.get("crash:crash-leonida-1")?.deleted).not.toBe(true);
-
-    // Authorized deliveries for both apps (plus duplicate with different event ID).
-    const xenonRes = await backend.fetch("/v1/apps/xenon/testflight", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-apple-signature": signAppleWebhook(validShotBody, xenonWebhookSecret),
-      },
-      body: validShotBody,
+  const verify = async (item: FakeAppleSubmission) => {
+    const report = (await pending()).find((r) => r.payload.testflight?.submissionId === item.id)!;
+    const response = await ack(report.reportId, {
+      ticketId: "ticket-99",
+      kanvilProjectId: "xenon-inbox",
+      verifiedAt: now,
+      attachments:
+        item.type === "screenshot"
+          ? [
+              {
+                name: "attachment-0.png",
+                contentType: "image/png",
+                bytes: 123,
+                sha256: createHash("sha256").update("sanitized-png").digest("hex"),
+              },
+            ]
+          : [],
+      crashLogStatus: item.type === "screenshot" ? "not_applicable" : "absent",
     });
-    expect(xenonRes.status).toBe(202);
+    expect(response.status).toBe(200);
+  };
+  return {
+    backend,
+    apple,
+    post,
+    submit,
+    step,
+    drain,
+    state,
+    signal,
+    read,
+    queue,
+    status,
+    pending,
+    ack,
+    verify,
+  };
+}
 
-    const dupShotBody = webhookEvent(
-      "betaFeedbackScreenshotSubmissionCreated",
-      "shot-xenon-1",
-      randomUUID(),
+describe("TestFlight webhooks", () => {
+  it("accepts a signed ping without enqueuing intake", async () => {
+    const { post, state, signal } = setup();
+    expect((await post(webhookEvent("webhookPingCreated"))).status).toBe(200);
+    expect(await state()).toBeNull();
+    expect(await signal()).toEqual([]);
+  });
+
+  it.each([
+    [
+      "wrong app secret",
+      webhookEvent("betaFeedbackScreenshotSubmissionCreated", shot.id),
+      leonidaWebhookSecret,
+      401,
+    ],
+    ["malformed JSON", "{not-json", xenonWebhookSecret, 400],
+    [
+      "unsupported event",
+      webhookEvent("appStoreVersionAppVersionStateUpdated"),
+      xenonWebhookSecret,
+      400,
+    ],
+  ] as const)("refuses %s before enqueue", async (_, body, secret, expected) => {
+    const { post, state } = setup();
+    expect((await post(body, "xenon", secret)).status).toBe(expected);
+    expect(await state()).toBeNull();
+  });
+
+  it.each([
+    ["TESTFLIGHT_INTAKE_DISABLED", "1", 503],
+    ["INTAKE_APPS_JSON", appsConfig({ xenonEnabled: false }), 404],
+  ] as const)("honors %s before enqueue", async (name, value, expected) => {
+    const { post, state } = setup();
+    vi.stubEnv(name, value);
+    expect((await post(webhookEvent("betaFeedbackCrashSubmissionCreated", crash.id))).status).toBe(
+      expected,
     );
-    const dupRes = await backend.fetch("/v1/apps/xenon/testflight", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-apple-signature": signAppleWebhook(dupShotBody, xenonWebhookSecret),
-      },
-      body: dupShotBody,
-    });
-    expect(dupRes.status).toBe(202);
+    expect(await state()).toBeNull();
+  });
 
-    const leonidaBody = webhookEvent("betaFeedbackCrashSubmissionCreated", "crash-leonida-1");
-    const leonidaRes = await backend.fetch("/v1/apps/leonida/testflight", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-apple-signature": signAppleWebhook(leonidaBody, leonidaWebhookSecret),
-      },
-      body: leonidaBody,
-    });
-    expect(leonidaRes.status).toBe(202);
+  it("rejects a signed submission owned by a different app without deleting it", async () => {
+    const { submit, drain, signal, state, apple } = setup(leonida);
+    await submit(leonida, "xenon");
+    await drain();
+    expect(await state()).toMatchObject({ status: "rejected", rejectionReason: "app_mismatch" });
+    expect(await signal()).toEqual([]);
+    expect(apple.byKey.get("crash:crash-leonida-1")?.deleted).not.toBe(true);
+  });
 
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    // Verify Xenon queue has exactly 1 report, redacted & stripped of PII/URLs/installId.
-    const xenonPendingRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    expect(xenonPendingRes.status).toBe(200);
-    const xenonText = await xenonPendingRes.text();
+  it("queues one sanitized screenshot for repeated event deliveries", async () => {
+    const { submit, drain, read } = setup(shot, leonida);
+    await submit(shot);
+    await submit(shot);
+    await submit(leonida, "leonida");
+    await drain();
+    const xenonText = await (await read("/v1/feedback/pending?limit=50&appId=xenon")).text();
     expect(xenonText).not.toContain("tester-xenon@example.test");
     expect(xenonText).not.toContain("tester-secret-id-99");
     expect(xenonText).not.toContain("secret-signed-asset-token");
     expect(xenonText).not.toContain(ascPrivateKeyPem);
-    const xenonPending = JSON.parse(xenonText) as {
-      reports: Array<{
-        reportId: string;
-        tier: string;
-        payload: {
-          installId?: string;
-          client: { appVersion?: string; osVersion?: string; deviceModel?: string };
-          testflight?: {
-            submissionType: string;
-            submissionId: string;
-            buildVersion?: string;
-          };
-        };
-        attachments: Array<{
-          index: number;
-          status: string;
-          contentType: string;
-          bytes: number;
-          sha256: string;
-        }>;
-      }>;
-    };
+    const xenonPending = JSON.parse(xenonText);
     expect(xenonPending.reports).toHaveLength(1);
     const xenonReport = xenonPending.reports[0]!;
     expect(xenonReport.tier).toBe("unverified");
@@ -542,33 +561,20 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     });
     expect(xenonReport.attachments).toHaveLength(1);
     expect(xenonReport.attachments[0]?.status).toBe("stored");
+  });
 
-    // Verify Leonida crash report has redacted crash log without PII/UDID/secrets.
-    const leonidaPendingRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=leonida", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    expect(leonidaPendingRes.status).toBe(200);
-    const leonidaPending = (await leonidaPendingRes.json()) as {
-      reports: Array<{
-        reportId: string;
-        hasCrashLog?: boolean;
-        crashLogBytes?: number;
-        crashLogSha256?: string;
-        payload: {
-          testflight?: { submissionType: string; submissionId: string; crashLogStatus?: string };
-        };
-      }>;
-    };
-    expect(leonidaPending.reports).toHaveLength(1);
-    const leonidaReport = leonidaPending.reports[0]!;
+  it("exports the crash log with diagnostic detail but no tester identifiers or secrets", async () => {
+    const { submit, drain, pending, read } = setup(leonida);
+    await submit(leonida, "leonida");
+    await drain();
+    const reports = await pending("leonida");
+    expect(reports).toHaveLength(1);
+    const [leonidaReport] = reports;
     expect(leonidaReport.hasCrashLog).toBe(true);
     expect(leonidaReport.payload.testflight?.crashLogStatus).toBe("attached");
-
-    const crashLogRes = await backend.fetch(`/v1/feedback/${leonidaReport.reportId}/crash-log`, {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    expect(crashLogRes.status).toBe(200);
-    const crashLogText = await crashLogRes.text();
+    const crashLogText = await (
+      await read("/v1/feedback/" + leonidaReport.reportId + "/crash-log")
+    ).text();
     expect(crashLogText).toContain("EXC_BAD_ACCESS");
     expect(crashLogText).not.toContain("tester-leonida@example.test");
     expect(crashLogText).not.toContain("11111111-AAAA-BBBB-CCCC-222222222222");
@@ -583,42 +589,165 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     expect(crashLogText).not.toContain("privateuser");
     expect(crashLogText).not.toContain("signaturevalue");
     expect(crashLogText).not.toContain("topsecret123");
+  });
 
-    // Ticket key alone cannot authorize /ack or Apple deletion for TestFlight reports.
-    const unverifiedAck = await backend.fetch(`/v1/feedback/${xenonReport.reportId}/ack`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ ticketKey: "XENIN-1" }),
+  it("does not duplicate concurrent deliveries or sweep an active fetch", async () => {
+    const { submit, apple, backend, pending, drain } = setup(shot);
+    const baseFetch = apple.fetchMock.getMockImplementation()!;
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    apple.fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).includes("/v1/builds/" + shot.buildId)) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return baseFetch(input, init);
     });
-    expect(unverifiedAck.status).toBe(400);
+    await Promise.all([submit(shot), submit(shot)]);
+    vi.runOnlyPendingTimers();
+    await entered.promise;
+    try {
+      expect((await backend.mutation(internal.testflight.sweepPending, {})).scheduledFetches).toBe(
+        0,
+      );
+    } finally {
+      gate.resolve();
+      await drain();
+    }
+    expect(await pending()).toHaveLength(1);
+  });
+});
+
+describe("TestFlight retrieval", () => {
+  it("marks a missing crash log absent only after Apple confirms it", async () => {
+    const { submit, drain, pending } = setup(crash);
+    await submit(crash);
+    await drain();
+    const reports = await pending();
+    expect(reports).toHaveLength(1);
+    expect(reports[0].hasCrashLog).toBeUndefined();
+    expect(reports[0].payload.testflight?.crashLogStatus).toBe("absent");
+  });
+
+  it.each([500, 503])("retries a crash log HTTP %i instead of reporting absence", async (code) => {
+    const { submit, step, state, pending, apple, drain } = setup({
+      ...crash,
+      crashLogStatus: code,
+      crashLogText: "EXC_BAD_ACCESS",
+    });
+    await submit(crash);
+    await step();
+    expect(await state()).toMatchObject({
+      status: "fetch_failed",
+      lastError: "apple_crashlog_http_" + code,
+      nextAttemptAt: now + 60_000,
+    });
+    expect(await pending()).toEqual([]);
+    apple.byKey.get("crash:" + crash.id)!.crashLogStatus = 200;
+    await drain();
+    expect(await pending()).toMatchObject([
+      { hasCrashLog: true, payload: { testflight: { crashLogStatus: "attached" } } },
+    ]);
+  });
+
+  it("retries a missing Apple submission twice and rejects the third 404", async () => {
+    const { submit, step, state, pending, apple, drain } = setup();
+    await submit(shot);
+    await step();
+    expect(await state()).toMatchObject({
+      status: "fetch_failed",
+      attempts: 1,
+      lastError: "apple_http_404",
+      nextAttemptAt: now + 60_000,
+    });
+    await step();
+    expect(await state()).toMatchObject({
+      status: "fetch_failed",
+      attempts: 2,
+      lastError: "apple_http_404",
+      nextAttemptAt: now + 180_000,
+    });
+    await step();
+    expect(await state()).toMatchObject({
+      status: "rejected",
+      rejectionReason: "submission_not_found",
+      attempts: 3,
+    });
+    expect((await state())?.nextAttemptAt).toBeUndefined();
+    await drain();
+    expect(apple.calls).toHaveLength(3);
+    expect(await pending()).toEqual([]);
+  });
+
+  it("records missing Apple credentials before requesting a submission", async () => {
+    const { submit, step, state, apple, pending } = setup(shot);
+    vi.stubEnv("APP_STORE_CONNECT_PRIVATE_KEY", undefined);
+    await submit(shot);
+    await step();
+    expect(await state()).toMatchObject({
+      status: "fetch_failed",
+      lastError: "missing_apple_credentials",
+    });
+    expect(apple.calls).toEqual([]);
+    expect(await pending()).toEqual([]);
+  });
+
+  it.each([
+    ["missing_screenshot_assets", { screenshotCount: 0 }],
+    ["invalid_screenshot_url", { screenshotUrl: "http://cdn.example/shot.png" }],
+    ["screenshot_unsupported_type", { screenshotBytes: Buffer.from("not an image") }],
+  ] as const)("defers unsafe or unavailable screenshots (%s)", async (lastError, overrides) => {
+    const { submit, step, state, pending } = setup({ ...shot, ...overrides });
+    await submit(shot);
+    await step();
+    expect(await state()).toMatchObject({
+      status: "fetch_failed",
+      lastError,
+      nextAttemptAt: now + 60_000,
+    });
+    expect(await pending()).toEqual([]);
+  });
+
+  it("queues a screenshot after the CDN recovers", async () => {
+    const { submit, apple, step, queue, drain, signal } = setup(shot);
+    apple.screenshotFailures.set(shot.id, 1);
+    await submit(shot);
+    await step();
+    expect(await queue()).toMatchObject({ failureStage: "apple_fetch" });
+    await drain();
+    expect(await signal()).toHaveLength(1);
+  });
+
+  it("truncates a 2 MiB log before a partial UTF-8 code point", () => {
+    const suffix = "\n[TRUNCATED]\n";
+    const prefix = " ".repeat(maximumTestFlightCrashLogBytes - suffix.length - 2);
+    const log = redactCrashLog(prefix + "💥".repeat(8));
+    expect(Buffer.byteLength(log)).toBe(2 * 1024 * 1024 - 2);
+    expect(log.endsWith(" " + suffix)).toBe(true);
+    expect(log).not.toContain("\uFFFD");
+  });
+
+  it("redacts the tester email, signed URLs, bearer tokens and standalone JWTs in comments", () => {
+    const comment =
+      "Contact TESTER@example.test https://cdn.example/file?sig=private Bearer abcdefgh eyJ12345678.abcdefgh.ijklmnop";
+    expect(sanitizeComment(comment, "tester@example.test")).toBe(
+      "Contact [REDACTED_EMAIL] [REDACTED_URL] Bearer [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]",
+    );
+  });
+});
+
+describe("TestFlight cleanup", () => {
+  it("requires verification and confirms only the acknowledged app's deletion with a fresh GET", async () => {
+    const { submit, drain, pending, ack, verify, apple } = setup(shot, leonida);
+    await submit(shot);
+    await submit(leonida, "leonida");
+    await drain();
+    const [report] = await pending();
+    expect((await ack(report.reportId)).status).toBe(400);
+    await drain();
     expect(apple.byKey.get("screenshot:shot-xenon-1")?.deleted).not.toBe(true);
-
-    // Verified /ack deletes ONLY shot-xenon-1 on Apple and confirms absence with fresh GET,
-    // leaving crash-leonida-1 completely untouched.
-    const verifiedAck = await backend.fetch(`/v1/feedback/${xenonReport.reportId}/ack`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        ticketKey: "XENIN-1",
-        verification: {
-          ticketId: "ticket-xenon-1",
-          kanvilProjectId: "xenon-inbox",
-          verifiedAt: now,
-          attachments: [
-            {
-              name: "attachment-0.png",
-              contentType: "image/png",
-              bytes: 123,
-              sha256: createHash("sha256").update("sanitized-png").digest("hex"),
-            },
-          ],
-          crashLogStatus: "not_applicable",
-        },
-      }),
-    });
-    expect(verifiedAck.status).toBe(200);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
+    await verify(shot);
+    await drain();
     expect(apple.byKey.get("screenshot:shot-xenon-1")?.deleted).toBe(true);
     expect(apple.byKey.get("crash:crash-leonida-1")?.deleted).not.toBe(true);
     const xenonDeleteIndex = apple.calls.findIndex(
@@ -633,174 +762,34 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     );
     expect(xenonDeleteIndex).toBeGreaterThan(-1);
     expect(xenonConfirmGetIndex).toBeGreaterThan(xenonDeleteIndex);
-
-    // Replay of already-cleaned submission must NEVER recreate the ticket.
-    const lateReplay = webhookEvent(
-      "betaFeedbackScreenshotSubmissionCreated",
-      "shot-xenon-1",
-      randomUUID(),
-    );
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(lateReplay, xenonWebhookSecret),
-          },
-          body: lateReplay,
-        })
-      ).status,
-    ).toBe(202);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(
-      await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
-    ).toEqual([]);
   });
 
-  it("records confirmed crash log absence, retries failed retrieval and interrupted cleanup with backoff, and respects disable controls", async () => {
-    const apple = createFakeAppleApi([
-      {
-        type: "crash",
-        id: "crash-missing-log",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-2",
-        appVersion: "2.4.1",
-        buildVersion: "109",
-        comment: "App closed on launch",
-        email: "tester@example.test",
-        deviceModel: "iPhone17,2",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T12:10:00Z",
-        crashLogText: null,
-      },
-      {
-        type: "screenshot",
-        id: "shot-retry-1",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-2",
-        appVersion: "2.4.1",
-        buildVersion: "109",
-        comment: "Glitch on settings",
-        email: "tester@example.test",
-        deviceModel: "iPhone17,2",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T12:11:00Z",
-        screenshotUrl: "https://apple-cdn.example/signed/retry.png?sig=abc",
-      },
-    ]);
-    // Simulate first screenshot download failure, and ambiguous + interrupted Apple cleanup.
-    apple.screenshotFailures.set("shot-retry-1", 1);
-    apple.deleteFailures.set("crash-missing-log", ["error", "still_present", "confirm_error"]);
-    vi.stubGlobal("fetch", apple.fetchMock);
-
-    const backend = convexTest(schema, modules);
-
-    // Disabled globally refuses webhook without side effects.
-    vi.stubEnv("TESTFLIGHT_INTAKE_DISABLED", "1");
-    const crashBody = webhookEvent("betaFeedbackCrashSubmissionCreated", "crash-missing-log");
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(crashBody, xenonWebhookSecret),
-          },
-          body: crashBody,
-        })
-      ).status,
-    ).toBe(503);
-    vi.stubEnv("TESTFLIGHT_INTAKE_DISABLED", "");
-
-    // Per-app disabled refuses webhook without side effects.
-    vi.stubEnv("INTAKE_APPS_JSON", appsConfig({ xenonEnabled: false }));
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(crashBody, xenonWebhookSecret),
-          },
-          body: crashBody,
-        })
-      ).status,
-    ).toBe(404);
-    vi.stubEnv("INTAKE_APPS_JSON", appsConfig({ xenonEnabled: true }));
-
-    // Enqueue crash with confirmed absent crash log.
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(crashBody, xenonWebhookSecret),
-          },
-          body: crashBody,
-        })
-      ).status,
-    ).toBe(202);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    const pendingRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
+  it("reports missing credentials without attempting Apple cleanup", async () => {
+    const { submit, verify, step, state, apple } = setup(shot);
+    await submit(shot);
+    await step();
+    vi.stubEnv("APP_STORE_CONNECT_KEY_ID", undefined);
+    await verify(shot);
+    await step();
+    expect(await state()).toMatchObject({
+      status: "cleanup_failed",
+      lastError: "missing_apple_credentials",
     });
-    const pending = (await pendingRes.json()) as {
-      reports: Array<{
-        reportId: string;
-        hasCrashLog?: boolean;
-        payload: { testflight?: { crashLogStatus?: string } };
-      }>;
-    };
-    expect(pending.reports).toHaveLength(1);
-    const report = pending.reports[0]!;
-    expect(report.hasCrashLog).toBeUndefined();
-    expect(report.payload.testflight?.crashLogStatus).toBe("absent");
+    expect(apple.calls.some((call) => call.method === "DELETE")).toBe(false);
+  });
 
-    // Verified ack triggers cleanup; simulated failures exercise error -> still_present -> confirm_error -> reconciled absent!
-    const ackRes = await backend.fetch(`/v1/feedback/${report.reportId}/ack`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        ticketKey: "XENIN-99",
-        verification: {
-          ticketId: "ticket-99",
-          kanvilProjectId: "xenon-inbox",
-          verifiedAt: now,
-          attachments: [],
-          crashLogStatus: "absent",
-        },
-      }),
-    });
-    expect(ackRes.status).toBe(200);
-
-    // Run first scheduled cleanup attempt (hits 503 error) without running the 60s backoff timer yet.
-    vi.runOnlyPendingTimers();
-    await backend.finishInProgressScheduledFunctions();
-    const statusMidRes = await backend.fetch("/v1/feedback/queue-status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    const statusMid = (await statusMidRes.json()) as {
-      failureStage: string | null;
-      testflight?: { failedCleanup: number; pendingCleanup: number };
-    };
+  it("surfaces failed cleanup until retries confirm absence after an interrupted read", async () => {
+    const { submit, verify, step, apple, queue, status, drain, state } = setup(crash);
+    apple.deleteFailures.set(crash.id, ["error", "still_present", "confirm_error"]);
+    await submit(crash);
+    await step();
+    await verify(crash);
+    await step();
+    const statusMid = await queue();
     expect(statusMid.failureStage).toBe("apple_cleanup");
     expect(statusMid.testflight?.pendingCleanup).toBeGreaterThanOrEqual(1);
     expect(statusMid.testflight?.failedCleanup).toBe(1);
-
-    // Operator /v1/testflight/status also exposes pending/failed cleanup details without secrets.
-    const tfStatusRes = await backend.fetch("/v1/testflight/status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    expect(tfStatusRes.status).toBe(200);
-    const tfStatus = (await tfStatusRes.json()) as {
-      failedCleanup: number;
-      items: Array<{ submissionId: string; status: string; ticketKey?: string }>;
-    };
+    const tfStatus = await status();
     expect(tfStatus.failedCleanup).toBe(1);
     expect(tfStatus.items).toEqual([
       expect.objectContaining({
@@ -810,46 +799,142 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
       }),
     ]);
 
-    // Advance all scheduled backoff retries until cleanup reconciles and confirms absence!
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(apple.byKey.get("crash:crash-missing-log")?.deleted).toBe(true);
-
-    const statusAfterRes = await backend.fetch("/v1/feedback/queue-status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
+    await step();
+    expect(await state()).toMatchObject({
+      status: "cleanup_failed",
+      lastError: "still_present_after_delete",
     });
-    expect(await statusAfterRes.json()).toEqual({
+    await step();
+    expect(await state()).toMatchObject({ status: "cleanup_verifying" });
+    await drain();
+    expect(apple.byKey.get("crash:crash-missing-log")?.deleted).toBe(true);
+    expect(await queue()).toEqual({
       oldestPendingCreatedAt: null,
       lastSuccessfulDeliveryAt: now,
       failureStage: null,
     });
+  });
 
-    // Failed screenshot retrieval retries with backoff and succeeds when Apple recovers.
-    const shotBody = webhookEvent("betaFeedbackScreenshotSubmissionCreated", "shot-retry-1");
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(shotBody, xenonWebhookSecret),
-          },
-          body: shotBody,
-        })
-      ).status,
-    ).toBe(202);
-    vi.runOnlyPendingTimers();
-    await backend.finishInProgressScheduledFunctions();
-    const fetchFailedRes = await backend.fetch("/v1/feedback/queue-status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
+  it("reconciles a timeout after successful deletion without a second DELETE", async () => {
+    const { submit, verify, step, apple, status, state } = setup(shot);
+    apple.deleteFailures.set(shot.id, ["deleted_timeout"]);
+    await submit(shot);
+    await step();
+    await verify(shot);
+    await step();
+    expect(await state()).toMatchObject({ status: "cleaned" });
+    expect(apple.calls.filter((call) => call.method === "DELETE")).toHaveLength(1);
+    expect(await status()).toEqual({
+      pendingFetch: 0,
+      failedFetch: 0,
+      pendingCleanup: 0,
+      failedCleanup: 0,
+      items: [],
     });
-    expect((await fetchFailedRes.json()) as { failureStage: string | null }).toMatchObject({
-      failureStage: "apple_fetch",
-    });
+  });
 
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+  it.each([0, 8])("suppresses replay %i days after verified cleanup", async (days) => {
+    const { submit, drain, verify, backend, signal, state, apple } = setup(shot);
+    await submit(shot);
+    await drain();
+    await verify(shot);
+    await drain();
+    vi.setSystemTime(now + days * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await backend.run(({ db }) => db.query("feedbackReports").collect())).toHaveLength(
+      days ? 0 : 1,
+    );
+    apple.calls.length = 0;
+    await submit(shot);
+    await drain();
+    expect(await signal()).toEqual([]);
+    expect(apple.calls).toEqual([]);
+    expect(await state()).toMatchObject({ status: "cleaned" });
+  });
+});
+
+describe("TestFlight recovery", () => {
+  it("sweeps a stuck fetch after its lease expires and delivers one report", async () => {
+    const { backend, submit, step, drain, state, pending } = setup(shot);
+    await submit(shot);
+    const testflightId = (await state())!._id;
+    await backend.mutation(internal.testflight.beginFetch, { testflightId, now });
+    // Drain the original scheduled action while the abandoned claim is still active.
+    await step();
+    expect(await state()).toMatchObject({ status: "fetching", leaseUntil: now + 300_000 });
+    vi.setSystemTime(now + 300_001);
+    expect(await backend.mutation(internal.testflight.sweepPending, {})).toEqual({
+      scheduledFetches: 1,
+      scheduledCleanups: 0,
+    });
+    await drain();
+    expect(await state()).toMatchObject({ status: "ready", attempts: 2 });
+    expect(await pending()).toMatchObject([
+      { payload: { testflight: { submissionId: shot.id } }, attachments: [{ status: "stored" }] },
+    ]);
+  });
+
+  it("sweeps a stuck verified cleanup only after its lease expires", async () => {
+    const { backend, submit, verify, step, drain, state, apple } = setup(shot);
+    await submit(shot);
+    await step();
+    await verify(shot);
+    const testflightId = (await state())!._id;
+    await backend.mutation(internal.testflight.beginCleanup, { testflightId, now });
+    await step();
+    expect(await state()).toMatchObject({ status: "cleanup_running", leaseUntil: now + 300_000 });
+    expect((await backend.mutation(internal.testflight.sweepPending, {})).scheduledCleanups).toBe(
+      0,
+    );
+    apple.calls.length = 0;
+    vi.setSystemTime(now + 300_001);
+    expect(await backend.mutation(internal.testflight.sweepPending, {})).toEqual({
+      scheduledFetches: 0,
+      scheduledCleanups: 1,
+    });
+    await drain();
+    expect(await state()).toMatchObject({ status: "cleaned", cleanupAttempts: 2 });
+    expect(apple.calls.map((call) => call.method)).toEqual(["GET", "DELETE", "GET"]);
+    expect(apple.byKey.get("screenshot:" + shot.id)?.deleted).toBe(true);
+  });
+
+  it("refreshes expired screenshot evidence while retaining the queued crash", async () => {
+    const { backend, submit, drain, pending, status } = setup(shot, crash);
+    await submit(shot);
+    await submit(crash);
+    await drain();
+    vi.setSystemTime(now + 8 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    const after = await status();
+    expect(after.failedFetch).toBe(1);
+    expect(after.items).toEqual([
+      expect.objectContaining({
+        submissionId: shot.id,
+        status: "fetch_failed",
+        lastError: "queued_evidence_expired",
+      }),
+    ]);
+    await drain();
+    const reports = await pending();
     expect(
-      await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
-    ).toHaveLength(1);
+      reports.find((r) => r.payload.testflight?.submissionId === shot.id)?.attachments,
+    ).toEqual([expect.objectContaining({ status: "stored" })]);
+    expect(reports.some((r) => r.payload.testflight?.submissionId === crash.id)).toBe(true);
+  });
+
+  it("restores both queued reports after the 30-day retention cutoff", async () => {
+    const { backend, submit, drain, pending } = setup(shot, crash);
+    await submit(shot);
+    await submit(crash);
+    await drain();
+    vi.setSystemTime(now + 31 * day);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await pending()).toEqual([]);
+    await drain();
+    expect((await pending()).map((r) => r.payload.testflight?.submissionId).sort()).toEqual([
+      crash.id,
+      shot.id,
+    ]);
   });
 
   const asset: FakeAppleSubmission = {
@@ -1047,293 +1132,5 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     const jobs = await backend.run(({ db }) => db.system.query("_scheduled_functions").collect());
     const ids = jobs.flatMap((job) => job.args[0].testflightId ?? []);
     expect(ids.sort()).toEqual(due.sort());
-  });
-
-  it("handles concurrent webhooks, ambiguous delete reconciliation, lease-expired sweep recovery, and post-prune replay without duplicating tickets", async () => {
-    const apple = createFakeAppleApi([
-      {
-        type: "screenshot",
-        id: "shot-concurrent-1",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-c1",
-        appVersion: "2.5.0",
-        buildVersion: "110",
-        comment: "Concurrent delivery check",
-        email: "concurrent@example.test",
-        deviceModel: "iPhone17,1",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T12:20:00Z",
-        screenshotUrl: "https://apple-cdn.example/signed/c1.png?sig=secret",
-      },
-    ]);
-
-    // Hold the first Apple build fetch on a deferred gate while a second duplicate webhook arrives.
-    let releaseGate!: () => void;
-    const gateEntered = new Promise<void>((resolve) => {
-      const baseFetch = apple.fetchMock.getMockImplementation()!;
-      let gated = false;
-      apple.fetchMock.mockImplementation(async (input, init) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (!gated && url.includes("/v1/builds/build-xenon-c1")) {
-          gated = true;
-          resolve();
-          await new Promise<void>((done) => {
-            releaseGate = done;
-          });
-        }
-        return await baseFetch(input, init);
-      });
-    });
-
-    vi.stubGlobal("fetch", apple.fetchMock);
-    const backend = convexTest(schema, modules);
-
-    const eventOne = webhookEvent(
-      "betaFeedbackScreenshotSubmissionCreated",
-      "shot-concurrent-1",
-      randomUUID(),
-    );
-    const eventTwo = webhookEvent(
-      "betaFeedbackScreenshotSubmissionCreated",
-      "shot-concurrent-1",
-      randomUUID(),
-    );
-
-    const [resOne, resTwo] = await Promise.all([
-      backend.fetch("/v1/apps/xenon/testflight", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-apple-signature": signAppleWebhook(eventOne, xenonWebhookSecret),
-        },
-        body: eventOne,
-      }),
-      backend.fetch("/v1/apps/xenon/testflight", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-apple-signature": signAppleWebhook(eventTwo, xenonWebhookSecret),
-        },
-        body: eventTwo,
-      }),
-    ]);
-    expect([resOne.status, resTwo.status]).toEqual([202, 202]);
-
-    vi.runOnlyPendingTimers();
-    await gateEntered;
-    // Trigger sweep while fetch is still actively leased: must not start a duplicate fetch.
-    const activeSweep = await backend.mutation(internal.testflight.sweepPending, {});
-    expect(activeSweep.scheduledFetches).toBe(0);
-    releaseGate();
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    const pendingRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    const pending = (await pendingRes.json()) as { reports: Array<{ reportId: string }> };
-    expect(pending.reports).toHaveLength(1);
-    const reportId = pending.reports[0]!.reportId;
-
-    // Simulate an ambiguous DELETE where Apple actually deleted the submission before returning 503.
-    const baseFetch = apple.fetchMock.getMockImplementation()!;
-    let ambiguousOnce = false;
-    apple.fetchMock.mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (
-        !ambiguousOnce &&
-        (init?.method ?? "GET").toUpperCase() === "DELETE" &&
-        url.endsWith("/betaFeedbackScreenshotSubmissions/shot-concurrent-1")
-      ) {
-        ambiguousOnce = true;
-        apple.byKey.get("screenshot:shot-concurrent-1")!.deleted = true;
-        return new Response("gateway timeout after delete", { status: 504 });
-      }
-      return await baseFetch(input, init);
-    });
-
-    const ackRes = await backend.fetch(`/v1/feedback/${reportId}/ack`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${operatorToken}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        ticketKey: "XENIN-200",
-        verification: {
-          ticketId: "ticket-200",
-          kanvilProjectId: "xenon-inbox",
-          verifiedAt: now,
-          attachments: [
-            {
-              name: "attachment-0.png",
-              contentType: "image/png",
-              bytes: 123,
-              sha256: createHash("sha256").update("sanitized-c1").digest("hex"),
-            },
-          ],
-          crashLogStatus: "not_applicable",
-        },
-      }),
-    });
-    expect(ackRes.status).toBe(200);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    // Reconciled immediately to cleaned with zero pending/failed cleanup.
-    const tfStatusRes = await backend.fetch("/v1/testflight/status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    expect(await tfStatusRes.json()).toEqual({
-      pendingFetch: 0,
-      failedFetch: 0,
-      pendingCleanup: 0,
-      failedCleanup: 0,
-      items: [],
-    });
-
-    // Advance 8 days so delivered feedbackReports are pruned while cleaned testflightSubmissions stay
-    // for 30 days, then replay the webhook: must NEVER recreate the delivered ticket.
-    vi.setSystemTime(now + 8 * 24 * 60 * 60 * 1_000);
-    await backend.mutation(internal.cleanup.prune, {});
-
-    const postPruneReplay = webhookEvent(
-      "betaFeedbackScreenshotSubmissionCreated",
-      "shot-concurrent-1",
-      randomUUID(),
-    );
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(postPruneReplay, xenonWebhookSecret),
-          },
-          body: postPruneReplay,
-        })
-      ).status,
-    ).toBe(202);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(
-      await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
-    ).toEqual([]);
-  });
-
-  it("recovers ready TestFlight submissions when retention pruning expires queued evidence or reports", async () => {
-    const apple = createFakeAppleApi([
-      {
-        type: "screenshot",
-        id: "shot-expire-7d",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-exp",
-        appVersion: "2.6.0",
-        buildVersion: "120",
-        comment: "Bridge offline for a week",
-        email: "offline@example.test",
-        deviceModel: "iPhone17,1",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T12:30:00Z",
-        screenshotUrl: "https://apple-cdn.example/signed/expire-7d.png?sig=secret",
-      },
-      {
-        type: "crash",
-        id: "crash-expire-30d",
-        appStoreConnectAppId: xenonAscAppId,
-        bundleId: xenonBundleId,
-        buildId: "build-xenon-exp",
-        appVersion: "2.6.0",
-        buildVersion: "120",
-        comment: "Bridge offline for a month",
-        email: "offline@example.test",
-        deviceModel: "iPhone17,1",
-        osVersion: "18.4",
-        createdDate: "2026-12-16T12:31:00Z",
-        crashLogText: null,
-      },
-    ]);
-    vi.stubGlobal("fetch", apple.fetchMock);
-    const backend = convexTest(schema, modules);
-
-    const shotEvent = webhookEvent("betaFeedbackScreenshotSubmissionCreated", "shot-expire-7d");
-    const crashEvent = webhookEvent("betaFeedbackCrashSubmissionCreated", "crash-expire-30d");
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(shotEvent, xenonWebhookSecret),
-          },
-          body: shotEvent,
-        })
-      ).status,
-    ).toBe(202);
-    expect(
-      (
-        await backend.fetch("/v1/apps/xenon/testflight", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-apple-signature": signAppleWebhook(crashEvent, xenonWebhookSecret),
-          },
-          body: crashEvent,
-        })
-      ).status,
-    ).toBe(202);
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    // Bridge stays offline for 8 days: prune expires stored screenshot blobs, resets the screenshot
-    // submission for re-fetch instead of stranding it as missing, and keeps the crash report intact.
-    const dayMs = 24 * 60 * 60 * 1_000;
-    vi.setSystemTime(now + 8 * dayMs);
-    await backend.mutation(internal.cleanup.prune, {});
-
-    const statusAfter7dRes = await backend.fetch("/v1/testflight/status?appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    const statusAfter7d = (await statusAfter7dRes.json()) as {
-      failedFetch: number;
-      items: Array<{ submissionId: string; status: string; lastError?: string }>;
-    };
-    expect(statusAfter7d.failedFetch).toBe(1);
-    expect(statusAfter7d.items).toEqual([
-      expect.objectContaining({
-        submissionId: "shot-expire-7d",
-        status: "fetch_failed",
-        lastError: "queued_evidence_expired",
-      }),
-    ]);
-
-    // Scheduled re-fetch restores fresh stored screenshot bytes on the queue.
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-    const pendingAfter7dRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    const pendingAfter7d = (await pendingAfter7dRes.json()) as {
-      reports: Array<{
-        payload: { testflight?: { submissionId: string } };
-        attachments: Array<{ status: string }>;
-      }>;
-    };
-    const refreshedShot = pendingAfter7d.reports.find(
-      (r) => r.payload.testflight?.submissionId === "shot-expire-7d",
-    );
-    expect(refreshedShot?.attachments).toEqual([expect.objectContaining({ status: "stored" })]);
-
-    // Advance past 30 days from original receipt: pruning expires the 30-day-old pending crash report
-    // and resets its submission to fetch_failed so it also recovers automatically instead of being lost.
-    vi.setSystemTime(now + 31 * dayMs);
-    await backend.mutation(internal.cleanup.prune, {});
-    await backend.finishAllScheduledFunctions(vi.runAllTimers);
-
-    const pendingAfter30dRes = await backend.fetch("/v1/feedback/pending?limit=50&appId=xenon", {
-      headers: { authorization: `Bearer ${operatorToken}` },
-    });
-    const pendingAfter30d = (await pendingAfter30dRes.json()) as {
-      reports: Array<{ payload: { testflight?: { submissionId: string } } }>;
-    };
-    expect(pendingAfter30d.reports.map((r) => r.payload.testflight?.submissionId).sort()).toEqual([
-      "crash-expire-30d",
-      "shot-expire-7d",
-    ]);
   });
 });
