@@ -74,6 +74,16 @@ export default defineSchema({
     cleanedAt: v.optional(v.number()),
     attempts: v.number(),
     cleanupAttempts: v.number(),
+    // Owned by this fetch attempt until enqueue transfers the blobs to the report.
+    assetReservations: v.optional(
+      v.array(
+        v.object({
+          bytes: v.number(),
+          reservedAt: v.number(),
+          storageId: v.optional(v.id("_storage")),
+        }),
+      ),
+    ),
     leaseUntil: v.optional(v.number()),
     nextAttemptAt: v.optional(v.number()),
     lastError: v.optional(v.string()),

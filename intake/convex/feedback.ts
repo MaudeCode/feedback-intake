@@ -11,14 +11,14 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
-import { consumeBudget, openBudget, type Budget } from "./lib/budget";
+import { consumeBudget, type Budget } from "./lib/budget";
 import {
   addStoredBytes,
   attachmentsOf,
   deleteAttachments,
   deleteDiagnosticReports,
   diagnosticChunks,
-  storedBytes,
+  openMediaBudget,
 } from "./lib/storage";
 import { isValidTestFlightVerification } from "./lib/testflight";
 import {
@@ -43,10 +43,8 @@ export { closeUploads } from "./attachments";
 
 const hour = 60 * 60 * 1_000;
 const day = 24 * hour;
-const megabyte = 1_000_000;
 const uploadWindowMs = 30 * 60 * 1_000;
 const deliveryRetryMs = 120_000;
-const storedBytesCeiling = 2_000 * megabyte;
 
 const admissionValidator = v.union(
   v.object({ index: v.number(), status: v.literal("accepted"), expiresAt: v.number() }),
@@ -230,35 +228,17 @@ export const submit = internalMutation({
     );
     if (!budget.ok) return { status: "rate_limited" as const, retryAfterMs: budget.retryAfterMs };
 
-    const byteBudgets: Budget[] = [
-      ...(args.attested
-        ? [
-            {
-              key: `feedback-bytes:${appSlug}:key:${args.attested.keyId}`,
-              windowMs: day,
-              limit: 50 * megabyte,
-            },
-          ]
-        : []),
-      { key: `feedback-bytes:${appSlug}:global`, windowMs: day, limit: 200 * megabyte },
-      { key: "feedback-bytes:all:global", windowMs: day, limit: 600 * megabyte },
-    ];
-
     const diagnosticBytes = args.diagnosticReports?.byteLength ?? 0;
     if (diagnosticBytes && args.attachmentsDisabled)
       return { status: "diagnostics_disabled" as const };
     const media =
       diagnosticBytes || (args.attested && manifest?.length && !args.attachmentsDisabled)
-        ? await openBudget(ctx, args.now, byteBudgets)
+        ? await openMediaBudget(ctx, args.now, appSlug, args.attested?.keyId)
         : null;
-    let committed = media ? await storedBytes(ctx) : 0;
     if (diagnosticBytes && media) {
-      if (committed + diagnosticBytes > storedBytesCeiling)
-        return { status: "rate_limited" as const, retryAfterMs: hour };
       const diagBudget = media.charge(diagnosticBytes);
       if (!diagBudget.ok)
         return { status: "rate_limited" as const, retryAfterMs: diagBudget.retryAfterMs };
-      committed += diagnosticBytes;
       await addStoredBytes(ctx, diagnosticBytes);
     }
 
@@ -268,13 +248,12 @@ export const submit = internalMutation({
         ? ("disabled" as const)
         : tier !== "verified"
           ? ("tier" as const)
-          : committed + entry.bytes > storedBytesCeiling || !media?.charge(entry.bytes).ok
+          : !media?.charge(entry.bytes).ok
             ? ("quota" as const)
             : null;
       if (reason) {
         admissions.push({ index, status: "refused", reason });
       } else {
-        committed += entry.bytes;
         admissions.push({ index, status: "accepted", expiresAt: args.now + uploadWindowMs });
       }
     }

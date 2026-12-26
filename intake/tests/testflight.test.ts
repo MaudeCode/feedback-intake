@@ -123,6 +123,7 @@ type FakeAppleSubmission = {
   osVersion: string;
   createdDate: string;
   screenshotUrl?: string;
+  screenshotCount?: number;
   screenshotBytes?: Uint8Array;
   screenshotStatus?: number;
   crashLogText?: string | null;
@@ -284,14 +285,12 @@ function createFakeAppleApi(submissions: FakeAppleSubmission[]) {
                 ...(subMatch.type === "screenshot"
                   ? {
                       screenshots: item.screenshotUrl
-                        ? [
-                            {
-                              url: item.screenshotUrl,
-                              width: 1179,
-                              height: 2556,
-                              expirationDate: "2026-12-17T00:00:00Z",
-                            },
-                          ]
+                        ? Array.from({ length: item.screenshotCount ?? 1 }, () => ({
+                            url: item.screenshotUrl,
+                            width: 1179,
+                            height: 2556,
+                            expirationDate: "2026-12-17T00:00:00Z",
+                          }))
                         : [],
                     }
                   : {}),
@@ -851,6 +850,144 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     expect(
       await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
     ).toHaveLength(1);
+  });
+
+  const asset: FakeAppleSubmission = {
+    type: "screenshot",
+    id: "asset",
+    appStoreConnectAppId: xenonAscAppId,
+    bundleId: xenonBundleId,
+    buildId: "build",
+    appVersion: "1",
+    buildVersion: "1",
+    comment: "Crash",
+    email: "tester@example.test",
+    deviceModel: "iPhone17,1",
+    osVersion: "18.4",
+    createdDate: "2026-12-16T12:10:00Z",
+    screenshotUrl: "https://apple-cdn.example/asset.png",
+    screenshotCount: 2,
+    crashLogText: "💥 tester@example.test",
+  };
+
+  it.each([
+    ["storage", "screenshot", "attachment_quota"],
+    ["per app", "screenshot", "attachment_quota"],
+    ["across apps", "crash", "attachment_quota"],
+    ["disabled", "crash", "attachments_disabled"],
+  ] as const)(
+    "defers TestFlight assets at the %s limit and retries without leaking bytes",
+    async (limit, type, lastError) => {
+      const backend = convexTest(schema, modules);
+      const apple = createFakeAppleApi([{ ...asset, type }]);
+      vi.stubGlobal("fetch", apple.fetchMock);
+      vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", limit === "disabled" ? "1" : "0");
+      const bytes =
+        type === "crash" ? Buffer.byteLength("💥 [REDACTED_EMAIL]") : 2 * pngBytes.length;
+      // Leave enough room for the first screenshot, one byte short of the complete submission.
+      const storedBytes = limit === "storage" ? 2_000_000_001 - bytes : 0;
+      const appKey = "feedback-bytes:xenon:global";
+      const globalKey = "feedback-bytes:all:global";
+      const appBytes = limit === "per app" ? 200_000_001 - bytes : 0;
+      const globalBytes = limit === "across apps" ? 600_000_001 - bytes : 0;
+      const usage = await backend.run(async ({ db }) => {
+        for (const [key, attempts] of [
+          [appKey, appBytes],
+          [globalKey, globalBytes],
+        ] as const) {
+          await db.insert("rateLimits", {
+            key,
+            attempts,
+            windowStartedAt: now - 86_400_000 + 60_000,
+          });
+        }
+        return db.insert("feedbackAttachmentUsage", { storedBytes });
+      });
+      const { testflightId } = await backend.mutation(internal.testflight.receiveWebhook, {
+        appSlug: "xenon",
+        submissionType: type,
+        submissionId: "asset",
+        requestId: "req",
+        eventId: "event",
+        now,
+      });
+      const state = () =>
+        backend.run(async ({ db }) => ({
+          submission: await db.get(testflightId),
+          blobs: (await db.system.query("_storage").collect()).length,
+          reports: (await db.query("feedbackReports").collect()).length,
+          stored: (await db.get(usage))?.storedBytes,
+          budgets: Object.fromEntries(
+            (await db.query("rateLimits").collect()).map((row) => [row.key, row.attempts]),
+          ),
+        }));
+      vi.runOnlyPendingTimers();
+      await backend.finishInProgressScheduledFunctions();
+      expect(await state()).toMatchObject({
+        submission: { status: "fetch_failed", lastError, nextAttemptAt: now + 60_000 },
+        blobs: 0,
+        reports: 0,
+        stored: storedBytes,
+        budgets: { [appKey]: appBytes, [globalKey]: globalBytes },
+      });
+      expect(apple.calls.some((call) => call.method === "DELETE")).toBe(false);
+      vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", "0");
+      await backend.run(({ db }) => db.patch(usage, { storedBytes: 0 }));
+      await backend.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await state()).toMatchObject({
+        submission: { status: "ready", attempts: 2 },
+        blobs: type === "crash" ? 1 : 2,
+        reports: 1,
+        stored: bytes,
+        budgets: { [appKey]: bytes, [globalKey]: bytes },
+      });
+    },
+  );
+
+  it("discards a partial TestFlight upload on lease recovery and ignores the old worker's failure", async () => {
+    const backend = convexTest(schema, modules);
+    const apple = createFakeAppleApi([asset]);
+    const { testflightId } = await backend.mutation(internal.testflight.receiveWebhook, {
+      appSlug: "xenon",
+      submissionType: asset.type,
+      submissionId: asset.id,
+      requestId: "req",
+      eventId: "event",
+      now,
+    });
+    const baseFetch = apple.fetchMock.getMockImplementation()!;
+    let downloads = 0;
+    apple.fetchMock.mockImplementation(async (input, init) => {
+      if (input === asset.screenshotUrl && ++downloads === 2) {
+        vi.setSystemTime(now + 300_000);
+        await backend.mutation(internal.testflight.beginFetch, { testflightId, now: Date.now() });
+        return new Response("unavailable", { status: 503 });
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", apple.fetchMock);
+    vi.runOnlyPendingTimers();
+    await backend.finishInProgressScheduledFunctions();
+    expect(await backend.run(({ db }) => db.get(testflightId))).toMatchObject({
+      status: "fetching",
+      attempts: 2,
+    });
+    expect(await backend.run(({ db }) => db.system.query("_storage").collect())).toEqual([]);
+    vi.setSystemTime(now + 600_000);
+    await backend.mutation(internal.testflight.sweepPending, {});
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await backend.run(({ db }) => db.get(testflightId))).toMatchObject({
+      status: "ready",
+      attempts: 3,
+    });
+    const bytes = 2 * pngBytes.length;
+    expect(
+      await backend.run(({ db }) => db.query("feedbackAttachmentUsage").unique()),
+    ).toMatchObject({ storedBytes: bytes });
+    expect(await backend.run(({ db }) => db.query("rateLimits").collect())).toMatchObject([
+      { attempts: bytes },
+      { attempts: bytes },
+    ]);
   });
 
   it("reports TestFlight queue counts and age without reading the entire backlog", async () => {

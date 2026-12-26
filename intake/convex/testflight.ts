@@ -15,7 +15,12 @@ import {
   payloadValidator,
   testflightSubmissionTypeValidator,
 } from "./lib/feedback";
-import { addStoredBytes } from "./lib/storage";
+import {
+  addStoredBytes,
+  attachmentsDisabled,
+  openMediaBudget,
+  refundMediaBudget,
+} from "./lib/storage";
 import { retryDelayMs } from "./lib/testflight";
 
 const actionLeaseMs = 5 * 60 * 1_000;
@@ -62,7 +67,10 @@ export async function patchSubmission(
   ctx: MutationCtx,
   row: Submission,
   patch: Partial<Submission> & Pick<Submission, "status">,
+  assets: "discard" | "transfer" = "discard",
 ) {
+  // Only a new report takes ownership. Every other transition ends the attempt's reservation.
+  if (row.assetReservations && assets === "discard") await discardAssets(ctx, row);
   const active = activeStatuses.some((status) => status === patch.status);
   const pendingSince = active
     ? isFetchStatus(patch.status)
@@ -75,7 +83,7 @@ export async function patchSubmission(
     row.pendingSince === undefined ? undefined : row.status,
     active ? patch.status : undefined,
   );
-  await ctx.db.patch(row._id, { ...patch, pendingSince });
+  await ctx.db.patch(row._id, { ...patch, pendingSince, assetReservations: undefined });
 }
 
 export const receiveWebhook = internalMutation({
@@ -123,6 +131,24 @@ export const receiveWebhook = internalMutation({
   },
 });
 
+const fetchAttempt = { testflightId: v.id("testflightSubmissions"), attempt: v.number() };
+
+function ownsFetch(row: Submission | null, attempt: number): row is Submission {
+  return row?.status === "fetching" && row.attempts === attempt;
+}
+
+async function discardAssets(ctx: MutationCtx, row: Submission) {
+  const assets = row.assetReservations;
+  if (!assets) return;
+  for (const asset of assets) {
+    // A failed staging response may already have triggered action-side cleanup.
+    if (asset.storageId && (await ctx.db.system.get(asset.storageId)))
+      await ctx.storage.delete(asset.storageId);
+  }
+  await refundMediaBudget(ctx, row.appSlug, assets);
+  await addStoredBytes(ctx, -assets.reduce((total, asset) => total + asset.bytes, 0));
+}
+
 export const beginFetch = internalMutation({
   args: { testflightId: v.id("testflightSubmissions"), now: v.number() },
   returns: v.union(
@@ -141,11 +167,18 @@ export const beginFetch = internalMutation({
     if (!row) return { proceed: false as const };
     const eligible =
       row.status === "queued" ||
-      row.status === "fetch_failed" ||
+      (row.status === "fetch_failed" && (row.nextAttemptAt ?? 0) <= now) ||
       (row.status === "fetching" && (row.leaseUntil ?? 0) <= now);
     if (!eligible) return { proceed: false as const };
-    if (isTestFlightGloballyDisabled()) return { proceed: false as const };
-    if (!resolveTestFlightConfig(resolveApp(row.appSlug))) return { proceed: false as const };
+    if (isTestFlightGloballyDisabled() || !resolveTestFlightConfig(resolveApp(row.appSlug))) {
+      if (row.assetReservations)
+        await patchSubmission(ctx, row, {
+          status: "queued",
+          leaseUntil: undefined,
+          nextAttemptAt: now,
+        });
+      return { proceed: false as const };
+    }
     const attempts = row.attempts + 1;
     await patchSubmission(ctx, row, {
       status: "fetching",
@@ -164,16 +197,59 @@ export const beginFetch = internalMutation({
   },
 });
 
+export const reserveAsset = internalMutation({
+  args: { ...fetchAttempt, bytes: v.number() },
+  returns: v.union(
+    v.literal("reserved"),
+    v.literal("stale"),
+    v.literal("attachments_disabled"),
+    v.literal("attachment_quota"),
+  ),
+  handler: async (ctx, { testflightId, attempt, bytes }) => {
+    const row = await ctx.db.get(testflightId);
+    if (!ownsFetch(row, attempt)) return "stale" as const;
+    if (attachmentsDisabled()) return "attachments_disabled" as const;
+    const reservedAt = Date.now();
+    const media = await openMediaBudget(ctx, reservedAt, row.appSlug);
+    if (!media.charge(bytes).ok) return "attachment_quota" as const;
+    await media.commit();
+    await addStoredBytes(ctx, bytes);
+    await ctx.db.patch(testflightId, {
+      assetReservations: [...(row.assetReservations ?? []), { bytes, reservedAt }],
+    });
+    return "reserved" as const;
+  },
+});
+
+// Persist each blob ID before starting another download so lease recovery can delete it.
+export const stageAsset = internalMutation({
+  args: { ...fetchAttempt, storageId: v.id("_storage") },
+  returns: v.boolean(),
+  handler: async (ctx, { testflightId, attempt, storageId }) => {
+    const row = await ctx.db.get(testflightId);
+    if (!ownsFetch(row, attempt)) {
+      await ctx.storage.delete(storageId);
+      return false;
+    }
+    const assets = row.assetReservations;
+    const pending = assets?.at(-1);
+    if (!assets || !pending || pending.storageId) throw new Error("Missing asset reservation");
+    pending.storageId = storageId;
+    await ctx.db.patch(testflightId, { assetReservations: assets });
+    return true;
+  },
+});
+
 export const recordFetchFailure = internalMutation({
   args: {
-    testflightId: v.id("testflightSubmissions"),
+    ...fetchAttempt,
     errorCode: v.string(),
     now: v.number(),
   },
   returns: v.null(),
-  handler: async (ctx, { testflightId, errorCode, now }) => {
+  handler: async (ctx, { testflightId, attempt, errorCode, now }) => {
     const row = await ctx.db.get(testflightId);
-    if (!row || row.status !== "fetching") return null;
+    if (!ownsFetch(row, attempt)) return null;
     const delay = retryDelayMs(row.attempts);
     const nextAttemptAt = now + delay;
     await patchSubmission(ctx, row, {
@@ -191,13 +267,13 @@ export const recordFetchFailure = internalMutation({
 
 export const rejectSubmission = internalMutation({
   args: {
-    testflightId: v.id("testflightSubmissions"),
+    ...fetchAttempt,
     reason: v.string(),
   },
   returns: v.null(),
-  handler: async (ctx, { testflightId, reason }) => {
+  handler: async (ctx, { testflightId, attempt, reason }) => {
     const row = await ctx.db.get(testflightId);
-    if (!row || (row.status !== "fetching" && row.status !== "queued")) return null;
+    if (!ownsFetch(row, attempt)) return null;
     await patchSubmission(ctx, row, {
       status: "rejected",
       rejectionReason: reason,
@@ -211,7 +287,7 @@ export const rejectSubmission = internalMutation({
 
 export const enqueueReport = internalMutation({
   args: {
-    testflightId: v.id("testflightSubmissions"),
+    ...fetchAttempt,
     verifiedAppStoreConnectAppId: v.string(),
     payloadHash: v.string(),
     payload: payloadValidator,
@@ -233,19 +309,20 @@ export const enqueueReport = internalMutation({
     ),
     now: v.number(),
   },
-  returns: v.object({
-    status: v.union(v.literal("enqueued"), v.literal("duplicate"), v.literal("skipped")),
-    orphanStorageIds: v.array(v.id("_storage")),
-  }),
+  returns: v.null(),
   handler: async (ctx, args) => {
-    const uploadedStorageIds = [
-      ...args.attachments.map((item) => item.storageId),
-      ...(args.crashLog ? [args.crashLog.storageId] : []),
-    ];
     const row = await ctx.db.get(args.testflightId);
-    if (!row || row.status !== "fetching") {
-      return { status: "skipped" as const, orphanStorageIds: uploadedStorageIds };
-    }
+    if (!ownsFetch(row, args.attempt)) return null;
+    const assets = [...args.attachments, ...(args.crashLog ? [args.crashLog] : [])];
+    const reserved = row.assetReservations ?? [];
+    if (
+      assets.length !== reserved.length ||
+      assets.some(
+        (asset, i) =>
+          asset.storageId !== reserved[i]!.storageId || asset.bytes !== reserved[i]!.bytes,
+      )
+    )
+      throw new Error("TestFlight asset reservation mismatch");
     const existing = await ctx.db
       .query("feedbackReports")
       .withIndex("by_app_and_request_id", (q) =>
@@ -261,7 +338,7 @@ export const enqueueReport = internalMutation({
         nextAttemptAt: undefined,
         lastError: undefined,
       });
-      return { status: "duplicate" as const, orphanStorageIds: uploadedStorageIds };
+      return null;
     }
 
     const reportId = await ctx.db.insert("feedbackReports", {
@@ -286,9 +363,7 @@ export const enqueueReport = internalMutation({
       queuedAt: args.now,
     });
 
-    let addedBytes = args.crashLog?.bytes ?? 0;
     for (const attachment of args.attachments) {
-      addedBytes += attachment.bytes;
       await ctx.db.insert("feedbackAttachments", {
         appSlug: row.appSlug,
         reportId,
@@ -301,17 +376,21 @@ export const enqueueReport = internalMutation({
         createdAt: args.now,
       });
     }
-    await addStoredBytes(ctx, addedBytes);
 
-    await patchSubmission(ctx, row, {
-      status: "ready",
-      reportId,
-      verifiedAppStoreConnectAppId: args.verifiedAppStoreConnectAppId,
-      leaseUntil: undefined,
-      nextAttemptAt: undefined,
-      lastError: undefined,
-    });
-    return { status: "enqueued" as const, orphanStorageIds: [] };
+    await patchSubmission(
+      ctx,
+      row,
+      {
+        status: "ready",
+        reportId,
+        verifiedAppStoreConnectAppId: args.verifiedAppStoreConnectAppId,
+        leaseUntil: undefined,
+        nextAttemptAt: undefined,
+        lastError: undefined,
+      },
+      "transfer",
+    );
+    return null;
   },
 });
 

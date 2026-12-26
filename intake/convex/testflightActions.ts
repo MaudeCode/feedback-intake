@@ -19,30 +19,28 @@ import { buildTestFlightTitle, redactCrashLog, sanitizeComment } from "./lib/tes
 export const fetchSubmission = internalAction({
   args: { testflightId: v.id("testflightSubmissions") },
   returns: v.null(),
-  handler: async (ctx, { testflightId }) => {
+  handler: async (ctx, { testflightId }): Promise<null> => {
     const now = Date.now();
     const claimed = await ctx.runMutation(internal.testflight.beginFetch, { testflightId, now });
     if (!claimed.proceed) return null;
 
+    const fetchAttempt = { testflightId, attempt: claimed.attempts };
+    const fail = (errorCode: string) =>
+      ctx.runMutation(internal.testflight.recordFetchFailure, {
+        ...fetchAttempt,
+        errorCode,
+        now: Date.now(),
+      });
+
     const app = resolveApp(claimed.appSlug);
     const appConfig = resolveTestFlightConfig(app);
     if (isTestFlightGloballyDisabled() || !appConfig) {
-      await ctx.runMutation(internal.testflight.recordFetchFailure, {
-        testflightId,
-        errorCode: "testflight_disabled",
-        now: Date.now(),
-      });
-      return null;
+      return fail("testflight_disabled");
     }
 
     const credentials = readAppleApiCredentials();
     if (!credentials) {
-      await ctx.runMutation(internal.testflight.recordFetchFailure, {
-        testflightId,
-        errorCode: "missing_apple_credentials",
-        now: Date.now(),
-      });
-      return null;
+      return fail("missing_apple_credentials");
     }
 
     const fetched = await fetchTestFlightSubmission(
@@ -52,27 +50,15 @@ export const fetchSubmission = internalAction({
       now,
     );
     if (fetched.status === "not_found") {
-      if (claimed.attempts < 3) {
-        await ctx.runMutation(internal.testflight.recordFetchFailure, {
-          testflightId,
-          errorCode: "apple_http_404",
-          now: Date.now(),
-        });
-      } else {
-        await ctx.runMutation(internal.testflight.rejectSubmission, {
-          testflightId,
-          reason: "submission_not_found",
-        });
-      }
+      if (claimed.attempts < 3) return fail("apple_http_404");
+      await ctx.runMutation(internal.testflight.rejectSubmission, {
+        ...fetchAttempt,
+        reason: "submission_not_found",
+      });
       return null;
     }
     if (fetched.status === "error") {
-      await ctx.runMutation(internal.testflight.recordFetchFailure, {
-        testflightId,
-        errorCode: fetched.code,
-        now: Date.now(),
-      });
-      return null;
+      return fail(fetched.code);
     }
 
     // Independently confirm app ownership from Apple's build -> app relationship and bundle IDs.
@@ -86,17 +72,32 @@ export const fetchSubmission = internalAction({
       bundleCandidates.every((bundle) => bundle === appConfig.bundleId);
     if (!appIdMatches || !bundleMatches) {
       await ctx.runMutation(internal.testflight.rejectSubmission, {
-        testflightId,
+        ...fetchAttempt,
         reason: "app_mismatch",
       });
       return null;
     }
 
-    const uploadedStorageIds: Id<"_storage">[] = [];
-    const cleanupUploaded = async () => {
-      await Promise.all(
-        uploadedStorageIds.map((storageId) => ctx.storage.delete(storageId).catch(() => undefined)),
-      );
+    const storeAsset = async (blob: Blob) => {
+      const status = await ctx.runMutation(internal.testflight.reserveAsset, {
+        ...fetchAttempt,
+        bytes: blob.size,
+      });
+      if (status !== "reserved") {
+        if (status !== "stale") await fail(status);
+        return null;
+      }
+      const storageId = await ctx.storage.store(blob);
+      try {
+        const staged = await ctx.runMutation(internal.testflight.stageAsset, {
+          ...fetchAttempt,
+          storageId,
+        });
+        return staged ? storageId : null;
+      } catch (error) {
+        await ctx.storage.delete(storageId);
+        throw error;
+      }
     };
 
     try {
@@ -112,28 +113,17 @@ export const fetchSubmission = internalAction({
 
       if (claimed.submissionType === "screenshot") {
         if (fetched.submission.screenshotUrls.length === 0) {
-          await ctx.runMutation(internal.testflight.recordFetchFailure, {
-            testflightId,
-            errorCode: "missing_screenshot_assets",
-            now: Date.now(),
-          });
-          return null;
+          return fail("missing_screenshot_assets");
         }
         for (const [index, url] of fetched.submission.screenshotUrls.entries()) {
           const downloaded = await downloadTestFlightScreenshot(url);
           if (downloaded.status !== "ok") {
-            await cleanupUploaded();
-            await ctx.runMutation(internal.testflight.recordFetchFailure, {
-              testflightId,
-              errorCode: downloaded.code,
-              now: Date.now(),
-            });
-            return null;
+            return fail(downloaded.code);
           }
-          const storageId = await ctx.storage.store(
+          const storageId = await storeAsset(
             new Blob([downloaded.data], { type: "application/octet-stream" }),
           );
-          uploadedStorageIds.push(storageId);
+          if (!storageId) return null;
           attachments.push({
             index,
             contentType: downloaded.contentType,
@@ -145,13 +135,7 @@ export const fetchSubmission = internalAction({
       } else {
         const logResult = await fetchTestFlightCrashLog(credentials, claimed.submissionId, now);
         if (logResult.status === "error") {
-          await cleanupUploaded();
-          await ctx.runMutation(internal.testflight.recordFetchFailure, {
-            testflightId,
-            errorCode: logResult.code,
-            now: Date.now(),
-          });
-          return null;
+          return fail(logResult.code);
         }
         if (logResult.status === "found") {
           const redacted = redactCrashLog(
@@ -159,10 +143,10 @@ export const fetchSubmission = internalAction({
             fetched.submission.testerEmail ? [fetched.submission.testerEmail] : [],
           );
           const bytes = new TextEncoder().encode(redacted);
-          const storageId = await ctx.storage.store(
+          const storageId = await storeAsset(
             new Blob([bytes], { type: "text/plain; charset=utf-8" }),
           );
-          uploadedStorageIds.push(storageId);
+          if (!storageId) return null;
           crashLog = {
             storageId,
             bytes: bytes.byteLength,
@@ -217,8 +201,8 @@ export const fetchSubmission = internalAction({
         },
       };
 
-      const enqueued = await ctx.runMutation(internal.testflight.enqueueReport, {
-        testflightId,
+      await ctx.runMutation(internal.testflight.enqueueReport, {
+        ...fetchAttempt,
         verifiedAppStoreConnectAppId: appConfig.appStoreConnectAppId,
         payloadHash: await sha256(JSON.stringify(payload)),
         payload,
@@ -226,20 +210,8 @@ export const fetchSubmission = internalAction({
         ...(crashLog ? { crashLog } : {}),
         now: Date.now(),
       });
-      if (enqueued.orphanStorageIds.length > 0) {
-        await Promise.all(
-          enqueued.orphanStorageIds.map((storageId) =>
-            ctx.storage.delete(storageId).catch(() => undefined),
-          ),
-        );
-      }
     } catch {
-      await cleanupUploaded();
-      await ctx.runMutation(internal.testflight.recordFetchFailure, {
-        testflightId,
-        errorCode: "unexpected_fetch_error",
-        now: Date.now(),
-      });
+      return fail("unexpected_fetch_error");
     }
     return null;
   },
