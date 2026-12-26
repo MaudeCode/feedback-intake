@@ -40,7 +40,6 @@ async function fixture(enabled = true) {
   const deliveries: string[] = [];
   const results: (Awaited<ReturnType<Route["send"]>> | (() => ReturnType<Route["send"]>))[] = [];
   const route = (topic: string, environment: Route["environment"]): Route => ({
-    topic,
     environment,
     async send(device, expiration) {
       deliveries.push([topic, environment, device, expiration].join("/"));
@@ -379,28 +378,6 @@ test("a token gets at most one wake per 30 minutes however many of its buckets c
   expect(f.deliveries).toHaveLength(2);
   await f.tick(30);
   expect(f.deliveries).toHaveLength(2);
-});
-
-test("drops subscriptions stored without prefixes once, on the first start of version 1", async () => {
-  const f = await fixture();
-  expect(await f.post("register", registration)).toBe(204);
-  expect(await f.post("register", { ...follow, token: replacement, prefixes: ["0"] }, other)).toBe(
-    204,
-  );
-  // An older relay stored a registration without prefixes as [""], at user_version 0.
-  await f.restart(true, (path) => {
-    const db = new DatabaseSync(path);
-    db.exec("PRAGMA user_version=0");
-    db.close();
-  });
-  expect(await f.post("refresh", registration)).toBe(403);
-  expect(await f.post("register", registration)).toBe(204);
-  await f.restart();
-  expect(await f.bucketSignal(1, ["0"])).toBe(202);
-  await f.tick();
-  expect(f.deliveries.map((item) => item.split("/")[2]).sort()).toEqual(
-    [token, replacement].sort(),
-  );
 });
 
 test("a wrong storage key fails closed and leaves the subscription available to its owner", async () => {

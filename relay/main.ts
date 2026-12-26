@@ -32,9 +32,24 @@ export function readStartup(env: NodeJS.ProcessEnv) {
 }
 
 async function main() {
-  const relay = createRelay({ ...readStartup(process.env), now: Date.now });
+  const { clients, ...options } = readStartup(process.env);
+  const relay = createRelay({ ...options, now: Date.now });
+  const stop = new AbortController();
+  process.once("SIGTERM", () => stop.abort());
   relay.server.listen(8080, "0.0.0.0");
-  for await (const _ of setInterval(10000)) await relay.tick();
+  try {
+    for await (const _ of setInterval(10000, undefined, { signal: stop.signal })) {
+      if (stop.signal.aborted) break;
+      await relay.tick();
+    }
+  } catch (error) {
+    if (!stop.signal.aborted || !(error instanceof Error) || error.name !== "AbortError")
+      throw error;
+  } finally {
+    // An in-flight delivery can still write to SQLite until its tick finishes.
+    await new Promise((resolve) => relay.server.close(resolve));
+    await Promise.all(clients.map((client) => client.close()));
+  }
 }
 if (import.meta.main) {
   process.on("uncaughtException", fail);

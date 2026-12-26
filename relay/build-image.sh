@@ -24,3 +24,9 @@ for attempt in {1..60}; do
 done
 test "$(docker inspect --format '{{.State.Health.Status}}' "$container")" = healthy
 docker exec "$container" node smoke.ts verify
+docker stop --signal SIGTERM "$container" >/dev/null
+status=$(docker wait "$container")
+if [[ "$status" != 0 ]]; then
+  echo "relay exited with status $status after SIGTERM, expected 0" >&2
+  exit 1
+fi

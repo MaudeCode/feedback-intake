@@ -65,6 +65,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       clearPrefixes: db.prepare("DELETE FROM prefixes WHERE sub=?"),
       addPrefix: db.prepare("INSERT OR IGNORE INTO prefixes VALUES (?,?)"),
       enqueue: db.prepare("INSERT OR IGNORE INTO wake VALUES (?)"),
+      enqueuePrefix: db.prepare("INSERT OR IGNORE INTO wake SELECT sub FROM prefixes WHERE tag=?"),
       dequeue: db.prepare("DELETE FROM wake WHERE sub=?"),
       queued: db.prepare(
         "SELECT subs.id,handle,sealed FROM wake JOIN subs ON subs.id=wake.sub WHERE app=?",
@@ -141,15 +142,6 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
         if (row) read(String(row.app), row);
       }
       db.prepare(`DELETE FROM subs WHERE ${removed}`).run(...ids);
-      // Before version 1 a registration without prefixes was stored as [""]; drop all of those
-      // once. A device that registered [""] itself registers again on its next refresh.
-      if (!(db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version) {
-        for (const row of db.prepare("SELECT id,app,handle,sealed FROM subs").all()) {
-          const { prefixes } = read(String(row.app), row)!.sub;
-          if (prefixes.length === 1 && prefixes[0] === "") s.remove.run(row.id);
-        }
-        db.exec("PRAGMA user_version=1");
-      }
     });
   } catch (error) {
     db.close();
@@ -179,8 +171,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       for (const bucket of buckets)
         for (let depth = 0; depth <= bucket.length; depth++)
           tags.add(tag("prefix", app, bucket.slice(0, depth)).toString("hex"));
-      const lookup = db.prepare("INSERT OR IGNORE INTO wake SELECT sub FROM prefixes WHERE tag=?");
-      for (const value of tags) lookup.run(Buffer.from(value, "hex"));
+      for (const value of tags) s.enqueuePrefix.run(Buffer.from(value, "hex"));
     },
     queued: (app: string) => s.queued.all(app).map((row) => read(app, row)!),
     all: (app: string) => s.all.all(app).map((row) => read(app, row)!),
