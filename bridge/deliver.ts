@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   digestHeader,
   type DropReason,
@@ -13,6 +12,7 @@ import {
   description,
   type FeedbackReport,
   type Outcome,
+  sha256Hex,
   type TestFlightMetadata,
   ticketTitle,
   tierLabel,
@@ -54,10 +54,29 @@ export async function download(response: Response, limit: number): Promise<Buffe
   let total = 0;
   for await (const chunk of response.body ?? []) {
     total += chunk.length;
+    // Returning early closes the async iterator, cancelling the response stream.
     if (total > limit) return undefined;
     chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks);
+}
+
+async function downloadVerified(
+  url: string,
+  token: string,
+  expectedBytes: number,
+  expectedSha256: string,
+  timeout?: number,
+): Promise<Buffer | undefined> {
+  const response = await request(url, token, undefined, timeout);
+  const data = await download(response, expectedBytes);
+  if (!data || data.length !== expectedBytes || sha256Hex(data) !== expectedSha256)
+    return undefined;
+  return data;
+}
+
+function reportUrl(source: SourceConfig, reportId: string, suffix: string): string {
+  return `${source.relayUrl}/v1/feedback/${encodeURIComponent(reportId)}/${suffix}`;
 }
 
 async function sanitized(
@@ -91,10 +110,7 @@ async function sanitized(
     throw new Error();
   }
   const data = await download(response, length);
-  if (
-    data?.length !== length ||
-    createHash("sha256").update(data).digest("hex") !== response.headers.get(digestHeader)
-  ) {
+  if (data?.length !== length || sha256Hex(data) !== response.headers.get(digestHeader)) {
     throw new Error();
   }
   const kept = type as OutputType;
@@ -126,18 +142,14 @@ async function collect(
       });
       continue;
     }
-    const response = await request(
-      `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/attachments/${index}`,
+    const input = await downloadVerified(
+      reportUrl(source, report.reportId, `attachments/${index}`),
       source.operatorToken,
-      undefined,
+      attachment.bytes,
+      attachment.sha256,
       120_000,
     );
-    const input = await download(response, attachment.bytes);
-    if (
-      !input ||
-      input.length !== attachment.bytes ||
-      createHash("sha256").update(input).digest("hex") !== attachment.sha256
-    ) {
+    if (!input) {
       outcomes.push({ index, dropped: "failed validation", source: "transfer" });
       continue;
     }
@@ -173,7 +185,7 @@ async function verifyKanvilTestFlightDelivery(
     receipt.id !== ticket.id ||
     receipt.key !== ticket.key ||
     receipt.projectId !== source.kanvilProjectId ||
-    receipt.descriptionSha256 !== createHash("sha256").update(ticket.description).digest("hex")
+    receipt.descriptionSha256 !== sha256Hex(ticket.description)
   ) {
     throw new Error("Kanvil intake receipt mismatch");
   }
@@ -189,7 +201,7 @@ async function verifyKanvilTestFlightDelivery(
     sha256: string;
   }> = [];
   for (const file of expectedFiles) {
-    const sha256 = createHash("sha256").update(file.data).digest("hex");
+    const sha256 = sha256Hex(file.data);
     const match = stored.find((entry) => entry?.name === file.name);
     if (!match) throw new Error("Kanvil attachment missing on read-back");
     if (typeof match.contentType === "string" && match.contentType !== file.contentType) {
@@ -278,18 +290,13 @@ export async function deliverSource(
         if (!report.hasCrashLog || !report.crashLogBytes || !report.crashLogSha256) {
           throw new Error("TestFlight crash log metadata missing");
         }
-        const logResponse = await request(
-          `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/crash-log`,
+        const data = await downloadVerified(
+          reportUrl(source, report.reportId, "crash-log"),
           source.operatorToken,
+          report.crashLogBytes,
+          report.crashLogSha256,
         );
-        const data = await download(logResponse, report.crashLogBytes);
-        if (
-          !data ||
-          data.length !== report.crashLogBytes ||
-          createHash("sha256").update(data).digest("hex") !== report.crashLogSha256
-        ) {
-          throw new Error("TestFlight crash log verification failed");
-        }
+        if (!data) throw new Error("TestFlight crash log verification failed");
         kept.push({ name: "testflight-crash-log.txt", contentType: "text/plain", data });
       }
       stage = "ticket_creation";
@@ -318,7 +325,7 @@ export async function deliverSource(
         stage = "attachment_transfer";
         if (report.hasDiagnosticReports) {
           const diagResponse = await request(
-            `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/diagnostic-reports`,
+            reportUrl(source, report.reportId, "diagnostic-reports"),
             source.operatorToken,
           );
           const data = await download(diagResponse, 2 * 1024 * 1024);
@@ -357,24 +364,20 @@ export async function deliverSource(
         throw new Error();
       }
       stage = "acknowledgement";
-      const ack = await request(
-        `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/ack`,
-        source.operatorToken,
-        {
-          ticketKey: ticket.key,
-          ...(verification ? { verification } : {}),
-          ...(report.requiresInboxIdentity
-            ? { inbox: { ticketId: ticket.id, kanvilProjectId: source.kanvilProjectId } }
-            : {}),
-        },
-      );
+      const ack = await request(reportUrl(source, report.reportId, "ack"), source.operatorToken, {
+        ticketKey: ticket.key,
+        ...(verification ? { verification } : {}),
+        ...(report.requiresInboxIdentity
+          ? { inbox: { ticketId: ticket.id, kanvilProjectId: source.kanvilProjectId } }
+          : {}),
+      });
       await ack.body?.cancel();
     } catch {
       console.error(`Feedback bridge: delivery failed at ${stage}`);
       failed = true;
       try {
         const deferred = await request(
-          `${source.relayUrl}/v1/feedback/${encodeURIComponent(report.reportId)}/defer`,
+          reportUrl(source, report.reportId, "defer"),
           source.operatorToken,
           { failureStage: stage },
         );

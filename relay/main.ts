@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { setInterval } from "node:timers/promises";
 import { configure } from "./provider.ts";
-import { createRelay } from "./relay.ts";
+import { createRelay, validSecret } from "./relay.ts";
 
 function fail(): never {
   console.error("Relay unavailable. Check configuration, storage and listener.");
@@ -18,7 +18,7 @@ export function readStartup(env: NodeJS.ProcessEnv) {
   )
     throw new Error("invalid relay environment");
   const key = readFileSync(WAKE_KEY_FILE, "utf8").trim();
-  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("invalid storage key");
+  if (!validSecret(key)) throw new Error("invalid storage key");
   const { apps, clients } = configure(readFileSync(WAKE_CONFIG_FILE, "utf8"));
   if (apps.some((app) => app.signalKey.toString("hex") === key))
     throw new Error("storage key reused");

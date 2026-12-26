@@ -54,6 +54,10 @@ export type FeedbackReport = {
   crashLogSha256?: string;
 };
 
+export function sha256Hex(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
 function fenced(text: string): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map(([run]) => run.length));
   const fence = "`".repeat(longest + 1);
@@ -111,7 +115,7 @@ export function description(report: FeedbackReport, outcomes: Outcome[], appId?:
       : report.publisherId
         ? [["Publisher ID", report.publisherId]]
         : payload.installId
-          ? [["Install SHA-256", createHash("sha256").update(payload.installId).digest("hex")]]
+          ? [["Install SHA-256", sha256Hex(payload.installId)]]
           : []) as Array<[string, string | undefined]>),
     ["Client platform", payload.client.platform],
     ["App version", payload.client.appVersion],
