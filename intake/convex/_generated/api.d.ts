@@ -32,7 +32,6 @@ import type * as lib_feedback from "../lib/feedback.js";
 import type * as lib_storage from "../lib/storage.js";
 import type * as lib_streams from "../lib/streams.js";
 import type * as lib_testflight from "../lib/testflight.js";
-import type * as lib_updates from "../lib/updates.js";
 import type * as testflight from "../testflight.js";
 import type * as testflightActions from "../testflightActions.js";
 
@@ -63,7 +62,6 @@ declare const fullApi: ApiFromModules<{
   "lib/storage": typeof lib_storage;
   "lib/streams": typeof lib_streams;
   "lib/testflight": typeof lib_testflight;
-  "lib/updates": typeof lib_updates;
   testflight: typeof testflight;
   testflightActions: typeof testflightActions;
 }>;

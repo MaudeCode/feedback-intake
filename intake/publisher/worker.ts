@@ -1,5 +1,5 @@
 import { createHmac, createPrivateKey, createPublicKey } from "node:crypto";
-import { dummyFeedbackUpdate, sealFeedbackUpdate } from "../convex/lib/updates.ts";
+import { dummyFeedbackUpdate, sealFeedbackUpdate, slots } from "./updates.ts";
 import { cachedOutcome, reconcile, uuid, type Evidence, type Outcome } from "./milestones.ts";
 import type { internal } from "../convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
@@ -256,7 +256,7 @@ export async function publish(
       const envelope = await sealFeedbackUpdate(
         { ...entry, appSlug },
         publisher,
-        { previousRevision: generation - 1, revision: generation, payload, padded: true },
+        { revision: generation, payload },
         now,
       );
       if (!envelope) throw new Error("Receipt retired");
@@ -274,7 +274,7 @@ export async function publish(
     if (!stale && bucket.committed) continue;
     generation++;
     const dummies = [];
-    for (let n = 0; n < 64; n++) dummies.push(await dummyFeedbackUpdate(c.keyId));
+    for (let n = 0; n < slots; n++) dummies.push(await dummyFeedbackUpdate(c.keyId));
     await intake("commit", {
       generation,
       observedAt,
