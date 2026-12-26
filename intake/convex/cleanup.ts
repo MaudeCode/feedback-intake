@@ -6,16 +6,20 @@ import { internalMutation, type MutationCtx } from "./_generated/server";
 import {
   deleteAttachments,
   deleteBlob,
-  deleteCrashLog,
-  deleteDiagnosticReports,
+  deleteDiagnosticChunks,
+  diagnosticChunks,
   followFor,
 } from "./feedback";
 import { configuredApps } from "./lib/apps";
-import { longestBudgetWindowMs } from "./lib/budget";
+import { addStoredBytes, longestBudgetWindowMs } from "./lib/budget";
 import { bucketKey } from "./lib/feed";
+import { patchSubmission } from "./testflight";
 import { retryDelayMs } from "./lib/testflight";
 
 const batchSize = 100;
+// Reads include the documents Convex loads on delete. Reserve room for both scans and writes.
+const diagBatchSize = 8;
+const reportBatchSize = 20;
 const day = 24 * 60 * 60 * 1_000;
 
 async function resetTestFlightSubmissionForRefetch(
@@ -27,7 +31,7 @@ async function resetTestFlightSubmissionForRefetch(
   const submission = await ctx.db.get(submissionId);
   if (!submission || submission.status !== "ready") return;
   const nextAttemptAt = now + retryDelayMs(submission.attempts);
-  await ctx.db.patch(submission._id, {
+  await patchSubmission(ctx, submission, {
     status: "fetch_failed",
     reportId: undefined,
     lastError: errorCode,
@@ -68,23 +72,23 @@ export const prune = internalMutation({
         .withIndex("by_status_and_delivered_at", (query) =>
           query.eq("status", "delivered").lt("deliveredAt", now - 7 * day),
         )
-        .take(batchSize),
+        .take(reportBatchSize),
       ctx.db
         .query("feedbackReports")
         .withIndex("by_status_and_created_at", (query) =>
           query.eq("status", "pending").lt("createdAt", now - 30 * day),
         )
-        .take(batchSize),
+        .take(reportBatchSize),
       ctx.db
         .query("feedbackAttachments")
         .withIndex("by_status_and_created_at", (query) =>
           query.eq("status", "stored").lt("createdAt", now - 7 * day),
         )
-        .take(batchSize),
+        .take(reportBatchSize),
       ctx.db
         .query("feedbackDiagnosticChunks")
         .withIndex("by_created_at", (query) => query.lt("createdAt", now - 7 * day))
-        .take(batchSize),
+        .take(diagBatchSize),
       ctx.db
         .query("rateLimits")
         .withIndex("by_window_started_at", (query) =>
@@ -119,14 +123,14 @@ export const prune = internalMutation({
 
     const requeuedReportIds = new Set<Id<"feedbackReports">>();
     let deletedCount = 0;
+    let released = 0;
 
     for (const attachment of staleAttachments) {
       if (requeuedReportIds.has(attachment.reportId)) continue;
       const report = await ctx.db.get(attachment.reportId);
       if (report?.status === "pending" && report.testflightSubmissionId) {
         requeuedReportIds.add(report._id);
-        await deleteAttachments(ctx, report._id);
-        if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+        released += await deleteAttachments(ctx, report);
         await ctx.db.delete(report._id);
         deletedCount += 1;
         await resetTestFlightSubmissionForRefetch(
@@ -137,33 +141,34 @@ export const prune = internalMutation({
         );
         continue;
       }
-      await deleteBlob(ctx, attachment);
+      released += await deleteBlob(ctx, attachment);
       await ctx.db.patch(attachment._id, { status: "missing", storageId: undefined });
     }
-    const staleDiagReports = new Set(staleDiagChunks.map((chunk) => chunk.reportId));
-    for (const reportId of staleDiagReports) {
-      await deleteDiagnosticReports(ctx, reportId);
+    released += await deleteDiagnosticChunks(ctx, staleDiagChunks);
+    for (const reportId of new Set(staleDiagChunks.map((chunk) => chunk.reportId))) {
+      if (await diagnosticChunks(ctx, reportId).first()) continue;
       const report = await ctx.db.get(reportId);
       if (report?.hasDiagnosticReports)
         await ctx.db.patch(reportId, { hasDiagnosticReports: undefined });
     }
 
-    const activePendingReports = pendingReports.filter(
-      (report) => !requeuedReportIds.has(report._id),
+    // Chunks share the report creation time and expire before either report retention limit.
+    // Defer flagged parents while the expiry scan still has pages, never fan out per report.
+    const moreDiagnostics = staleDiagChunks.length === diagBatchSize;
+    const expiredReports = [...deliveredReports, ...pendingReports].filter(
+      (report) =>
+        !requeuedReportIds.has(report._id) && !(moreDiagnostics && report.hasDiagnosticReports),
     );
     const documents = [
       ...expiredFollows,
       ...challenges,
-      ...deliveredReports,
-      ...activePendingReports,
+      ...expiredReports,
       ...rateLimits,
       ...cleanedTestFlight,
       ...rejectedTestFlight,
     ];
-    for (const report of [...deliveredReports, ...activePendingReports]) {
-      await deleteAttachments(ctx, report._id);
-      if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
-      if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+    for (const report of expiredReports) {
+      released += await deleteAttachments(ctx, report);
       if (report.status === "pending" && !report.testflightSubmissionId) {
         const follow = await followFor(ctx, report.appSlug, report.requestId);
         if (follow && follow.expiresAt > now) await ctx.db.delete(follow._id);
@@ -179,19 +184,16 @@ export const prune = internalMutation({
     }
     for (const document of documents) await ctx.db.delete(document._id);
     deletedCount += documents.length;
+    await addStoredBytes(ctx, -released);
 
     if (
-      [
-        expiredFollows,
-        challenges,
-        deliveredReports,
-        pendingReports,
-        staleAttachments,
-        staleDiagChunks,
-        rateLimits,
-        cleanedTestFlight,
-        rejectedTestFlight,
-      ].some((rows) => rows.length === batchSize) ||
+      [expiredFollows, challenges, rateLimits, cleanedTestFlight, rejectedTestFlight].some(
+        (rows) => rows.length === batchSize,
+      ) ||
+      [deliveredReports, pendingReports, staleAttachments].some(
+        (rows) => rows.length === reportBatchSize,
+      ) ||
+      moreDiagnostics ||
       unbucketed.length >= batchSize
     ) {
       await ctx.scheduler.runAfter(0, internal.cleanup.prune, {});

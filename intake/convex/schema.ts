@@ -39,6 +39,11 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_app_and_key_id", ["appSlug", "keyId"]),
 
+  testflightQueueCounts: defineTable({
+    appSlug: v.string(),
+    counts: v.record(v.string(), v.number()),
+  }).index("by_app", ["appSlug"]),
+
   testflightSubmissions: defineTable({
     appSlug: v.string(),
     submissionType: testflightSubmissionTypeValidator,
@@ -63,6 +68,8 @@ export default defineSchema({
     ticketId: v.optional(v.string()),
     kanvilProjectId: v.optional(v.string()),
     receivedAt: v.number(),
+    // Active rows included in testflightQueueCounts carry their phase start time.
+    pendingSince: v.optional(v.number()),
     verifiedAt: v.optional(v.number()),
     cleanedAt: v.optional(v.number()),
     attempts: v.number(),
@@ -74,6 +81,9 @@ export default defineSchema({
   })
     .index("by_app_type_submission", ["appSlug", "submissionType", "submissionId"])
     .index("by_status_and_next_attempt", ["status", "nextAttemptAt"])
+    .index("by_status_and_lease_until", ["status", "leaseUntil"])
+    .index("by_status_and_pending_since", ["status", "pendingSince"])
+    .index("by_app_status_and_pending_since", ["appSlug", "status", "pendingSince"])
     .index("by_app_and_status", ["appSlug", "status"])
     .index("by_status_and_received_at", ["status", "receivedAt"]),
 
@@ -128,6 +138,7 @@ export default defineSchema({
     installHash: v.optional(v.string()),
     payload: payloadValidator,
     hasDiagnosticReports: v.optional(v.boolean()),
+    requiresInboxIdentity: v.optional(v.boolean()),
     crashLogStorageId: v.optional(v.id("_storage")),
     crashLogBytes: v.optional(v.number()),
     crashLogSha256: v.optional(v.string()),

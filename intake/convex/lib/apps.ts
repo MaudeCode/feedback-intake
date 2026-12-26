@@ -60,12 +60,21 @@ function parseTestFlightConfig(raw: unknown): TestFlightAppConfig | undefined {
   };
 }
 
+let cachedApps: { raw: string | undefined; apps: ReadonlyMap<string, AppDefinition> } | undefined;
+
+export function configuredApps(
+  raw = process.env.INTAKE_APPS_JSON,
+): ReadonlyMap<string, AppDefinition> {
+  if (!cachedApps || cachedApps.raw !== raw) cachedApps = { raw, apps: parseApps(raw) };
+  return cachedApps.apps;
+}
+
 /**
  * Parses `INTAKE_APPS_JSON`: a JSON array of app definitions such as
  * `{ "appId": "xenon", "appleAppIds": ["TEAM.dev.kil.xenon"], "anonymousVerifiedReports": true, "testflight": { ... } }`.
  * Returns an empty map when unset or malformed so unconfigured deployments refuse requests cleanly.
  */
-export function configuredApps(raw = process.env.INTAKE_APPS_JSON): Map<string, AppDefinition> {
+function parseApps(raw: string | undefined) {
   const apps = new Map<string, AppDefinition>();
   const trimmed = raw?.trim();
   if (!trimmed) return apps;
