@@ -14,6 +14,33 @@ pnpm install --frozen-lockfile
 git config core.hooksPath .githooks
 ```
 
+## Deploying intake address limits
+
+Leave `INTAKE_CLIENT_ADDRESS_SOURCE` unset in production until you verify the proxy chain.
+Choosing a proxy address or a missing header can make **all new installs of an app
+share one 10-challenge-per-hour budget**. Further registrations then receive HTTP 429.
+Unverified feedback allows five reports per address per app per hour.
+
+On a development Convex deployment behind the same proxies, compare the address
+headers received from two networks with known, distinct public addresses. Repeat
+with forged forwarding headers. Select a source only if it matches the real caller
+on both networks and the supplied values cannot change it. Record only the header
+name, position and result. Never log addresses. If none qualifies, leave it unset.
+
+- `cf-connecting-ip` uses only `CF-Connecting-IP`.
+- `x-forwarded-for-first` and `x-forwarded-for-last` use only the first or last
+  nonempty entry in `X-Forwarded-For`, respectively.
+- With a selected source, missing or empty values share the `unknown` budget.
+  Unset or unrecognized settings preserve the existing order of `CF-Connecting-IP`,
+  the first `X-Forwarded-For` entry, then `X-Real-IP`. Missing addresses skip the
+  address limit. App-wide limits still apply.
+
+Set a private random `RATE_LIMIT_IP_PEPPER` in Convex for HMAC-SHA256 address keys.
+It defaults to `FEEDBACK_OPERATOR_TOKEN_SHA256`. Changing the effective key starts
+fresh address budgets. Without either key, challenges and feedback still work for
+configured apps, but known addresses have no address budget and operator access
+remains disabled. Attested submissions omit the address digest entirely.
+
 ## Anonymous verified reports
 
 An app entry in `INTAKE_APPS_JSON` can set `"anonymousVerifiedReports": true`. For that app, App Attest verified iOS reports keep no installation or App Attest identifier:

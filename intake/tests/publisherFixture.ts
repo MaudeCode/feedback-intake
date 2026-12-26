@@ -3,8 +3,17 @@ import { expect, vi } from "vitest";
 import { publish } from "../publisher/worker";
 import type { Evidence, Outcome } from "../publisher/milestones";
 import { internal } from "../convex/_generated/api";
-import { makeReport, registerDevice, xenonAppleId, now } from "./intakeFixture";
+import { type Backend, makeReport, registerDevice, xenonAppleId, now } from "./intakeFixture";
 import { followRequest, setupFollow, root } from "./followFixture";
+
+export function publisherPost(backend: Backend) {
+  return (operation: string, body?: unknown) =>
+    backend.fetch("/v1/publisher/xenon/" + operation, {
+      method: "POST",
+      headers: { authorization: "Bearer publisher" },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+}
 
 export async function publisherSetup(count = 1) {
   const { backend, submit, ack, revoke } = await setupFollow();

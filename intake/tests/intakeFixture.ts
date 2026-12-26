@@ -28,6 +28,8 @@ beforeEach(async () => {
   vi.useFakeTimers({ now });
   authority = await createAuthority(now);
   vi.stubEnv("FEEDBACK_OPERATOR_TOKEN_SHA256", operatorHash);
+  vi.stubEnv("INTAKE_CLIENT_ADDRESS_SOURCE", undefined);
+  vi.stubEnv("RATE_LIMIT_IP_PEPPER", undefined);
   vi.stubEnv("INTAKE_APPS_JSON", appsConfig());
   trustAuthority(authority);
   vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", undefined);
@@ -99,7 +101,7 @@ export async function registerDevice(backend: Backend, appSlug: string, appleApp
   expect((await register()).status).toBe(200);
   return {
     device,
-    async submit(payload: unknown) {
+    async submit(payload: unknown, headers: Record<string, string> = {}) {
       const body = JSON.stringify(payload);
       const path = `/v1/apps/${appSlug}/feedback`;
       const bodyHash = createHash("sha256").update(body).digest("base64url");
@@ -107,6 +109,7 @@ export async function registerDevice(backend: Backend, appSlug: string, appleApp
       return await backend.fetch(path, {
         method: "POST",
         headers: {
+          ...headers,
           "content-type": "application/json",
           "x-feedback-key-id": device.keyId,
           "x-feedback-assertion": assertion,

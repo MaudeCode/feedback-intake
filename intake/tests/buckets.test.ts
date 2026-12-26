@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { internal } from "../convex/_generated/api";
 import { createBackend, type Backend, now, operatorToken } from "./intakeFixture";
 import { root, day, setupFollow } from "./followFixture";
-import { publisherSetup } from "./publisherFixture";
+import { publisherPost, publisherSetup } from "./publisherFixture";
 
 describe("feed buckets", () => {
   const bucketOf = (publicKey: string, depth: number) =>
@@ -47,12 +47,7 @@ describe("feed buckets", () => {
 
   // Commits buckets the way the publisher does, with real-shaped synthetic entries.
   function bucketPublisher(backend: Backend) {
-    const post = async (operation: string, body?: unknown) =>
-      backend.fetch("/v1/publisher/xenon/" + operation, {
-        method: "POST",
-        headers: { authorization: "Bearer publisher" },
-        ...(body !== undefined && { body: JSON.stringify(body) }),
-      });
+    const post = publisherPost(backend);
     const real = new Map<string, string>();
     async function commit(bucket: string) {
       const scan = await (await post("scan", { bucket })).json();

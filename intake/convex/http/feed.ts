@@ -25,7 +25,11 @@ export const readFeed = httpAction(async (ctx, request) => {
     !resolveApp(match[1])?.allowFollowing
   )
     return json(404, {});
-  if (url.search || request.headers.has("cookie") || request.headers.has("authorization"))
+  if (
+    url.href.includes("?") ||
+    request.headers.has("cookie") ||
+    request.headers.has("authorization")
+  )
     return json(400, {});
   const appSlug = match[1];
   const prefix = match[2];
