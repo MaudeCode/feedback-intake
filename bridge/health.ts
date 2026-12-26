@@ -128,12 +128,7 @@ async function aggregateDeliveryStatus(monitor: HealthMonitor) {
 
 const deliveryStatusCacheMs = 5_000;
 
-export function closeServer(http: Server): Promise<void> {
-  return new Promise((resolve, reject) => {
-    http.close((error) => (error ? reject(error) : resolve()));
-    http.closeAllConnections();
-  });
-}
+export { closeServer } from "./closeServer.ts";
 
 export function serveHealth(
   port: number,
