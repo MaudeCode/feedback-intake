@@ -88,11 +88,28 @@ private final class RecordedTransport: @unchecked Sendable {
 }
 
 final class FeedbackIntakeClientTests: XCTestCase {
-    func testAcceptancePreservesFollowDecision() throws {
-        let wire = Data(#"{"reportId":"abcdefgh1234","follow":"accepted"}"#.utf8)
-        let response = try JSONDecoder().decode(FeedbackAcceptedResponse.self, from: wire)
-        let forwarded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(response)) as? [String: String]
-        XCTAssertEqual(forwarded?["follow"], "accepted")
+    func testUserMessagesExplainHowToRecover() {
+        let wait = Duration.seconds(120).formatted(.units(allowed: [.minutes], width: .wide))
+        let unavailable = "Reports are unavailable right now. Nothing was sent, and your draft is kept."
+        let cases: [(Error, String)] = [
+            (FeedbackRefusal.rateLimited(seconds: 120), "Too many reports from this device. Try again in \(wait)."),
+            (FeedbackRefusal.rateLimited(seconds: nil), "Too many reports from this device. Try again later."),
+            (FeedbackRefusal.invalid, "The report service could not accept this report. Edit it and send again."),
+            (FeedbackRefusal.conflict, "This report may already have arrived. Send it again to file it as a new report."),
+            (FeedbackRefusal.unavailable, unavailable),
+            (URLError(.notConnectedToInternet), unavailable),
+            (FeedbackAttestor.UnsupportedError(), "This device could not be verified, so nothing was sent. Your draft is kept; try again."),
+        ]
+        for (error, message) in cases {
+            XCTAssertEqual(FeedbackClient.userMessage(for: error), message, "\(error)")
+        }
+    }
+
+    func testUTF16PrefixKeepsWholeCharacters() {
+        XCTAssertEqual("A😀B".utf16Prefix(2), "A")
+        XCTAssertEqual("A😀B".utf16Prefix(3), "A😀")
+        XCTAssertEqual("👩‍💻!".utf16Prefix(4), "")
+        XCTAssertEqual("👩‍💻!".utf16Prefix(5), "👩‍💻")
     }
 
     func testEndpointParsingAndPaths() {
@@ -184,6 +201,14 @@ final class FeedbackIntakeClientTests: XCTestCase {
         let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
         XCTAssertNil(exif?[kCGImagePropertyExifUserComment])
 
+        let png = try XCTUnwrap(FeedbackImagePreparer.prepare(sourceData as Data, format: .png, maxPixelSize: 32))
+        XCTAssertEqual(png.image.contentType, "image/png")
+        let pngSource = try XCTUnwrap(CGImageSourceCreateWithData(png.data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(pngSource) as String?, UTType.png.identifier)
+        for (limit, fits) in [(png.data.count, true), (png.data.count - 1, false)] {
+            let result = FeedbackImagePreparer.prepare(sourceData as Data, format: .png, maxPixelSize: 32, maxBytes: limit)
+            XCTAssertEqual(result != nil, fits)
+        }
         XCTAssertNil(FeedbackImagePreparer.prepare(Data("not-an-image".utf8)))
     }
 
@@ -390,12 +415,77 @@ private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
 }
 
 extension FeedbackIntakeClientTests {
-    private func followClient(_ transport: RecordedTransport) -> (FeedbackClient, FeedbackAttestor) {
+    private func followClient(
+        _ transport: RecordedTransport, device: FakeDeviceAttestation = FakeDeviceAttestation()
+    ) -> (FeedbackClient, FeedbackAttestor) {
         let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon")!
         let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
         let keys = InMemoryKeyStore()
         keys.set("attested", forKey: "feedbackAttestKey.xenon.intake.example.com")
-        return (client, FeedbackAttestor(device: FakeDeviceAttestation(), client: client, keyStore: keys))
+        return (client, FeedbackAttestor(device: device, client: client, keyStore: keys))
+    }
+
+    func testDeliveryMapsDefinitiveHTTPFailuresWithoutRetrying() async {
+        let cases: [(Int, FeedbackRefusal)] = [
+            (400, .invalid), (410, .invalid), (404, .unavailable), (503, .unavailable), (409, .conflict),
+        ]
+        for (status, expected) in cases {
+            let transport = RecordedTransport([{ _ in (Data(), status, [:]) }])
+            let (client, attestor) = followClient(transport)
+            let outcome = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
+            switch outcome {
+            case .conflict: XCTAssertEqual(expected, .conflict)
+            case .refused(let reason, unconfirmed: false):
+                XCTAssertNotEqual(expected, .conflict)
+                XCTAssertEqual(reason, expected, "HTTP \(status)")
+            default: XCTFail("HTTP \(status) returned \(outcome)")
+            }
+            XCTAssertEqual(transport.requests.count, 1)
+        }
+    }
+
+    func testUnsupportedDeviceStopsBeforeSending() async {
+        let transport = RecordedTransport([])
+        let (client, attestor) = followClient(transport, device: FakeDeviceAttestation(isSupported: false))
+        let outcome = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
+        guard case .unconfirmed(let error) = outcome else { return XCTFail("Unexpected outcome \(outcome)") }
+        XCTAssertTrue(error is FeedbackAttestor.UnsupportedError)
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testRefusedUploadDropsOnlyTheAttachment() async {
+        let transport = RecordedTransport([
+            { _ in (Data(#"{"reportId":"abcdefgh123","attachments":[{"index":0,"status":"accepted","uploadToken":"token"}]}"#.utf8), 202, [:]) },
+            { _ in (Data(), 410, [:]) },
+        ])
+        let (client, attestor) = followClient(transport)
+        let outcome = await client.deliver(body: Data("{}".utf8), attachments: [Data("photo".utf8)], attestor: attestor)
+        guard case .confirmed(let result) = outcome else { return XCTFail("Unexpected outcome \(outcome)") }
+        XCTAssertEqual(transport.requests.map(\.httpMethod), ["POST", "PUT"])
+        XCTAssertEqual(result.droppedAttachments, 1)
+    }
+
+    func testFollowRequiresIOSAndHonorsServerOptOut() async throws {
+        let transport = RecordedTransport([
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in (Data(#"{"reportId":"abcdefgh123","follow":"withoutFollow"}"#.utf8), 202, [:]) },
+        ])
+        let (client, attestor) = followClient(transport)
+        let store = ReceiptVault()
+        let web = FeedbackSubmissionPayload(kind: .bug, title: "Web", body: "Detail", client: .init(platform: "web"))
+        guard case .refused(.invalid, unconfirmed: false) = await client.deliverFollowing(
+            web, attachments: [], attestor: attestor, store: store
+        ) else { return XCTFail("Non-iOS follow must be refused locally") }
+        XCTAssertTrue(transport.requests.isEmpty)
+
+        let ios = FeedbackSubmissionPayload(kind: .bug, title: "iOS", body: "Detail", client: .init())
+        guard case .confirmed(let result) = await client.deliverFollowing(
+            ios, attachments: [], attestor: attestor, store: store
+        ) else { return XCTFail("The report should be accepted without updates") }
+        let body = try XCTUnwrap(transport.requests.last?.httpBody)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertNotNil(wire["follow"])
+        XCTAssertEqual(result.follow, .withoutFollow)
     }
 
     func testReceiptSurvivesLostResponsePartialUploadAndRelaunch() async throws {
@@ -410,9 +500,15 @@ extension FeedbackIntakeClientTests {
             { _ in throw URLError(.networkConnectionLost) },
         ])
         let (client, attestor) = followClient(first)
-        guard case .unconfirmed = await client.deliverFollowing(payload, attachments: [image], attestor: attestor, store: store)
-        else { return XCTFail("An interrupted upload must be retryable") }
+        guard case .unconfirmed(let error) = await client.deliverFollowing(
+            payload, attachments: [image], attestor: attestor, store: store,
+            now: { Date(timeIntervalSince1970: 1_800_000_000.125) }
+        ) else { return XCTFail("An interrupted upload must be retryable") }
+        XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
         let body = try XCTUnwrap(first.requests[1].httpBody)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let follow = try XCTUnwrap(wire["follow"] as? [String: Any])
+        XCTAssertEqual(follow["issuedAt"] as? Int64, 1_800_000_000_125)
         XCTAssertEqual(first.requests[2].httpBody, body)
         let retry = RecordedTransport([
             { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted","attachments":[{"index":0,"status":"stored"}]}"#.utf8), 202, [:]) },
@@ -465,6 +561,9 @@ extension FeedbackIntakeClientTests {
         try await relaunched.revokeFollow(requestId: payload.requestId, store: store)
         XCTAssertThrowsError(try relaunched.updateReader(requestId: payload.requestId, after: 0, store: store))
         XCTAssertNoThrow(try relaunched.updateReader(requestId: second.requestId, after: 0, store: store))
+        try await relaunched.revokeFollow(requestId: payload.requestId, store: store)
+        try await relaunched.revokeFollow(requestId: UUID().uuidString, store: store)
+        XCTAssertEqual(retry.requests.count, 6)
         let revoke = retry.requests[5]
         XCTAssertEqual(revoke.url?.absoluteString, "https://intake.example.com/v1/apps/xenon/follow/revoke")
         let secret = try XCTUnwrap(JSONDecoder().decode([String: String].self, from: XCTUnwrap(revoke.httpBody))["secret"])
@@ -541,6 +640,43 @@ extension FeedbackIntakeClientTests {
 }
 
 extension FeedbackIntakeClientTests {
+    private func bucketPage(_ bucket: String, envelopes: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["bucket": bucket, "envelopes": envelopes], options: .withoutEscapingSlashes)
+    }
+
+    func testBucketResponseLimitsAndUnsolicitedRevalidation() async throws {
+        let (vector, envelopes) = try feedFixture()
+        let reader = try FeedbackUpdateReader(privateKey: vector.keys[0], appId: "xenon", after: 0)
+        let prefix = vector.prefixes[0]
+        func check(_ transport: RecordedTransport, expecting refusal: FeedbackRefusal?) async throws {
+            let (client, _) = followClient(transport)
+            do {
+                let buckets = try await client.feedbackBuckets(for: [reader])
+                XCTAssertNil(refusal)
+                XCTAssertEqual(buckets.depth, 24)
+            } catch let error as FeedbackRefusal {
+                XCTAssertEqual(error, refusal)
+            }
+        }
+        for depth in [-1, 25] {
+            try await check(RecordedTransport([
+                { _ in (Data(#"{"depth":\#(depth)}"#.utf8), 200, [:]) },
+            ]), expecting: .invalid)
+        }
+        for status in [304, 503] {
+            try await check(RecordedTransport([{ _ in (Data(), status, [:]) }]), expecting: .unavailable)
+        }
+        for (bucket, count) in [(vector.prefixes[1], 64), (prefix, 63), (prefix, 257), (prefix, 256)] {
+            let page = try bucketPage(bucket, envelopes: Array(repeating: envelopes[0], count: count))
+            // Even the over-count page must clear the independent byte limit.
+            XCTAssertLessThanOrEqual(page.count, FeedbackBuckets.pageLimit)
+            try await check(RecordedTransport([
+                { _ in (Data(#"{"depth":24}"#.utf8), 200, [:]) },
+                { _ in (page, 200, [:]) },
+            ]), expecting: count == 256 ? nil : .invalid)
+        }
+    }
+
     func testBucketReadersFetchOnlyTheirBucketsAndFollowDepthGrowth() async throws {
         let (vector, envelopes) = try feedFixture()
         let pins = ["first": vector.pin]
@@ -549,14 +685,17 @@ extension FeedbackIntakeClientTests {
         XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 24) }, vector.prefixes)
         XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 0) }, ["", ""])
         XCTAssertEqual(readers.map { $0.bucketPrefix(depth: 4) }, ["1000", "1001"])
+        // A valid point reaches authenticated open even though the dummy ciphertext cannot pass it.
+        let point = try P256.KeyAgreement.PublicKey(x963Representation: vector.pin)
         let dummy: [String: Any] = [
             "version": 1, "keyId": "first",
-            "enc": Data((0..<65).map { _ in UInt8.random(in: 0...255) }).base64EncodedString(),
-            "ciphertext": Data((0..<3072).map { _ in UInt8.random(in: 0...255) }).base64EncodedString(),
+            "enc": point.x963Representation.base64EncodedString(),
+            "ciphertext": Data(repeating: 0, count: 3072).base64EncodedString(),
         ]
         func page(_ bucket: String, _ real: [[String: Any]], tag: String) throws -> (Data, Int, [String: String]) {
-            let body: [String: Any] = ["bucket": bucket, "envelopes": real + Array(repeating: dummy, count: 64 - real.count)]
-            return (try JSONSerialization.data(withJSONObject: body), 200, ["ETag": tag])
+            // Matching must skip a failed open before it can reach a genuine snapshot.
+            let body = try bucketPage(bucket, envelopes: [dummy] + real + Array(repeating: dummy, count: 63 - real.count))
+            return (body, 200, ["ETag": tag])
         }
         let transport = RecordedTransport([
             // Depth 1: both receipts share bucket 1, fetched once.
@@ -622,22 +761,66 @@ extension FeedbackIntakeClientTests {
 }
 
 extension FeedbackIntakeClientTests {
+    private func sealedEnvelope(
+        publisher: P256.KeyAgreement.PrivateKey, recipient: P256.KeyAgreement.PublicKey,
+        keyId: String = "first", revision: UInt32 = 1, payload: Data, padForBucket: Bool = false
+    ) throws -> [String: Any] {
+        var message = Data(#"{"revision":\#(revision),"payload":"\#(payload.base64EncodedString())"}"#.utf8)
+        if padForBucket { message.append(Data(repeating: 0x20, count: 3056 - message.count)) }
+        var sender = try HPKE.Sender(
+            recipientKey: recipient, ciphersuite: .P256_SHA256_AES_GCM_256,
+            info: Data("feedback-update/v1\nxenon\n\(keyId)".utf8), authenticatedBy: publisher
+        )
+        return [
+            "version": 1, "keyId": keyId, "enc": sender.encapsulatedKey.base64EncodedString(),
+            "ciphertext": try sender.seal(message).base64EncodedString(),
+        ]
+    }
+
+    func testUpdateReaderEnforcesWireAndAuthenticatedMessageBounds() throws {
+        let publisher = P256.KeyAgreement.PrivateKey(), recipient = P256.KeyAgreement.PrivateKey()
+        let keyId = String(repeating: "a", count: 30) + "-_"
+        let pin = publisher.publicKey.x963Representation
+        let payload = Data(repeating: 42, count: 4096)
+        var reader = try FeedbackUpdateReader(privateKey: recipient.rawRepresentation, appId: "xenon", after: 0)
+        func encoded(_ id: String, revision: UInt32 = 2, bytes: Data = Data(), encSize: Int? = nil) throws -> Data {
+            var envelope = try sealedEnvelope(publisher: publisher, recipient: recipient.publicKey,
+                                              keyId: id, revision: revision, payload: bytes)
+            if let encSize { envelope["enc"] = Data(repeating: 0, count: encSize).base64EncodedString() }
+            return try JSONSerialization.data(withJSONObject: envelope, options: .withoutEscapingSlashes)
+        }
+        func reject(_ data: Data, id: String, line: UInt = #line) {
+            let before = reader.revision
+            XCTAssertThrowsError(try reader.open(data, publishers: [id: pin]), line: line) {
+                XCTAssertEqual($0 as? FeedbackRefusal, .invalid, line: line)
+            }
+            XCTAssertEqual(reader.revision, before, line: line)
+        }
+        for id in ["", "bad.id", keyId + "x"] {
+            reject(try encoded(id), id: id)
+        }
+        for size in [64, 66] {
+            reject(try encoded(keyId, encSize: size), id: keyId)
+        }
+        reject(try encoded(keyId, revision: 0), id: keyId)
+        reject(try encoded(keyId, bytes: payload + Data([0])), id: keyId)
+        var data = try encoded(keyId, bytes: payload)
+        data.append(Data(repeating: 0x20, count: 8192 - data.count))
+        reject(data + Data([0x20]), id: keyId)
+        XCTAssertEqual(try reader.open(data, publishers: [keyId: pin]), payload)
+        XCTAssertEqual(reader.revision, 2)
+        reject(data, id: keyId)
+        reject(try encoded(keyId, revision: 1), id: keyId)
+    }
+
     func testMilestonesAcceptAMissingNoteAndResolvedButNothingMalformed() async throws {
         let publisher = P256.KeyAgreement.PrivateKey(), recipient = P256.KeyAgreement.PrivateKey()
         /// The event as the app would encode it again, or nil when the snapshot is ignored.
         func received(_ event: String) async throws -> NSDictionary? {
             let snapshot = Data(#"{"expiresAt":1800000001000,"events":[\#(event)]}"#.utf8)
-            let message = Data(#"{"revision":1,"payload":"\#(snapshot.base64EncodedString())"}"#.utf8)
-            var sender = try HPKE.Sender(
-                recipientKey: recipient.publicKey, ciphersuite: .P256_SHA256_AES_GCM_256,
-                info: Data("feedback-update/v1\nxenon\nfirst".utf8), authenticatedBy: publisher
-            )
-            let sealed = try sender.seal(message + Data(repeating: 0x20, count: 3056 - message.count))
-            let envelope: [String: Any] = [
-                "version": 1, "keyId": "first", "enc": sender.encapsulatedKey.base64EncodedString(),
-                "ciphertext": sealed.base64EncodedString(),
-            ]
-            let page = try JSONSerialization.data(withJSONObject: ["bucket": "", "envelopes": Array(repeating: envelope, count: 64)])
+            let envelope = try sealedEnvelope(publisher: publisher, recipient: recipient.publicKey,
+                                              payload: snapshot, padForBucket: true)
+            let page = try bucketPage("", envelopes: Array(repeating: envelope, count: 64))
             let (client, _) = followClient(RecordedTransport([
                 { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
             ]))

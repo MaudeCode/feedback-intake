@@ -6,7 +6,7 @@ Every test in this repository follows the test-audit defect rules enforced by `m
 
 - **clock:** Never sleep or assert wall-clock elapsed time. Pass a fixed `now` to the publisher's `authorize` and `publish` functions and to Swift's `FeedbackDiagnosticStore.record` and `recent`.
   - The bridge's `verifyKanvilTestFlightDelivery` and `sourceDeliveryStatus` read `Date.now()` directly. For time-sensitive assertions there or in Convex, use Vitest's `vi.useFakeTimers({ now })`, advance with `vi.setSystemTime(...)` and restore `vi.useRealTimers()` in teardown.
-  - Swift's `PendingReceipt.init` reads `Date()` directly. Check that retries reuse the stored issuance time without assuming an exact wall-clock value.
+  - Pass a fixed `now` closure to Swift's `deliverFollowing` when creating a receipt. Assert the posted `issuedAt` in milliseconds and check that retries reuse the stored value.
 - **snapshot:** Wait on the settled request, emitted response, or committed Convex row, never on a fixed delay.
 - **unheld:** Hold concurrent async operations with explicit deferred promises or `AbortController` / actor gates and drain background tasks before asserting counts.
 - **ready:** Start local test HTTP servers on ephemeral port `0` (`server.listen(0, "127.0.0.1")`) and await the listening callback before sending requests.
