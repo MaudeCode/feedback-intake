@@ -15,8 +15,8 @@ export function publisherPost(backend: Backend) {
     });
 }
 
-export async function publisherSetup(count = 1) {
-  const { backend, submit, ack, revoke } = await setupFollow();
+export async function publisherSetup(count = 1, limits?: Parameters<typeof setupFollow>[1]) {
+  const { backend, submit, ack, revoke } = await setupFollow(true, limits);
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const config = {
     appSlug: "xenon",

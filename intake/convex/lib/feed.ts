@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
-import type { QueryCtx } from "../_generated/server";
-import { base64ToBytes, sha256Bytes } from "./crypto";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { base64ToBytes, sha256, sha256Bytes } from "./crypto";
 
 // Every bucket page carries exactly this many envelopes, real and dummy.
 export const slots = 64;
@@ -58,8 +58,12 @@ export function depthFor(population: number, current: number) {
 }
 
 /** Estimates the active population from the lowest bucket keys, so the read stays bounded. */
-export async function targetDepth(ctx: Pick<QueryCtx, "db">, appSlug: string, now: number) {
-  const head = await feedHead(ctx, appSlug);
+export async function targetDepth(
+  ctx: Pick<QueryCtx, "db">,
+  appSlug: string,
+  now: number,
+  current: number,
+) {
   const rows = await ctx.db
     .query("feedbackFollows")
     .withIndex("by_app_bucket", (q) => q.eq("appSlug", appSlug))
@@ -67,7 +71,7 @@ export async function targetDepth(ctx: Pick<QueryCtx, "db">, appSlug: string, no
     .take(sample + 1);
   const population =
     rows.length <= sample ? rows.length : (sample * 2 ** 32) / (rows[sample].bucket + 1);
-  return depthFor(population, head?.depth ?? 0);
+  return depthFor(population, current);
 }
 
 export function feedHead(ctx: Pick<QueryCtx, "db">, appSlug: string) {
@@ -75,6 +79,31 @@ export function feedHead(ctx: Pick<QueryCtx, "db">, appSlug: string) {
     .query("feedbackFeeds")
     .withIndex("by_app", (q) => q.eq("appSlug", appSlug))
     .unique();
+}
+
+export function storedBucket(ctx: Pick<QueryCtx, "db">, appSlug: string, prefix: string) {
+  return ctx.db
+    .query("feedbackBuckets")
+    .withIndex("by_bucket", (q) =>
+      q.eq("appSlug", appSlug).eq("depth", prefix.length).eq("prefix", prefix),
+    )
+    .unique();
+}
+
+export async function invalidateBucket(ctx: MutationCtx, appSlug: string, key: number) {
+  const head = await feedHead(ctx, appSlug);
+  if (!head) return;
+  const prefix = key
+    .toString(2)
+    .padStart(32, "0")
+    .slice(0, head.depth ?? 0);
+  const doc = await storedBucket(ctx, appSlug, prefix);
+  if (doc?.pageEtag) await ctx.db.patch(doc._id, { pageEtag: undefined });
+}
+
+export async function deleteFollow(ctx: MutationCtx, follow: Doc<"feedbackFollows">) {
+  await invalidateBucket(ctx, follow.appSlug, follow.bucket);
+  await ctx.db.delete(follow._id);
 }
 
 export function bucketFollows(
@@ -97,7 +126,23 @@ export function bucketFollows(
     .take(bucketReadLimit);
 }
 
-/** Live bucket envelopes. */
-export function published(rows: Doc<"feedbackFollows">[], now: number) {
-  return rows.flatMap(({ bucketPublication: p }) => (p && p.validUntil > now ? [p.envelope] : []));
+/** The same padded, ordered page for the commit validator and the full GET. */
+export function bucketBody(
+  bucket: string,
+  rows: Doc<"feedbackFollows">[],
+  dummies: Doc<"feedbackBucketPadding">["dummies"],
+  now: number,
+) {
+  const real = rows.flatMap(({ bucketPublication: p }) =>
+    p && p.validUntil > now ? [p.envelope] : [],
+  );
+  // `enc` is ephemeral, so this order changes on every reseal and a slot tracks nothing.
+  const envelopes = [...real, ...dummies.slice(real.length)].sort((a, b) =>
+    a.enc < b.enc ? -1 : 1,
+  );
+  return { bucket, envelopes };
+}
+
+export async function feedEtag(text: string) {
+  return '"' + (await sha256(text)) + '"';
 }

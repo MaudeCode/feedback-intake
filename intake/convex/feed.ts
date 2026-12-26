@@ -2,12 +2,15 @@ import { v } from "convex/values";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import {
   bucket,
+  bucketBody,
   bucketFollows,
   envelope,
+  feedEtag,
   feedHead,
   maxCursorLength,
-  published,
+  neverExpires,
   slots,
+  storedBucket,
   targetDepth,
   validBucket,
   validEnvelope,
@@ -45,7 +48,11 @@ export const scan = internalQuery({
   handler: async (ctx, { appSlug, bucket: prefix }) => {
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
-    const depth = await targetDepth(ctx, appSlug, now);
+    const currentDepth = head?.depth ?? 0;
+    const depth =
+      prefix && prefix.length === currentDepth
+        ? currentDepth
+        : await targetDepth(ctx, appSlug, now, currentDepth);
     const current = validBucket(prefix) && prefix.length === depth;
     const rows = current ? await bucketFollows(ctx, appSlug, prefix, now) : [];
     const stored = current ? await storedBucket(ctx, appSlug, prefix) : null;
@@ -98,6 +105,8 @@ export const commit = internalMutation({
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
     const keyId = dummies[0]?.keyId;
+    const currentDepth = head?.depth ?? 0;
+    const depth = prefix.length;
     if (
       generation !== (head?.generation ?? 0) + 1 ||
       generation > 0xffffffff ||
@@ -105,14 +114,16 @@ export const commit = internalMutation({
       observedAt < (head?.observedAt ?? 0) ||
       observedAt > now ||
       !validBucket(prefix) ||
-      prefix.length !== (await targetDepth(ctx, appSlug, now)) ||
+      depth < currentDepth ||
+      (depth > currentDepth && depth !== (await targetDepth(ctx, appSlug, now, currentDepth))) ||
       dummies.length !== slots ||
       !dummies.every((d) => d.keyId === keyId && validEnvelope(d)) ||
       !entries.every((e) => e.envelope.keyId === keyId)
     )
       return false;
     // Validate the entire batch before writing anything, including races with revocation.
-    const active = (await bucketFollows(ctx, appSlug, prefix, now)).filter((r) => r.inbox);
+    const rows = await bucketFollows(ctx, appSlug, prefix, now);
+    const active = rows.filter((r) => r.inbox);
     const byKey = new Map(active.map((r) => [r.publicKey, r]));
     const patches = [];
     if (active.length !== entries.length) return false;
@@ -129,23 +140,31 @@ export const commit = internalMutation({
         !validEnvelope(e)
       )
         return false;
-      patches.push({
-        id: row._id,
+      const patch = {
         expiresAt: validUntil,
         bucketPublication: { generation, state, validUntil, envelope: e },
-      });
+      };
+      Object.assign(row, patch);
+      patches.push({ id: row._id, ...patch });
       byKey.delete(publicKey);
     }
     for (const { id, ...patch } of patches) await ctx.db.patch(id, patch);
-    const depth = prefix.length;
     const existing = await storedBucket(ctx, appSlug, prefix);
     const alerted = changes ? generation : existing?.alerted;
+    let paddingId = existing?.dummies;
+    if (typeof paddingId === "string") await ctx.db.replace(paddingId, { dummies });
+    else paddingId = await ctx.db.insert("feedbackBucketPadding", { dummies });
     const doc = {
       appSlug,
       depth,
       prefix,
       generation,
-      dummies,
+      dummies: paddingId,
+      pageEtag: await feedEtag(JSON.stringify(bucketBody(prefix, rows, dummies, now))),
+      nextExpiryAt: Math.min(
+        neverExpires,
+        ...rows.map((r) => Math.min(r.expiresAt, r.bucketPublication?.validUntil ?? neverExpires)),
+      ),
       ...(alerted !== undefined && { alerted }),
     };
     if (existing) await ctx.db.replace(existing._id, doc);
@@ -156,13 +175,15 @@ export const commit = internalMutation({
     for (const stale of await ctx.db
       .query("feedbackBuckets")
       .withIndex("by_bucket", (q) => q.eq("appSlug", appSlug).lt("depth", depth))
-      .take(4))
+      .take(4)) {
+      if (typeof stale.dummies === "string") await ctx.db.delete(stale.dummies);
       await ctx.db.delete(stale._id);
+    }
     const next = {
       appSlug,
       generation,
       observedAt,
-      depth: Math.max(depth, head?.depth ?? 0),
+      depth,
       ...(head?.signalled !== undefined && { signalled: head.signalled }),
       ...(head?.outcomeCursor !== undefined && { outcomeCursor: head.outcomeCursor }),
     };
@@ -172,13 +193,10 @@ export const commit = internalMutation({
   },
 });
 
-function storedBucket(ctx: Pick<QueryCtx, "db">, appSlug: string, prefix: string) {
-  return ctx.db
-    .query("feedbackBuckets")
-    .withIndex("by_bucket", (q) =>
-      q.eq("appSlug", appSlug).eq("depth", prefix.length).eq("prefix", prefix),
-    )
-    .unique();
+async function readerBucket(ctx: QueryCtx, appSlug: string, prefix: string) {
+  const head = await feedHead(ctx, appSlug);
+  if (!validBucket(prefix) || prefix.length !== (head?.depth ?? 0)) return null;
+  return storedBucket(ctx, appSlug, prefix);
 }
 
 /** Saves Kanvil's outcome cursor, or clears it, if no commit has happened since `generation`. */
@@ -212,21 +230,32 @@ export const depth = internalQuery({
   handler: async (ctx, { appSlug }) => (await feedHead(ctx, appSlug))?.depth ?? 0,
 });
 
+/** Return the validator and its deadline together so the HTTP action checks freshness at use. */
+export const bucketMeta = internalQuery({
+  args: { appSlug: v.string(), bucket },
+  returns: v.union(v.null(), v.object({ pageEtag: v.string(), nextExpiryAt: v.number() })),
+  handler: async (ctx, { appSlug, bucket: prefix }) => {
+    const doc = await readerBucket(ctx, appSlug, prefix);
+    if (!doc?.pageEtag || doc.nextExpiryAt === undefined) return null;
+    return { pageEtag: doc.pageEtag, nextExpiryAt: doc.nextExpiryAt };
+  },
+});
+
 /**
  * One bucket at the readers' depth: its live envelopes and enough dummies for `slots`.
  * `null` when the bucket is at another depth or has not been committed at it.
  */
 export const bucketPage = internalQuery({
   args: { appSlug: v.string(), bucket },
-  returns: v.union(v.null(), v.array(envelope)),
+  returns: v.union(v.null(), v.object({ bucket, envelopes: v.array(envelope) })),
   handler: async (ctx, { appSlug, bucket: prefix }) => {
-    const head = await feedHead(ctx, appSlug);
-    if (!validBucket(prefix) || prefix.length !== (head?.depth ?? 0)) return null;
-    const doc = await storedBucket(ctx, appSlug, prefix);
-    const now = Date.now();
+    const doc = await readerBucket(ctx, appSlug, prefix);
     if (!doc) return null;
-    const real = published(await bucketFollows(ctx, appSlug, prefix, now), now);
-    // `enc` is ephemeral, so this order changes on every reseal and a slot tracks nothing.
-    return [...real, ...doc.dummies.slice(real.length)].sort((a, b) => (a.enc < b.enc ? -1 : 1));
+    const dummies = Array.isArray(doc.dummies)
+      ? doc.dummies
+      : (await ctx.db.get(doc.dummies))?.dummies;
+    if (!dummies) return null;
+    const now = Date.now();
+    return bucketBody(prefix, await bucketFollows(ctx, appSlug, prefix, now), dummies, now);
   },
 });
