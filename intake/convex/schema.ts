@@ -1,3 +1,4 @@
+import { attestedKeyValidator } from "./lib/appAttest";
 import { bucketPublication, envelope } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
@@ -32,9 +33,7 @@ export default defineSchema({
   attestKeys: defineTable({
     appSlug: v.string(),
     keyId: v.string(),
-    publicKey: v.string(),
-    environment: v.union(v.literal("development"), v.literal("production")),
-    appleAppId: v.string(),
+    ...attestedKeyValidator.fields,
     counter: v.number(),
     createdAt: v.number(),
   }).index("by_app_and_key_id", ["appSlug", "keyId"]),

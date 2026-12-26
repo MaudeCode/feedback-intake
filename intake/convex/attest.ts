@@ -1,3 +1,4 @@
+import { attestedKeyValidator } from "./lib/appAttest";
 import { v } from "convex/values";
 
 import { internalMutation, internalQuery } from "./_generated/server";
@@ -55,9 +56,7 @@ export const registerKey = internalMutation({
   args: {
     appSlug: v.string(),
     keyId: v.string(),
-    publicKey: v.string(),
-    environment: v.union(v.literal("development"), v.literal("production")),
-    appleAppId: v.string(),
+    ...attestedKeyValidator.fields,
     now: v.number(),
   },
   returns: v.null(),
@@ -75,7 +74,7 @@ export const registerKey = internalMutation({
 
 export const key = internalQuery({
   args: { appSlug: v.string(), keyId: v.string() },
-  returns: v.union(v.null(), v.object({ publicKey: v.string(), appleAppId: v.string() })),
+  returns: v.union(v.null(), attestedKeyValidator),
   handler: async (ctx, args) => {
     const found = await ctx.db
       .query("attestKeys")
@@ -83,6 +82,12 @@ export const key = internalQuery({
         query.eq("appSlug", args.appSlug).eq("keyId", args.keyId),
       )
       .unique();
-    return found && { publicKey: found.publicKey, appleAppId: found.appleAppId };
+    return (
+      found && {
+        publicKey: found.publicKey,
+        appleAppId: found.appleAppId,
+        environment: found.environment,
+      }
+    );
   },
 });

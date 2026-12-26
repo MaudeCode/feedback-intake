@@ -31,6 +31,7 @@ beforeEach(async () => {
   vi.stubEnv("INTAKE_CLIENT_ADDRESS_SOURCE", undefined);
   vi.stubEnv("RATE_LIMIT_IP_PEPPER", undefined);
   vi.stubEnv("INTAKE_APPS_JSON", appsConfig());
+  vi.stubEnv("APP_ATTEST_ALLOW_DEVELOPMENT", undefined);
   trustAuthority(authority);
   vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", undefined);
 });
@@ -88,16 +89,25 @@ export async function registration(
     appId: xenonAppleId,
     ...options,
   });
-  const register = (encoded = attestation) =>
+  const register = (encoded = attestation, keyId = device.keyId) =>
     backend.fetch(`/v1/apps/${appSlug}/attest/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ keyId: device.keyId, challenge, attestation: encoded }),
+      body: JSON.stringify({ keyId, challenge, attestation: encoded }),
     });
   return { device, register, attestation };
 }
-export async function registerDevice(backend: Backend, appSlug: string, appleAppId: string) {
-  const { device, register } = await registration(backend, { appSlug, appId: appleAppId });
+export async function registerDevice(
+  backend: Backend,
+  appSlug: string,
+  appleAppId: string,
+  options: AttestOptions = {},
+) {
+  const { device, register } = await registration(backend, {
+    ...options,
+    appSlug,
+    appId: appleAppId,
+  });
   expect((await register()).status).toBe(200);
   return {
     device,
@@ -109,9 +119,9 @@ export async function registerDevice(backend: Backend, appSlug: string, appleApp
       return await backend.fetch(path, {
         method: "POST",
         headers: {
+          "x-feedback-key-id": device.keyId,
           ...headers,
           "content-type": "application/json",
-          "x-feedback-key-id": device.keyId,
           "x-feedback-assertion": assertion,
         },
         body,

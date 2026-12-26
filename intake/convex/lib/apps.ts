@@ -23,6 +23,7 @@ type ResolvedTestFlightConfig = {
 export type AppDefinition = {
   appId: string;
   appleAppIds: string[];
+  allowDevelopmentAttest?: boolean;
   /** Verified iOS reports keep no installation or App Attest identifier; see `isAnonymousReport`. */
   anonymousVerifiedReports: boolean;
   allowFollowing?: boolean;
@@ -101,6 +102,7 @@ function parseApps(raw: string | undefined) {
     apps.set(appId, {
       appId,
       appleAppIds,
+      allowDevelopmentAttest: entry.allowDevelopmentAttest === true,
       allowFollowing: entry.allowFollowing === true,
       anonymousVerifiedReports: entry.anonymousVerifiedReports === true,
       ...(testflight ? { testflight } : {}),

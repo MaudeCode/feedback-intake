@@ -41,6 +41,12 @@ fresh address budgets. Without either key, challenges and feedback still work fo
 configured apps, but known addresses have no address budget and operator access
 remains disabled. Attested submissions omit the address digest entirely.
 
+## App Attest environments
+
+Registration and signed feedback accept production keys by default, including TestFlight and App Store builds. Send the 32-byte key ID exactly as Apple returns it, in standard padded base64.
+
+For development builds, set `"allowDevelopmentAttest": true` on the individual app in `INTAKE_APPS_JSON`, or set `APP_ATTEST_ALLOW_DEVELOPMENT=1` for an entire development deployment. Removing both opt-ins also disables assertions from previously registered development keys.
+
 ## Anonymous verified reports
 
 An app entry in `INTAKE_APPS_JSON` can set `"anonymousVerifiedReports": true`. For that app, App Attest verified iOS reports keep no installation or App Attest identifier:
