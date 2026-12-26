@@ -346,8 +346,26 @@ export async function downloadTestFlightScreenshot(url: string): Promise<Downloa
   } catch {
     return { status: "error", code: "invalid_screenshot_url" };
   }
-  if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
+  // URL canonicalizes IPv4 literals (including abbreviated forms) and brackets IPv6.
+  const hostname = parsedUrl.hostname.replace(/\.$/u, "");
+  if (
+    parsedUrl.protocol !== "https:" ||
+    parsedUrl.username ||
+    parsedUrl.password ||
+    !/^[^.]+(?:\.[^.]+)+$/u.test(hostname) ||
+    hostname.startsWith("[") ||
+    /^[0-9.]+$/u.test(hostname) ||
+    /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/u.test(hostname)
+  ) {
     return { status: "error", code: "invalid_screenshot_url" };
+  }
+  // Observe other CDN hosts until a real screenshot confirms the Apple suffixes.
+  const apiBase = parseApiBaseUrl(process.env.APP_STORE_CONNECT_API_BASE_URL);
+  if (
+    !/\.(?:apple|mzstatic|icloud|cdn-apple)\.com$/u.test(hostname) &&
+    (!apiBase || hostname !== new URL(apiBase).hostname)
+  ) {
+    console.warn(hostname);
   }
   let data;
   try {

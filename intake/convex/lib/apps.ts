@@ -10,7 +10,6 @@ type TestFlightAppConfig = {
   appStoreConnectAppId: string;
   bundleId: string;
   webhookSecretEnv?: string;
-  webhookSecret?: string;
 };
 
 type ResolvedTestFlightConfig = {
@@ -48,16 +47,11 @@ function parseTestFlightConfig(raw: unknown): TestFlightAppConfig | undefined {
     typeof entry.webhookSecretEnv === "string" && envNamePattern.test(entry.webhookSecretEnv.trim())
       ? entry.webhookSecretEnv.trim()
       : undefined;
-  const webhookSecret =
-    typeof entry.webhookSecret === "string" && entry.webhookSecret.trim().length > 0
-      ? entry.webhookSecret.trim()
-      : undefined;
   return {
     enabled: entry.enabled === true,
     appStoreConnectAppId,
     bundleId,
     ...(webhookSecretEnv ? { webhookSecretEnv } : {}),
-    ...(webhookSecret ? { webhookSecret } : {}),
   };
 }
 
@@ -134,12 +128,10 @@ export function resolveTestFlightConfig(
   env: Record<string, string | undefined> = process.env,
 ): ResolvedTestFlightConfig | null {
   if (!app?.testflight?.enabled) return null;
-  const { appStoreConnectAppId, bundleId, webhookSecretEnv, webhookSecret } = app.testflight;
+  const { appStoreConnectAppId, bundleId, webhookSecretEnv } = app.testflight;
   const defaultEnvName = appEnvName("TESTFLIGHT_WEBHOOK_SECRET", app.appId);
   const resolvedSecret =
-    (webhookSecretEnv ? env[webhookSecretEnv]?.trim() : undefined) ||
-    webhookSecret ||
-    env[defaultEnvName]?.trim();
+    (webhookSecretEnv ? env[webhookSecretEnv]?.trim() : undefined) || env[defaultEnvName]?.trim();
   if (!resolvedSecret) return null;
   return {
     appSlug: app.appId,

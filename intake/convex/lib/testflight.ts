@@ -152,7 +152,8 @@ export function redactCredentials(text: string, extraEmails: readonly string[]):
   return text
     .replace(signedUrlPattern, "[REDACTED_URL]")
     .replace(bearerPattern, "Bearer [REDACTED_CREDENTIAL]")
-    .replace(jwtPattern, "[REDACTED_CREDENTIAL]");
+    .replace(jwtPattern, "[REDACTED_CREDENTIAL]")
+    .replace(emailPattern, "[REDACTED_EMAIL]");
 }
 
 export function truncateCodePoints(text: string, maxLength: number): string {
@@ -164,7 +165,6 @@ export function redactCrashLog(logText: string, extraEmails: readonly string[] =
     .replace(jsonSensitiveEmailPattern, "$1[REDACTED_EMAIL]$2")
     .replace(jsonSensitiveIdPattern, "$1[REDACTED_ID]$2")
     .replace(headerSensitiveIdPattern, "$1[REDACTED_ID]")
-    .replace(emailPattern, "[REDACTED_EMAIL]")
     .replace(userHomePathPattern, "$1[REDACTED]")
     .replace(containerUuidPattern, "$1[REDACTED_UUID]");
   return truncateUtf8(text, maximumTestFlightCrashLogBytes, "\n[TRUNCATED]\n");
