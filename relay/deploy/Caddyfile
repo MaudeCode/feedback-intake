@@ -6,7 +6,7 @@
 	}
 }
 
-# Argument: body size limit. Device paths take 1KB, bucket signals 16KB.
+# Argument: body size limit. Device paths take 2KiB, bucket signals 16KiB.
 (relay) {
 	request_body {
 		max_size {args[0]}
@@ -26,7 +26,7 @@
 {$RELAY_HOST} {
 	@client expression `{method} == "POST" && {uri} in ["/v1/register", "/v1/refresh", "/v1/unsubscribe"]`
 	handle @client {
-		import relay 1KB
+		import relay 2KiB
 	}
 	handle {
 		respond 404
@@ -39,7 +39,7 @@ https://{$SIGNAL_HOST}:9443 {
 	tls internal
 	@signal expression `{method} == "POST" && {uri} == "/v1/signal"`
 	handle @signal {
-		import relay 16KB
+		import relay 16KiB
 	}
 	handle {
 		respond 404

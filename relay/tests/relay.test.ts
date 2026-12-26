@@ -110,6 +110,15 @@ async function fixture(enabled = true) {
   };
 }
 
+test("refresh accepts a maximum-size token and prefix list during capability rotation", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  const prefixes = Array.from({ length: 16 }, (_, i) => i.toString(2).padStart(24, "0"));
+  const body = { ...scope, token: "cd".repeat(256), prefixes, nextCapability: other };
+  expect(await f.post("refresh", body)).toBe(204);
+  expect(await f.post("unsubscribe", scope, other)).toBe(204);
+});
+
 test("only the device capability can replace a subscription or revoke it", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
