@@ -24,7 +24,7 @@ export const fetchSubmission = internalAction({
     const claimed = await ctx.runMutation(internal.testflight.beginFetch, { testflightId, now });
     if (!claimed.proceed) return null;
 
-    const fetchAttempt = { testflightId, attempt: claimed.attempts };
+    const fetchAttempt = { testflightId, expectedAttempts: claimed.attempts };
     const failFetch = (errorCode: string) =>
       ctx.runMutation(internal.testflight.recordFetchFailure, {
         ...fetchAttempt,
@@ -225,12 +225,13 @@ export const cleanupSubmission = internalAction({
     const claimed = await ctx.runMutation(internal.testflight.beginCleanup, { testflightId, now });
     if (!claimed.proceed) return null;
 
+    const cleanupAttempt = { testflightId, expectedCleanupAttempts: claimed.cleanupAttempts };
     const failCleanup = (
       errorCode: string,
       nextStatus: "cleanup_failed" | "cleanup_verifying" = "cleanup_failed",
     ) =>
       ctx.runMutation(internal.testflight.recordCleanupFailure, {
-        testflightId,
+        ...cleanupAttempt,
         nextStatus,
         errorCode,
         now: Date.now(),
@@ -248,7 +249,7 @@ export const cleanupSubmission = internalAction({
       );
       if (check.status === "absent") {
         await ctx.runMutation(internal.testflight.completeCleanup, {
-          testflightId,
+          ...cleanupAttempt,
           now: Date.now(),
         });
       } else if (deleteError !== undefined) {
