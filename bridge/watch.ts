@@ -74,6 +74,7 @@ export function watch(
     };
     const timer = setInterval(() => void kick(), retryMs);
     stop.addEventListener("abort", () => finish(0), { once: true });
+    if (stop.aborted) finish(0);
     unsubscribe = subscribe(
       (ids) => {
         if (ids.length) void kick();
