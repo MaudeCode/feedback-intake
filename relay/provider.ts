@@ -2,9 +2,8 @@ import { createPrivateKey } from "node:crypto";
 import { ApnsClient, ApnsError, Errors, Host, SilentNotification } from "apns2";
 import type { App, Route } from "./relay.ts";
 
-function routeFor(client: ApnsClient, environment: Route["environment"], topic: string): Route {
+function routeFor(client: ApnsClient, environment: Route["environment"]): Route {
   return {
-    topic,
     environment,
     async send(token, expiration) {
       try {
@@ -64,7 +63,7 @@ export function configure(raw: string) {
         requestTimeout: 10000,
       });
       clients.push(client);
-      routes.push(routeFor(client, environment, topic));
+      routes.push(routeFor(client, environment));
     }
     apps.push({ id: topic, signalKey: Buffer.from(signalKey, "hex"), routes });
   }

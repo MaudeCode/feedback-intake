@@ -4,7 +4,6 @@ import { openStore, type Store, type Subscription } from "./store.ts";
 
 export type Route = {
   environment: "sandbox" | "production";
-  topic: string;
   send: (token: string, expiration: number) => Promise<"sent" | "invalid" | "retry" | "failed">;
 };
 
