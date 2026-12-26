@@ -837,6 +837,28 @@ extension FeedbackIntakeClientTests {
         XCTAssertTrue(store.isEmpty)
     }
 
+    func testInvalidUploadResponseCannotDiscardAnAcceptedFollow() async throws {
+        let store = ReceiptVault()
+        let image = Data("photo".utf8)
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "Draft", body: "Detail", client: .init(),
+            attachments: [.init(contentType: "image/jpeg", bytes: image.count, sha256: image.feedbackSHA256Hex)])
+        let transport = RecordedTransport([
+            { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
+            { _ in (Data(#"{"reportId":"shared","follow":"accepted","attachments":[{"index":0,"status":"accepted","uploadToken":"token"}]}"#.utf8), 202, [:]) },
+            { request in
+                XCTAssertEqual(request.httpMethod, "PUT")
+                throw FeedbackRefusal.invalid // The transport rejected an oversized response.
+            },
+        ])
+        let (client, attestor) = makeClient(transport: transport)
+        let outcome = await client.deliverFollowing(payload, attachments: [image], attestor: attestor,
+            store: store, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        XCTAssertNoThrow(try client.updateReader(requestId: payload.requestId, after: 0, store: store))
+        guard case .refused(.invalid, unconfirmed: true) = outcome else {
+            return XCTFail("Upload failure misclassified the admitted report: \(outcome)")
+        }
+    }
+
     func testReceiptSurvivesLostResponsePartialUploadAndRelaunch() async throws {
         let store = ReceiptVault()
         let image = Data("photo".utf8)

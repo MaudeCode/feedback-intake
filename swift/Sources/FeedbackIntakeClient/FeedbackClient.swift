@@ -226,6 +226,8 @@ public struct FeedbackClient: Sendable {
 
             do {
                 let accepted = try submission.get()
+                // A later upload failure cannot rule out admission of this report.
+                unresolved = true
                 var dropped = 0
                 for admission in accepted.attachments ?? [] where admission.status != "stored" {
                     guard admission.status == "accepted",
