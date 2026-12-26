@@ -5,6 +5,7 @@ import type { Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import { followFor } from "./feedback";
 import { longestBudgetWindowMs } from "./lib/budget";
+import { deleteFollow } from "./lib/feed";
 import {
   addStoredBytes,
   deleteAttachments,
@@ -147,7 +148,7 @@ export const prune = internalMutation({
       released += await deleteAttachments(ctx, report);
       if (report.status === "pending" && !report.testflightSubmissionId) {
         const follow = await followFor(ctx, report.appSlug, report.requestId);
-        if (follow && follow.expiresAt > now) await ctx.db.delete(follow._id);
+        if (follow && follow.expiresAt > now) await deleteFollow(ctx, follow);
       }
       if (report.status === "pending" && report.testflightSubmissionId) {
         await resetTestFlightSubmissionForRefetch(

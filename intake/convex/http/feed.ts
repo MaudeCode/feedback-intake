@@ -1,19 +1,26 @@
 import { internal } from "../_generated/api";
 import { httpAction } from "../_generated/server";
 import { resolveApp } from "../lib/apps";
-import { bytesToBase64Url, sha256Bytes } from "../lib/crypto";
-import { validBucket } from "../lib/feed";
+import { feedEtag, validBucket } from "../lib/feed";
 import { json } from "./shared";
 
 /** Public, anonymous and shared by every reader: cacheable for at most 60 seconds. */
-async function feedResponse(request: Request, body: unknown) {
+function feedHeaders(etag: string) {
+  return { "cache-control": "public, max-age=60, must-revalidate", etag };
+}
+
+function notModified(etag: string) {
+  return new Response(null, { status: 304, headers: feedHeaders(etag) });
+}
+
+async function feedResponse(condition: string | null, body: unknown) {
   if (body === null) return json(409, {});
   const text = JSON.stringify(body);
-  const etag = '"' + bytesToBase64Url(await sha256Bytes(text)) + '"';
-  const headers = { "cache-control": "public, max-age=60, must-revalidate", etag };
-  if (request.headers.get("if-none-match") === etag)
-    return new Response(null, { status: 304, headers });
-  return new Response(text, { headers: { "content-type": "application/json", ...headers } });
+  const etag = await feedEtag(text);
+  if (condition === etag) return notModified(etag);
+  return new Response(text, {
+    headers: { "content-type": "application/json", ...feedHeaders(etag) },
+  });
 }
 
 export const readFeed = httpAction(async (ctx, request) => {
@@ -33,12 +40,14 @@ export const readFeed = httpAction(async (ctx, request) => {
     return json(400, {});
   const appSlug = match[1];
   const prefix = match[2];
+  const condition = request.headers.get("if-none-match");
   if (prefix === undefined)
-    return feedResponse(request, { depth: await ctx.runQuery(internal.feed.depth, { appSlug }) });
-  return feedResponse(
-    request,
-    await ctx
-      .runQuery(internal.feed.bucketPage, { appSlug, bucket: prefix })
-      .then((envelopes) => envelopes && { bucket: prefix, envelopes }),
-  );
+    return feedResponse(condition, { depth: await ctx.runQuery(internal.feed.depth, { appSlug }) });
+  const args = { appSlug, bucket: prefix };
+  if (condition) {
+    const meta = await ctx.runQuery(internal.feed.bucketMeta, args);
+    if (meta?.pageEtag === condition && Date.now() < meta.nextExpiryAt)
+      return notModified(condition);
+  }
+  return feedResponse(condition, await ctx.runQuery(internal.feed.bucketPage, args));
 });

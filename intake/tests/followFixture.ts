@@ -21,7 +21,7 @@ export const root = "/v1/apps/xenon";
 export const day = 86_400_000;
 export const inbox = { ticketId: "ticket-1", kanvilProjectId: "project-1" };
 
-export async function setupFollow(enabled = true) {
+export async function setupFollow(enabled = true, limits?: Parameters<typeof createBackend>[0]) {
   vi.stubEnv(
     "INTAKE_APPS_JSON",
     JSON.stringify([
@@ -33,7 +33,7 @@ export async function setupFollow(enabled = true) {
       },
     ]),
   );
-  const backend = createBackend();
+  const backend = createBackend(limits);
   const { submit } = await registerDevice(backend, "xenon", xenonAppleId);
   const rows = () => backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
   const ack = (id: string, identity?: typeof inbox) =>

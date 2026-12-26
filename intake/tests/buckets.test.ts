@@ -3,8 +3,16 @@ import { depthFor } from "../convex/lib/feed";
 import { dummyFeedbackUpdate } from "../publisher/updates";
 import { createHash } from "node:crypto";
 import { internal } from "../convex/_generated/api";
-import { createBackend, type Backend, now, operatorToken } from "./intakeFixture";
-import { root, day, setupFollow } from "./followFixture";
+import {
+  createBackend,
+  type Backend,
+  makeReport,
+  now,
+  operatorToken,
+  registerDevice,
+  xenonAppleId,
+} from "./intakeFixture";
+import { root, day, followRequest, setupFollow } from "./followFixture";
 import { publisherPost, publisherSetup } from "./publisherFixture";
 
 describe("feed buckets", () => {
@@ -50,7 +58,9 @@ describe("feed buckets", () => {
     const post = publisherPost(backend);
     const real = new Map<string, string>();
     async function commit(bucket: string) {
-      const scan = await (await post("scan", { bucket })).json();
+      const response = await post("scan", { bucket });
+      expect(response.status).toBe(200);
+      const scan = await response.json();
       const entries = [];
       for (const { publicKey, inbox, expiresAt } of scan.receipts) {
         const envelope = await dummyFeedbackUpdate("first");
@@ -70,7 +80,8 @@ describe("feed buckets", () => {
     expect([depthFor(40, 0), depthFor(41, 0), depthFor(140, 0), depthFor(1, 3)]).toEqual([
       0, 1, 3, 3,
     ]);
-    const { backend, devices, revoke } = await publisherSetup(140);
+    const limits = { documentsRead: 1000 };
+    const { backend, devices, revoke } = await publisherSetup(140, limits);
     // Open receipts older than 90 days still count toward the depth.
     vi.setSystemTime(now + 200 * day);
     await backend.mutation(internal.cleanup.prune, {});
@@ -86,7 +97,14 @@ describe("feed buckets", () => {
     expect(await (await backend.fetch(root + "/buckets")).json()).toEqual({ depth: 3 });
     expect((await read("")).status).toBe(409);
     expect((await read("001")).status).toBe(409);
-    for (const bucket of buckets.slice(1)) expect((await commit(bucket)).status).toBe(200);
+    const count = (bucket: string) =>
+      devices.filter((d) => bucketOf(d.follow.publicKey, 3) === bucket).length;
+    for (const bucket of buckets.slice(1)) {
+      // Read and patch this bucket's receipts and the feed head, with no global sample.
+      limits.documentsRead = 2 * (count(bucket) + 1);
+      expect((await commit(bucket)).status).toBe(200);
+    }
+    limits.documentsRead = 1000;
 
     const pages = new Map<string, Response>();
     for (const bucket of buckets) pages.set(bucket, await read(bucket));
@@ -96,9 +114,7 @@ describe("feed buckets", () => {
       const { envelopes } = await response.json();
       expect(envelopes).toHaveLength(64);
       const mine = envelopes.filter((e: { enc: string }) => real.get(e.enc) === bucket);
-      expect(mine.length).toBe(
-        devices.filter((d) => bucketOf(d.follow.publicKey, 3) === bucket).length,
-      );
+      expect(mine.length).toBe(count(bucket));
       served += mine.length;
     }
     expect(served).toBe(140);
@@ -111,10 +127,88 @@ describe("feed buckets", () => {
     const other = buckets.find((b) => b !== home)!;
     expect((await commit(home)).status).toBe(200);
     expect((await read(other, { "if-none-match": etag(other) })).status).toBe(304);
-    expect((await read(home, { "if-none-match": etag(home) })).status).toBe(200);
+    const changed = await read(home, { "if-none-match": etag(home) });
+    expect(changed.status).toBe(200);
+    const current = changed.headers.get("etag")!;
+    const revoked = await backend.run(
+      async ({ db }) =>
+        (await db
+          .query("feedbackFollows")
+          .withIndex("by_key", (q) => q.eq("publicKey", target.follow.publicKey))
+          .unique())!.bucketPublication!.envelope.enc,
+    );
     expect((await revoke(target.secret)).status).toBe(200);
-    const after = (await (await read(home)).json()).envelopes;
-    expect(after).toHaveLength(64);
+    const after = await read(home, { "if-none-match": current });
+    expect(after.status).toBe(200);
+    expect(after.headers.get("etag")).not.toBe(current);
+    const { envelopes } = await after.json();
+    expect(envelopes).toHaveLength(64);
+    expect(envelopes).not.toContainEqual(expect.objectContaining({ enc: revoked }));
+  });
+
+  it("revalidates a matching bucket with only two reads until the exact expiry", async () => {
+    const limits = { documentsRead: 100, bytesRead: 1024 * 1024 };
+    const { backend, run } = await publisherSetup(1, limits);
+    await run();
+    const path = root + "/buckets/p";
+    const first = await backend.fetch(path);
+    const body = await first.text();
+    const etag = '"' + createHash("sha256").update(body).digest("base64url") + '"';
+    expect(first.headers.get("etag")).toBe(etag);
+    const follow = await backend.run(({ db }) => db.query("feedbackFollows").unique());
+    const { envelope, validUntil } = follow!.bucketPublication!;
+    expect(JSON.parse(body).envelopes).toContainEqual(envelope);
+    const poll = () => backend.fetch(path, { headers: { "if-none-match": etag } });
+    vi.setSystemTime(validUntil - 1);
+    limits.documentsRead = 2; // Feed head and bucket only.
+    limits.bytesRead = 4096; // Exclude the padding as well as the follows.
+    const hit = await poll();
+    expect(hit.status).toBe(304);
+    expect(hit.headers.get("etag")).toBe(etag);
+    expect(hit.headers.get("cache-control")).toBe(first.headers.get("cache-control"));
+    expect(await hit.text()).toBe("");
+    limits.documentsRead = 100;
+    limits.bytesRead = 1024 * 1024;
+    vi.setSystemTime(validUntil);
+    const expired = await poll();
+    expect(expired.status).toBe(200);
+    expect(expired.headers.get("etag")).not.toBe(etag);
+    expect((await expired.json()).envelopes).not.toContainEqual(envelope);
+  });
+
+  it("reads inline padding until recommit and removes obsolete padding at the first split", async () => {
+    const { backend } = await publisherSetup(40);
+    const { commit, post } = bucketPublisher(backend);
+    const path = root + "/buckets/p";
+    const { ciphertext, enc, keyId, version } = await dummyFeedbackUpdate("first");
+    const dummies = Array(64).fill({ ciphertext, enc, keyId, version });
+    await backend.run(async ({ db }) => {
+      const head = { appSlug: "xenon", depth: 0, generation: 1 };
+      await db.insert("feedbackFeeds", { ...head, observedAt: now });
+      await db.insert("feedbackBuckets", { ...head, prefix: "", dummies });
+    });
+    const legacy = JSON.stringify({ bucket: "", envelopes: dummies });
+    const headers = {
+      "if-none-match": '"' + createHash("sha256").update(legacy).digest("base64url") + '"',
+    };
+    expect(await (await backend.fetch(path)).text()).toBe(legacy);
+    expect((await backend.fetch(path, { headers })).status).toBe(304);
+    expect((await commit("")).status).toBe(200);
+    const current = await backend.fetch(path, { headers });
+    expect(current.status).toBe(200);
+
+    const { submit } = await registerDevice(backend, "xenon", xenonAppleId);
+    expect((await submit(makeReport({ follow: followRequest().follow }))).status).toBe(202);
+    expect((await (await post("scan", { bucket: "" })).json()).depth).toBe(1);
+    expect((await commit("0")).status).toBe(200);
+    expect(
+      (await backend.fetch(path, { headers: { "if-none-match": current.headers.get("etag")! } }))
+        .status,
+    ).toBe(409);
+    expect(await backend.run(({ db }) => db.query("feedbackBucketPadding").collect())).toHaveLength(
+      1,
+    );
+    expect((await backend.fetch(path + "0")).status).toBe(200);
   });
 
   it("serves anonymous bucket depth only for enabled apps", async () => {

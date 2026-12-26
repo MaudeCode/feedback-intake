@@ -108,7 +108,9 @@ export default defineSchema({
     outcomeCursor: v.optional(v.string()),
   }).index("by_app", ["appSlug"]),
 
-  // Dummy envelopes padding each bucket page to `slots`, replaced on every bucket commit.
+  // Keep padding out of the header read by scans and conditional requests.
+  feedbackBucketPadding: defineTable({ dummies: v.array(envelope) }),
+
   feedbackBuckets: defineTable({
     appSlug: v.string(),
     depth: v.number(),
@@ -116,7 +118,10 @@ export default defineSchema({
     generation: v.number(),
     // The generation of the last commit whose changes alert this bucket's devices.
     alerted: v.optional(v.number()),
-    dummies: v.array(envelope),
+    // Older buckets retain inline padding until their next commit.
+    dummies: v.union(v.array(envelope), v.id("feedbackBucketPadding")),
+    pageEtag: v.optional(v.string()),
+    nextExpiryAt: v.optional(v.number()),
   }).index("by_bucket", ["appSlug", "depth", "prefix"]),
 
   feedbackFollows: defineTable({
