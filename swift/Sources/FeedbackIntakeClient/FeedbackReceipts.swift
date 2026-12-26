@@ -56,27 +56,41 @@ private struct PendingReceipt: Codable {
         secret = supported ? SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).feedbackBase64URL } : nil
     }
 
+    private struct FollowingSubmission: Encodable {
+        let payload: FeedbackSubmissionPayload
+        let issuedAt: Int64
+        let publicKey: String
+        let verifier: String
+
+        enum Field: CodingKey { case follow, version, issuedAt, publicKey, verifier }
+
+        func encode(to encoder: Encoder) throws {
+            try payload.encode(to: encoder)
+            var fields = encoder.container(keyedBy: Field.self)
+            var follow = fields.nestedContainer(keyedBy: Field.self, forKey: .follow)
+            try follow.encode(1, forKey: .version)
+            try follow.encode(issuedAt, forKey: .issuedAt)
+            try follow.encode(publicKey, forKey: .publicKey)
+            try follow.encode(verifier, forKey: .verifier)
+        }
+    }
+
     func submission(_ payload: FeedbackSubmissionPayload) throws -> Data {
         let data = payload.encoded()
         guard data.feedbackSHA256 == fingerprint else { throw FeedbackRefusal.conflict }
         guard let privateKey, let secret else { return data }
         let key = try P256.KeyAgreement.PrivateKey(rawRepresentation: privateKey)
-        guard var fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw FeedbackRefusal.invalid
-        }
-        fields["follow"] = [
-            "version": 1, "issuedAt": issuedAt,
-            "publicKey": key.publicKey.x963Representation.feedbackBase64URL,
-            "verifier": Data(secret.utf8).feedbackSHA256.feedbackBase64URL,
-        ] as [String: Any]
-        return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+        return try JSONEncoder.feedbackCanonical().encode(FollowingSubmission(
+            payload: payload, issuedAt: issuedAt,
+            publicKey: key.publicKey.x963Representation.feedbackBase64URL,
+            verifier: Data(secret.utf8).feedbackSHA256.feedbackBase64URL
+        ))
     }
 }
 
 extension FeedbackClient {
     private func receiptKey(_ requestId: String) throws -> String {
-        guard endpoint.origin.scheme == "https", FeedbackEndpoint.isValidAppId(endpoint.appId),
-              UUID(uuidString: requestId) != nil else { throw FeedbackRefusal.invalid }
+        guard endpoint.isValid, UUID(uuidString: requestId) != nil else { throw FeedbackRefusal.invalid }
         return Data("\(endpoint.origin.absoluteString)\n\(endpoint.appId)\n\(requestId.lowercased())".utf8).feedbackSHA256Hex
     }
 
@@ -117,7 +131,7 @@ extension FeedbackClient {
         let key = try receiptKey(requestId)
         if let secret = try receipt(key, in: store)?.secret {
             let body = try JSONEncoder().encode(["secret": secret])
-            let (data, _) = try await sendRequest("POST", "/v1/apps/\(endpoint.appId)/follow/revoke", body: body, expecting: 200)
+            let (data, _) = try await sendRequest("POST", endpoint.followRevokePath, body: body, expecting: 200)
             guard try JSONDecoder().decode([String: String].self, from: data)["status"] == "revoked" else {
                 throw URLError(.badServerResponse)
             }

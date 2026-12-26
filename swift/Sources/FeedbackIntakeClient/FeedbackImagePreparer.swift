@@ -36,7 +36,7 @@ public struct PreparedFeedbackImage: Codable, Equatable, Identifiable, Sendable 
     }
 
     public var fileName: String {
-        let ext = contentType == FeedbackImageFormat.png.rawValue ? "png" : "jpg"
+        let ext = (FeedbackImageFormat(rawValue: contentType) ?? .jpeg).fileExtension
         return "\(id.uuidString).\(ext)"
     }
 

@@ -14,32 +14,48 @@ public struct FeedbackEndpoint: Equatable, Sendable {
     public static func parse(origin value: String?, appId: String) -> FeedbackEndpoint? {
         guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
-              let url = URL(string: raw),
-              url.scheme == "https",
-              url.host?.isEmpty == false,
-              isValidAppId(appId)
-        else {
-            return nil
-        }
-        return FeedbackEndpoint(origin: url, appId: appId)
+              let url = URL(string: raw) else { return nil }
+        let endpoint = FeedbackEndpoint(origin: url, appId: appId)
+        return endpoint.isValid ? endpoint : nil
+    }
+
+    static func isValidOrigin(_ url: URL) -> Bool {
+        let path = url.path(percentEncoded: true)
+        return url.scheme == "https" && url.host?.isEmpty == false &&
+            url.user == nil && url.password == nil && url.query == nil && url.fragment == nil &&
+            (path.isEmpty || path == "/")
     }
 
     public static func isValidAppId(_ value: String) -> Bool {
-        guard !value.isEmpty, value.count <= 32 else { return false }
-        return value.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 97 && scalar.value <= 122) || // a-z
-                (scalar.value >= 48 && scalar.value <= 57) || // 0-9
-                scalar == "-" || scalar == "_"
-        }
+        value.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,63}/) != nil
     }
 
-    public var challengePath: String { "/v1/apps/\(appId)/attest/challenge" }
-    public var registerPath: String { "/v1/apps/\(appId)/attest/register" }
-    public var feedbackPath: String { "/v1/apps/\(appId)/feedback" }
+    var isValid: Bool {
+        Self.isValidOrigin(origin) && Self.isValidAppId(appId)
+    }
+
+    private var appPath: String { "/v1/apps/\(appId)" }
+
+    func validatedPath(_ suffix: String) throws -> String {
+        guard isValid else { throw FeedbackRefusal.invalid }
+        return "\(appPath)/\(suffix)"
+    }
+
+    func bucketsPath(prefix: String? = nil) throws -> String {
+        try validatedPath(prefix.map { "buckets/p\($0)" } ?? "buckets")
+    }
+
+    var followRevokePath: String {
+        get throws { try validatedPath("follow/revoke") }
+    }
+
+    public var challengePath: String { "\(appPath)/attest/challenge" }
+    public var registerPath: String { "\(appPath)/attest/register" }
+    public var feedbackPath: String { "\(appPath)/feedback" }
 
     public func attachmentPath(reportId: String, index: Int) -> String {
         let encoded = reportId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? reportId
-        return "/v1/apps/\(appId)/feedback/\(encoded)/attachments/\(index)"
+        return "\(feedbackPath)/\(encoded)/attachments/\(index)"
     }
 
     public func url(forPath path: String) -> URL {

@@ -115,8 +115,6 @@ final class FeedbackIntakeClientTests: XCTestCase {
     func testEndpointParsingAndPaths() {
         XCTAssertNil(FeedbackEndpoint.parse(origin: nil, appId: "xenon"))
         XCTAssertNil(FeedbackEndpoint.parse(origin: "", appId: "xenon"))
-        XCTAssertNil(FeedbackEndpoint.parse(origin: "http://insecure.example.com", appId: "xenon"))
-        XCTAssertNil(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "UPPER"))
 
         let endpoint = FeedbackEndpoint.parse(origin: " https://intake.example.com ", appId: "xenon")
         XCTAssertEqual(endpoint?.feedbackPath, "/v1/apps/xenon/feedback")
@@ -126,6 +124,45 @@ final class FeedbackIntakeClientTests: XCTestCase {
             endpoint?.attachmentPath(reportId: "rep-123", index: 0),
             "/v1/apps/xenon/feedback/rep-123/attachments/0"
         )
+    }
+
+    func testEndpointValidationAcrossParsingBucketsAndRevocation() async throws {
+        let origin = "https://intake.example.com"
+        let requestId = "11111111-1111-4111-8111-111111111111"
+        func check(_ value: String, _ appId: String, valid: Bool) async throws {
+            let label = "\(value) \(appId)"
+            let endpoint = FeedbackEndpoint(origin: try XCTUnwrap(URL(string: value)), appId: appId)
+            XCTAssertEqual(FeedbackEndpoint.parse(origin: value, appId: appId), valid ? endpoint : nil, label)
+            let transport = RecordedTransport([{ _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }])
+            let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
+            let store = ReceiptVault()
+            do {
+                let buckets = try await client.feedbackBuckets(for: [])
+                XCTAssertTrue(valid, "Fetched buckets for \(label)")
+                XCTAssertEqual(buckets.depth, 0)
+            } catch let error as FeedbackRefusal {
+                XCTAssertEqual(error, valid ? nil : .invalid, label)
+            }
+            do {
+                try await client.revokeFollow(requestId: requestId, store: store)
+                XCTAssertTrue(valid, "Accepted revocation for \(label)")
+            } catch let error as FeedbackRefusal {
+                XCTAssertEqual(error, valid ? nil : .invalid, label)
+            }
+            XCTAssertEqual(transport.requests.compactMap { $0.url?.path }, valid ? ["/v1/apps/\(appId)/buckets"] : [], label)
+            XCTAssertEqual(store.readCount, valid ? 1 : 0, label)
+        }
+        for value in ["http://intake.example.com", "https:///", "https://user@intake.example.com",
+                      "https://user:pass@intake.example.com", origin + "?query", origin + "#fragment", origin + "/path"] {
+            try await check(value, "xenon", valid: false)
+        }
+        for appId in ["", "-app", "_app", "UPPER", "a/b", "café", String(repeating: "a", count: 65)] {
+            try await check(origin, appId, valid: false)
+        }
+        try await check(origin, "0", valid: true)
+        for length in [33, 64] {
+            try await check(origin + "/", "1-_" + String(repeating: "a", count: length - 3), valid: true)
+        }
     }
 
     func testPayloadEncodesInstallIdOnlyWhenSupplied() throws {
@@ -213,9 +250,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
     }
 
     func testDeliverRegistersKeyRetriesOnceAndUploadsAttachments() async throws {
-        let endpoint = try XCTUnwrap(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon"))
         let device = FakeDeviceAttestation()
-        let keyStore = InMemoryKeyStore()
         let imageBytes = Data("synthetic-image-bytes".utf8)
         let payload = FeedbackSubmissionPayload(
             requestId: UUID(uuidString: "11111111-1111-4111-8111-111111111111")!,
@@ -274,8 +309,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
             },
         ])
 
-        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
-        let attestor = FeedbackAttestor(device: device, client: client, keyStore: keyStore)
+        let (client, attestor) = makeClient(transport: transport, preAttested: false, device: device)
         let outcome = await client.deliver(body: body, attachments: [imageBytes, Data("1234".utf8)], attestor: attestor)
 
         guard case .confirmed(let confirmation) = outcome else {
@@ -292,10 +326,8 @@ final class FeedbackIntakeClientTests: XCTestCase {
     }
 
     func testUnverifiedForgetsKeyAndRateLimitParsesRetryAfter() async throws {
-        let endpoint = try XCTUnwrap(FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon"))
         let device = FakeDeviceAttestation()
         let keyStore = InMemoryKeyStore()
-        keyStore.set("stale-key", forKey: "feedbackAttestKey.xenon.intake.example.com")
 
         let transport = RecordedTransport([
             { _ in (Data(#"{"error":"unauthorized"}"#.utf8), 401, [:]) },
@@ -303,8 +335,7 @@ final class FeedbackIntakeClientTests: XCTestCase {
             { _ in (Data(#"{"status":"registered"}"#.utf8), 200, [:]) },
             { _ in (Data(#"{"error":"rate_limited"}"#.utf8), 429, ["Retry-After": "120"]) },
         ])
-        let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
-        let attestor = FeedbackAttestor(device: device, client: client, keyStore: keyStore)
+        let (client, attestor) = makeClient(transport: transport, device: device, keyStore: keyStore)
 
         let first = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
         guard case .refused(.unverified, unconfirmed: false) = first else {
@@ -407,7 +438,14 @@ final class FeedbackIntakeClientTests: XCTestCase {
 private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
-    func read(_ key: String) -> Data? { lock.withLock { values[key] } }
+    private var reads = 0
+    var readCount: Int { lock.withLock { reads } }
+    func read(_ key: String) -> Data? {
+        lock.withLock {
+            reads += 1
+            return values[key]
+        }
+    }
     func insertIfAbsent(_ data: Data, for key: String) {
         lock.withLock { if values[key] == nil { values[key] = data } }
     }
@@ -415,14 +453,16 @@ private final class ReceiptVault: FeedbackReceiptStore, @unchecked Sendable {
 }
 
 extension FeedbackIntakeClientTests {
-    private func followClient(
-        _ transport: RecordedTransport, device: FakeDeviceAttestation = FakeDeviceAttestation()
+    private func makeClient(
+        transport: RecordedTransport, preAttested: Bool = true,
+        device: FakeDeviceAttestation = FakeDeviceAttestation(), keyStore: InMemoryKeyStore = InMemoryKeyStore()
     ) -> (FeedbackClient, FeedbackAttestor) {
         let endpoint = FeedbackEndpoint.parse(origin: "https://intake.example.com", appId: "xenon")!
         let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
-        let keys = InMemoryKeyStore()
-        keys.set("attested", forKey: "feedbackAttestKey.xenon.intake.example.com")
-        return (client, FeedbackAttestor(device: device, client: client, keyStore: keys))
+        if preAttested {
+            keyStore.set("attested", forKey: "feedbackAttestKey.xenon.intake.example.com")
+        }
+        return (client, FeedbackAttestor(device: device, client: client, keyStore: keyStore))
     }
 
     func testDeliveryMapsDefinitiveHTTPFailuresWithoutRetrying() async {
@@ -431,7 +471,7 @@ extension FeedbackIntakeClientTests {
         ]
         for (status, expected) in cases {
             let transport = RecordedTransport([{ _ in (Data(), status, [:]) }])
-            let (client, attestor) = followClient(transport)
+            let (client, attestor) = makeClient(transport: transport)
             let outcome = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
             switch outcome {
             case .conflict: XCTAssertEqual(expected, .conflict)
@@ -446,7 +486,7 @@ extension FeedbackIntakeClientTests {
 
     func testUnsupportedDeviceStopsBeforeSending() async {
         let transport = RecordedTransport([])
-        let (client, attestor) = followClient(transport, device: FakeDeviceAttestation(isSupported: false))
+        let (client, attestor) = makeClient(transport: transport, device: FakeDeviceAttestation(isSupported: false))
         let outcome = await client.deliver(body: Data("{}".utf8), attachments: [], attestor: attestor)
         guard case .unconfirmed(let error) = outcome else { return XCTFail("Unexpected outcome \(outcome)") }
         XCTAssertTrue(error is FeedbackAttestor.UnsupportedError)
@@ -458,7 +498,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(#"{"reportId":"abcdefgh123","attachments":[{"index":0,"status":"accepted","uploadToken":"token"}]}"#.utf8), 202, [:]) },
             { _ in (Data(), 410, [:]) },
         ])
-        let (client, attestor) = followClient(transport)
+        let (client, attestor) = makeClient(transport: transport)
         let outcome = await client.deliver(body: Data("{}".utf8), attachments: [Data("photo".utf8)], attestor: attestor)
         guard case .confirmed(let result) = outcome else { return XCTFail("Unexpected outcome \(outcome)") }
         XCTAssertEqual(transport.requests.map(\.httpMethod), ["POST", "PUT"])
@@ -470,7 +510,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(), 204, ["X-Feedback-Follow": "1"]) },
             { _ in (Data(#"{"reportId":"abcdefgh123","follow":"withoutFollow"}"#.utf8), 202, [:]) },
         ])
-        let (client, attestor) = followClient(transport)
+        let (client, attestor) = makeClient(transport: transport)
         let store = ReceiptVault()
         let web = FeedbackSubmissionPayload(kind: .bug, title: "Web", body: "Detail", client: .init(platform: "web"))
         guard case .refused(.invalid, unconfirmed: false) = await client.deliverFollowing(
@@ -499,7 +539,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted","attachments":[{"index":0,"status":"accepted","uploadToken":"token"}]}"#.utf8), 202, [:]) },
             { _ in throw URLError(.networkConnectionLost) },
         ])
-        let (client, attestor) = followClient(first)
+        let (client, attestor) = makeClient(transport: first)
         guard case .unconfirmed(let error) = await client.deliverFollowing(
             payload, attachments: [image], attestor: attestor, store: store,
             now: { Date(timeIntervalSince1970: 1_800_000_000.125) }
@@ -509,11 +549,14 @@ extension FeedbackIntakeClientTests {
         let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let follow = try XCTUnwrap(wire["follow"] as? [String: Any])
         XCTAssertEqual(follow["issuedAt"] as? Int64, 1_800_000_000_125)
+        var expected = try XCTUnwrap(JSONSerialization.jsonObject(with: payload.encoded()) as? [String: Any])
+        expected["follow"] = follow
+        XCTAssertEqual(body, try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys, .withoutEscapingSlashes]))
         XCTAssertEqual(first.requests[2].httpBody, body)
         let retry = RecordedTransport([
             { _ in (Data(#"{"reportId":"abcdefgh123","follow":"accepted","attachments":[{"index":0,"status":"stored"}]}"#.utf8), 202, [:]) },
         ])
-        let (relaunched, newAttestor) = followClient(retry)
+        let (relaunched, newAttestor) = makeClient(transport: retry)
         guard case .confirmed(let result) = await relaunched.deliverFollowing(payload, attachments: [image], attestor: newAttestor, previouslyUnconfirmed: true, store: store)
         else { return XCTFail("Retry failed") }
         XCTAssertEqual(result.follow, .accepted)
@@ -531,7 +574,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(#"{"status":"unknown"}"#.utf8), 200, [:]) },
             { _ in (Data(#"{"status":"revoked"}"#.utf8), 200, [:]) },
         ])
-        let (relaunched, newAttestor) = followClient(retry)
+        let (relaunched, newAttestor) = makeClient(transport: retry)
         let payload = FeedbackSubmissionPayload(kind: .bug, title: "First", body: "Detail", client: .init())
         guard case .confirmed = await relaunched.deliverFollowing(payload, attachments: [], attestor: newAttestor, store: store)
         else { return XCTFail("First submission failed") }
@@ -575,7 +618,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(), 204, [:]) },
             { _ in (Data(#"{"reportId":"legacy"}"#.utf8), 202, [:]) },
         ])
-        let (client, attestor) = followClient(transport)
+        let (client, attestor) = makeClient(transport: transport)
         let payload = FeedbackSubmissionPayload(kind: .other, title: "Old", body: "Report", client: .init())
         guard case .confirmed(let result) = await client.deliverFollowing(payload, attachments: [], attestor: attestor, store: ReceiptVault())
         else { return XCTFail("Legacy intake failed") }
@@ -585,14 +628,17 @@ extension FeedbackIntakeClientTests {
 }
 
 extension FeedbackIntakeClientTests {
+    private var repositoryRoot: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+    }
+
     func testAuthenticatedServerVectorAndRotation() throws {
         struct Vector: Decodable {
             let publisher: Data
             let recipientPrivate: Data
         }
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        let fixture = try Data(contentsOf: root.appending(path: "intake/tests/update-v1.json"))
+        let fixture = try Data(contentsOf: repositoryRoot.appending(path: "intake/tests/update-v1.json"))
         let vector = try JSONDecoder().decode(Vector.self, from: fixture)
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? [String: Any])
         let envelope = try XCTUnwrap(fields["envelope"] as? [String: Any])
@@ -630,9 +676,7 @@ extension FeedbackIntakeClientTests {
     }
 
     private func feedFixture() throws -> (FeedVector, [[String: Any]]) {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        let data = try Data(contentsOf: root.appending(path: "intake/tests/feed-v1.json"))
+        let data = try Data(contentsOf: repositoryRoot.appending(path: "intake/tests/feed-v1.json"))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let snapshot = try XCTUnwrap(object["snapshot"] as? [String: Any])
         return (try JSONDecoder().decode(FeedVector.self, from: data), try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]]))
@@ -649,7 +693,7 @@ extension FeedbackIntakeClientTests {
         let reader = try FeedbackUpdateReader(privateKey: vector.keys[0], appId: "xenon", after: 0)
         let prefix = vector.prefixes[0]
         func check(_ transport: RecordedTransport, expecting refusal: FeedbackRefusal?) async throws {
-            let (client, _) = followClient(transport)
+            let (client, _) = makeClient(transport: transport)
             do {
                 let buckets = try await client.feedbackBuckets(for: [reader])
                 XCTAssertNil(refusal)
@@ -713,7 +757,7 @@ extension FeedbackIntakeClientTests {
             { _ in (Data(), 304, ["ETag": #""b1000""#]) },
             { _ in try page("1001", [envelopes[1]], tag: #""b1001""#) },
         ])
-        let (client, _) = followClient(transport)
+        let (client, _) = makeClient(transport: transport)
         var matched = readers
         let first = try await client.feedbackBuckets(for: readers)
         XCTAssertEqual(first.depth, 1)
@@ -821,7 +865,7 @@ extension FeedbackIntakeClientTests {
             let envelope = try sealedEnvelope(publisher: publisher, recipient: recipient.publicKey,
                                               payload: snapshot, padForBucket: true)
             let page = try bucketPage("", envelopes: Array(repeating: envelope, count: 64))
-            let (client, _) = followClient(RecordedTransport([
+            let (client, _) = makeClient(transport: RecordedTransport([
                 { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
             ]))
             var reader = try FeedbackUpdateReader(privateKey: recipient.rawRepresentation, appId: "xenon", after: 0)
