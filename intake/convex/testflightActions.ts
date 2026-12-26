@@ -25,7 +25,7 @@ export const fetchSubmission = internalAction({
     if (!claimed.proceed) return null;
 
     const fetchAttempt = { testflightId, attempt: claimed.attempts };
-    const fail = (errorCode: string) =>
+    const failFetch = (errorCode: string) =>
       ctx.runMutation(internal.testflight.recordFetchFailure, {
         ...fetchAttempt,
         errorCode,
@@ -35,12 +35,12 @@ export const fetchSubmission = internalAction({
     const app = resolveApp(claimed.appSlug);
     const appConfig = resolveTestFlightConfig(app);
     if (isTestFlightGloballyDisabled() || !appConfig) {
-      return fail("testflight_disabled");
+      return failFetch("testflight_disabled");
     }
 
     const credentials = readAppleApiCredentials();
     if (!credentials) {
-      return fail("missing_apple_credentials");
+      return failFetch("missing_apple_credentials");
     }
 
     const fetched = await fetchTestFlightSubmission(
@@ -50,7 +50,7 @@ export const fetchSubmission = internalAction({
       now,
     );
     if (fetched.status === "not_found") {
-      if (claimed.attempts < 3) return fail("apple_http_404");
+      if (claimed.attempts < 3) return failFetch("apple_http_404");
       await ctx.runMutation(internal.testflight.rejectSubmission, {
         ...fetchAttempt,
         reason: "submission_not_found",
@@ -58,7 +58,7 @@ export const fetchSubmission = internalAction({
       return null;
     }
     if (fetched.status === "error") {
-      return fail(fetched.code);
+      return failFetch(fetched.code);
     }
 
     // Independently confirm app ownership from Apple's build -> app relationship and bundle IDs.
@@ -84,7 +84,7 @@ export const fetchSubmission = internalAction({
         bytes: blob.size,
       });
       if (status !== "reserved") {
-        if (status !== "stale") await fail(status);
+        if (status !== "stale") await failFetch(status);
         return null;
       }
       const storageId = await ctx.storage.store(blob);
@@ -113,12 +113,12 @@ export const fetchSubmission = internalAction({
 
       if (claimed.submissionType === "screenshot") {
         if (fetched.submission.screenshotUrls.length === 0) {
-          return fail("missing_screenshot_assets");
+          return failFetch("missing_screenshot_assets");
         }
         for (const [index, url] of fetched.submission.screenshotUrls.entries()) {
           const downloaded = await downloadTestFlightScreenshot(url);
           if (downloaded.status !== "ok") {
-            return fail(downloaded.code);
+            return failFetch(downloaded.code);
           }
           const storageId = await storeAsset(
             new Blob([downloaded.data], { type: "application/octet-stream" }),
@@ -135,7 +135,7 @@ export const fetchSubmission = internalAction({
       } else {
         const logResult = await fetchTestFlightCrashLog(credentials, claimed.submissionId, now);
         if (logResult.status === "error") {
-          return fail(logResult.code);
+          return failFetch(logResult.code);
         }
         if (logResult.status === "found") {
           const redacted = redactCrashLog(
@@ -211,7 +211,7 @@ export const fetchSubmission = internalAction({
         now: Date.now(),
       });
     } catch {
-      return fail("unexpected_fetch_error");
+      return failFetch("unexpected_fetch_error");
     }
     return null;
   },
@@ -220,52 +220,55 @@ export const fetchSubmission = internalAction({
 export const cleanupSubmission = internalAction({
   args: { testflightId: v.id("testflightSubmissions") },
   returns: v.null(),
-  handler: async (ctx, { testflightId }) => {
+  handler: async (ctx, { testflightId }): Promise<null> => {
     const now = Date.now();
     const claimed = await ctx.runMutation(internal.testflight.beginCleanup, { testflightId, now });
     if (!claimed.proceed) return null;
 
-    const credentials = readAppleApiCredentials();
-    if (!credentials) {
-      await ctx.runMutation(internal.testflight.recordCleanupFailure, {
+    const failCleanup = (
+      errorCode: string,
+      nextStatus: "cleanup_failed" | "cleanup_verifying" = "cleanup_failed",
+    ) =>
+      ctx.runMutation(internal.testflight.recordCleanupFailure, {
         testflightId,
-        nextStatus: "cleanup_failed",
-        errorCode: "missing_apple_credentials",
+        nextStatus,
+        errorCode,
         now: Date.now(),
       });
-      return null;
-    }
+
+    const credentials = readAppleApiCredentials();
+    if (!credentials) return failCleanup("missing_apple_credentials");
+
+    const reconcileAbsence = async (checkedAt: number, deleteError?: string) => {
+      const check = await confirmTestFlightSubmissionAbsent(
+        credentials,
+        claimed.submissionType,
+        claimed.submissionId,
+        checkedAt,
+      );
+      if (check.status === "absent") {
+        await ctx.runMutation(internal.testflight.completeCleanup, {
+          testflightId,
+          now: Date.now(),
+        });
+      } else if (deleteError !== undefined) {
+        // Only confirmed absence supersedes a failed DELETE.
+        await failCleanup(deleteError);
+      } else if (check.status === "error") {
+        await failCleanup(check.code, "cleanup_verifying");
+      } else {
+        return "present";
+      }
+      return "handled";
+    };
 
     try {
-      // If a previous attempt already sent DELETE or was interrupted mid-run,
-      // reconcile first with a fresh Apple read.
+      // A previous attempt may have sent DELETE before it was interrupted.
       if (
         claimed.previousStatus === "cleanup_verifying" ||
         claimed.previousStatus === "cleanup_running"
       ) {
-        const check = await confirmTestFlightSubmissionAbsent(
-          credentials,
-          claimed.submissionType,
-          claimed.submissionId,
-          now,
-        );
-        if (check.status === "absent") {
-          await ctx.runMutation(internal.testflight.completeCleanup, {
-            testflightId,
-            now: Date.now(),
-          });
-          return null;
-        }
-        if (check.status === "error") {
-          await ctx.runMutation(internal.testflight.recordCleanupFailure, {
-            testflightId,
-            nextStatus: "cleanup_verifying",
-            errorCode: check.code,
-            now: Date.now(),
-          });
-          return null;
-        }
-        // Still present on Apple: fall through to DELETE + confirm below.
+        if ((await reconcileAbsence(now)) === "handled") return null;
       }
 
       const deleted = await deleteTestFlightSubmission(
@@ -274,66 +277,13 @@ export const cleanupSubmission = internalAction({
         claimed.submissionId,
         now,
       );
-      if (deleted.status === "error") {
-        // Reconcile ambiguous DELETE result immediately with a fresh Apple read.
-        const reconcile = await confirmTestFlightSubmissionAbsent(
-          credentials,
-          claimed.submissionType,
-          claimed.submissionId,
-          Date.now(),
-        );
-        if (reconcile.status === "absent") {
-          await ctx.runMutation(internal.testflight.completeCleanup, {
-            testflightId,
-            now: Date.now(),
-          });
-          return null;
-        }
-        await ctx.runMutation(internal.testflight.recordCleanupFailure, {
-          testflightId,
-          nextStatus: "cleanup_failed",
-          errorCode: deleted.code,
-          now: Date.now(),
-        });
-        return null;
-      }
-
-      // Confirm absence with a fresh Apple GET before marking cleaned.
-      const confirmed = await confirmTestFlightSubmissionAbsent(
-        credentials,
-        claimed.submissionType,
-        claimed.submissionId,
+      const result = await reconcileAbsence(
         Date.now(),
+        deleted.status === "error" ? deleted.code : undefined,
       );
-      if (confirmed.status === "absent") {
-        await ctx.runMutation(internal.testflight.completeCleanup, {
-          testflightId,
-          now: Date.now(),
-        });
-        return null;
-      }
-      if (confirmed.status === "present") {
-        await ctx.runMutation(internal.testflight.recordCleanupFailure, {
-          testflightId,
-          nextStatus: "cleanup_failed",
-          errorCode: "still_present_after_delete",
-          now: Date.now(),
-        });
-        return null;
-      }
-      await ctx.runMutation(internal.testflight.recordCleanupFailure, {
-        testflightId,
-        nextStatus: "cleanup_verifying",
-        errorCode: confirmed.code,
-        now: Date.now(),
-      });
+      if (result === "present") await failCleanup("still_present_after_delete");
     } catch {
-      await ctx.runMutation(internal.testflight.recordCleanupFailure, {
-        testflightId,
-        nextStatus: "cleanup_failed",
-        errorCode: "unexpected_cleanup_error",
-        now: Date.now(),
-      });
+      await failCleanup("unexpected_cleanup_error");
     }
     return null;
   },

@@ -14,8 +14,7 @@ import {
   deleteDiagnosticReports,
   diagnosticChunks,
 } from "./lib/storage";
-import { patchSubmission } from "./testflight";
-import { retryDelayMs } from "./lib/testflight";
+import { scheduleFetchRetry } from "./testflight";
 
 const batchSize = 100;
 // Reads include the documents Convex loads on delete. Reserve room for both scans and writes.
@@ -31,17 +30,7 @@ async function resetTestFlightSubmissionForRefetch(
 ) {
   const submission = await ctx.db.get(submissionId);
   if (!submission || submission.status !== "ready") return;
-  const nextAttemptAt = now + retryDelayMs(submission.attempts);
-  await patchSubmission(ctx, submission, {
-    status: "fetch_failed",
-    reportId: undefined,
-    lastError: errorCode,
-    leaseUntil: undefined,
-    nextAttemptAt,
-  });
-  await ctx.scheduler.runAt(nextAttemptAt, internal.testflightActions.fetchSubmission, {
-    testflightId: submission._id,
-  });
+  await scheduleFetchRetry(ctx, submission, errorCode, now, { reportId: undefined });
 }
 
 export const prune = internalMutation({
