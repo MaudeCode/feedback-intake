@@ -35,21 +35,21 @@ export function readStartup(env: NodeJS.ProcessEnv) {
 
 async function main() {
   const { clients, ...options } = readStartup(process.env);
-  const relay = createRelay({ ...options, now: Date.now });
+  const relay = await createRelay({ ...options, now: Date.now });
   const stop = new AbortController();
   process.once("SIGTERM", () => stop.abort());
   relay.server.listen(8080, "0.0.0.0");
   try {
     for await (const _ of setInterval(10000, undefined, { signal: stop.signal })) {
       if (stop.signal.aborted) break;
-      await relay.tick().catch(() => console.error("Relay tick failed."));
+      await relay.tick();
     }
   } catch (error) {
     if (!stop.signal.aborted || !(error instanceof Error) || error.name !== "AbortError")
       throw error;
   } finally {
     // An in-flight delivery can still write to SQLite until its tick finishes.
-    await new Promise((resolve) => relay.server.close(resolve));
+    await relay.close();
     await Promise.all(clients.map((client) => client.close()));
   }
 }

@@ -44,9 +44,21 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
   let generations = new Map<string, number>();
   let snapshot: Map<string, number> | undefined;
 
+  // Hints only. A cold start or a changed registration falls back to the sealed row.
+  const notBefore = new Map<number, number>();
   let statements;
   try {
-    db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON; BEGIN EXCLUSIVE; COMMIT");
+    db.exec(`
+      PRAGMA locking_mode=EXCLUSIVE;
+      PRAGMA foreign_keys=ON;
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA auto_vacuum=INCREMENTAL;
+      BEGIN EXCLUSIVE;
+      COMMIT;
+    `);
+    // Existing non-vacuum databases need a one-time rebuild for the pointer map.
+    if (db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum === 0) db.exec("VACUUM");
     db.exec(`
       CREATE TABLE IF NOT EXISTS apps (id TEXT PRIMARY KEY, sealed BLOB NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS subs (id INTEGER PRIMARY KEY, app TEXT NOT NULL,
@@ -71,6 +83,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       app: db.prepare("INSERT OR REPLACE INTO apps VALUES (?,?)"),
       insert: db.prepare("INSERT INTO subs (app,handle,tag,sealed) VALUES (?,?,?,?) RETURNING id"),
       update: db.prepare("UPDATE subs SET handle=?,tag=?,sealed=? WHERE id=?"),
+      rewrite: db.prepare("UPDATE subs SET sealed=? WHERE id=?"),
       byHandle: db.prepare("SELECT id,handle,sealed FROM subs WHERE handle=?"),
       byTag: db.prepare("SELECT id,handle,sealed FROM subs WHERE tag=?"),
       byId: db.prepare("SELECT app,handle,sealed FROM subs WHERE id=?"),
@@ -83,7 +96,7 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
       count: db.prepare("SELECT n FROM totals WHERE app=?"),
       lastId: db.prepare("SELECT max(id) AS id FROM subs WHERE app=?"),
       queued: db.prepare(
-        "SELECT id,handle,sealed FROM wake JOIN subs ON id=wake.sub WHERE app=? AND id>? AND id<=? ORDER BY id LIMIT ?",
+        "SELECT id FROM wake JOIN subs ON id=wake.sub WHERE app=? AND id>? AND id<=? ORDER BY id LIMIT ?",
       ),
       all: db.prepare(
         "SELECT id,handle,sealed FROM subs WHERE app=? AND id>? AND id<=? ORDER BY id LIMIT ?",
@@ -101,8 +114,6 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     const handle = Buffer.from(row.handle as Uint8Array);
     return { id: Number(row.id), handle, sub: open<Subscription>(subAad(app, handle), row.sealed) };
   };
-  const page = (query: typeof s.all) => (app: string, after: number, through: number) =>
-    query.all(app, after, through, pageSize).map((row) => read(app, row)!);
   function rowValues(app: string, handle: Buffer, sub: Subscription) {
     return [
       handle,
@@ -116,13 +127,14 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     const values = rowValues(app, handle, sub);
     if (id === undefined) id = Number((s.insert.get(app, ...values) as { id: number }).id);
     else s.update.run(...values, id);
+    notBefore.delete(id);
     s.clearPrefixes.run(id);
     for (const prefix of sub.prefixes) s.addPrefix.run(tag("prefix", app, prefix), id);
     return id;
   }
   // The owner digest lives only in the handle, so a rewrite that keeps the owner reuses the handle.
   function rewrite(app: string, row: Row) {
-    s.update.run(...rowValues(app, row.handle, row.sub), row.id);
+    s.rewrite.run(seal(subAad(app, row.handle), row.sub), row.id);
   }
   function transaction<T>(fn: () => T): T {
     db.exec("BEGIN IMMEDIATE");
@@ -186,21 +198,28 @@ export function openStore(path: string, key: Buffer, ids: string[]) {
     },
     put,
     rewrite,
-    remove: (id: number) => void s.remove.run(id),
+    notBefore,
+    remove(id: number) {
+      notBefore.delete(id);
+      s.remove.run(id);
+    },
+    vacuum: () => db.exec("PRAGMA incremental_vacuum(64)"),
     enqueue: (id: number) => void s.enqueue.run(id),
-    dequeue: (id: number) => void s.dequeue.run(id),
+    dequeue: (id: number) => s.dequeue.run(id).changes !== 0,
     // A stored prefix matches every bucket below it, so a coarser registration survives deeper splits.
     signal(app: string, buckets: string[]) {
-      const tags = new Set<string>();
+      const prefixes = new Set<string>();
       for (const bucket of buckets)
-        for (let depth = 0; depth <= bucket.length; depth++)
-          tags.add(tag("prefix", app, bucket.slice(0, depth)).toString("hex"));
-      for (const value of tags) s.enqueuePrefix.run(Buffer.from(value, "hex"));
+        for (let depth = 0; depth <= bucket.length; depth++) prefixes.add(bucket.slice(0, depth));
+      for (const prefix of prefixes) s.enqueuePrefix.run(tag("prefix", app, prefix));
     },
     count: (app: string) => Number(s.count.get(app)?.n ?? 0),
     lastId: (app: string) => Number(s.lastId.get(app)?.id ?? 0),
-    queued: page(s.queued),
-    all: page(s.all),
+    // Page only IDs. Read the current sealed value once a send slot is available.
+    queued: (app: string, after: number, through: number) =>
+      s.queued.all(app, after, through, pageSize) as { id: number }[],
+    all: (app: string, after: number, through: number) =>
+      s.all.all(app, after, through, pageSize).map((row) => read(app, row)!),
     clearQueue: () => void db.exec("DELETE FROM wake"),
     close() {
       db.close();

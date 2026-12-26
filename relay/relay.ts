@@ -1,5 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { setImmediate } from "node:timers/promises";
 import { openStore, pageSize, type Store, type Subscription } from "./store.ts";
 
 export type Route = {
@@ -10,6 +11,8 @@ export type Route = {
 export type App = { id: string; signalKey: Buffer; routes: Route[]; minPrefixLength?: number };
 
 const minute = 60_000;
+const concurrency = 16;
+const dueAt = (sub: Subscription) => sub.last + (sub.retry ? 15 : 30) * minute;
 const lifetime = 30 * 24 * 60 * minute;
 export const validSecret = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -122,7 +125,7 @@ class Refused extends Error {
   }
 }
 
-export function createRelay(options: {
+export async function createRelay(options: {
   apps: App[];
   key: Buffer;
   path: string;
@@ -150,35 +153,40 @@ export function createRelay(options: {
       throw new Error("storage unavailable");
     }
   }
-  function* pages(app: string, read: Store["all"]) {
-    // Don't chase registrations appended while an APNs batch is in flight.
-    const through = store.lastId(app);
+  async function pages(
+    app: string,
+    visit: (after: number, through: number) => { id: number }[] | Promise<{ id: number }[]>,
+  ) {
+    // Don't chase registrations appended while an APNs send is in flight.
+    const through = guard(() => store.lastId(app));
     let after = 0;
-    while (after < through) {
-      const page = read(app, after, through);
-      if (!page.length) return;
-      yield page;
+    while (healthy && after < through) {
+      const page = await visit(after, through);
       if (page.length < pageSize) return;
       after = page[page.length - 1].id;
+      if (after < through) await setImmediate();
     }
   }
-  // Expiry needs the sealed rows, so it runs on startup and hourly; lookups also skip expired rows.
-  function sweep() {
-    const time = now();
-    swept = time;
-    guard(() => {
-      if (!enabled) store.clearQueue();
-      for (const app of apps)
-        for (const page of pages(app.id, store.all))
+  // Finish each page in one transaction before letting requests change its rows.
+  async function sweep() {
+    swept = now();
+    if (!enabled) guard(store.clearQueue);
+    for (const app of apps)
+      await pages(app.id, (after, through) =>
+        guard(() => {
+          const page = store.all(app.id, after, through);
           for (const row of page) {
-            if (isStale(app, row.sub, time)) store.remove(row.id);
+            if (isStale(app, row.sub, swept)) store.remove(row.id);
             else if (!enabled && row.sub.retry)
               store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: false } });
           }
-    });
+          return page;
+        }),
+      );
+    guard(store.vacuum);
   }
   try {
-    sweep();
+    await sweep();
   } catch (error) {
     store.close();
     throw error;
@@ -187,8 +195,10 @@ export function createRelay(options: {
     { requestTimeout: 10000, maxHeaderSize: 4096 },
     (request, response) => {
       response.setHeader("cache-control", "no-store");
-      const end = (status: number) =>
-        void response.writeHead(status, { connection: "close" }).end();
+      const end = (status: number, close = status === 413) => {
+        if (close) response.setHeader("connection", "close");
+        response.writeHead(status).end();
+      };
       async function handle() {
         if (!healthy) return end(503);
         if (request.method === "GET" && request.url === "/healthz") return void response.end("ok");
@@ -213,7 +223,7 @@ export function createRelay(options: {
           if (received > limit) return end(413);
           chunks.push(chunk);
         }
-        if (received !== length) return end(400);
+        if (received !== length) return end(400, true);
         let body;
         try {
           body = JSON.parse(Buffer.concat(chunks).toString());
@@ -224,23 +234,25 @@ export function createRelay(options: {
         if (!app) return end(400);
         if (!healthy) return end(503);
         try {
-          end(
-            guard(() => {
-              const result = mutate(action, body, credential, app, store, now(), maxSubscriptions);
-              // Refused requests leave no trace.
-              if (result >= 300) throw new Refused(result);
-              return result;
-            }),
-          );
+          const status = guard(() => {
+            const result = mutate(action, body, credential, app, store, now(), maxSubscriptions);
+            // Refused requests leave no trace.
+            if (result >= 300) throw new Refused(result);
+            return result;
+          });
+          end(status);
+          if (status === 202) {
+            signalled = true;
+            queueMicrotask(() => void tick());
+          }
         } catch (error) {
           if (!(error instanceof Refused)) throw error;
           end(error.status);
         }
       }
-      void handle().catch(() => end(503));
+      void handle().catch(() => end(503, true));
     },
   );
-  server.once("close", () => store.close());
 
   async function deliver(app: App, id: number, sub: Subscription, retry: boolean) {
     if (sub.expires <= now()) return;
@@ -255,55 +267,117 @@ export function createRelay(options: {
     if (result === "retry" && retry) result = "failed";
     metrics[result]++;
     if (result !== "invalid" && result !== "retry") return;
-    guard(() => {
+    return () => {
       // An in-flight response has no authority over a refreshed or revoked registration.
       const row = store.byId(app.id, id);
       if (!row || row.sub.revision !== sub.revision) return;
       if (result === "invalid") store.remove(id);
       else {
-        store.rewrite(app.id, { ...row, sub: { ...row.sub, retry: true } });
+        const next = { ...row.sub, retry: true };
+        store.rewrite(app.id, { ...row, sub: next });
+        store.notBefore.set(id, dueAt(next));
         store.enqueue(id);
       }
-    });
+    };
   }
+
+  // A page can outlive a registration. Read the sealed row only when a slot is
+  // free, and check that this ID is still queued before committing the attempt.
+  function take(app: string, id: number, time: number) {
+    if ((store.notBefore.get(id) ?? 0) > time) return;
+    const row = store.byId(app, id);
+    if (!row) return;
+    const due = dueAt(row.sub);
+    if (due > time) {
+      store.notBefore.set(id, due);
+      return;
+    }
+    if (!store.dequeue(id)) return;
+    const sub = { ...row.sub, last: time, retry: false };
+    store.rewrite(app, { ...row, sub });
+    store.notBefore.set(id, dueAt(sub));
+    return { id, sub, retry: !!row.sub.retry };
+  }
+
   async function drain(app: App) {
-    if (!enabled) return;
-    const time = now();
-    // One wake per token per window, however many of its buckets changed. A retry waits 15 minutes.
-    const queued = pages(app.id, store.queued);
-    while (healthy) {
-      // Advancing the iterator reads the high-water ID and decrypts a page.
-      const { value: page, done } = guard(() => queued.next());
-      if (done) return;
-      const due = page.filter((row) => row.sub.last + (row.sub.retry ? 15 : 30) * minute <= time);
-      for (let i = 0; i < due.length && healthy; i += 16) {
-        // Consume the attempt before network I/O. A crash can lose a generic wake,
-        // but cannot replay it or let a concurrent refresh inherit an in-flight send.
-        const batch = guard(() =>
-          due.slice(i, i + 16).flatMap(({ id }) => {
-            const row = store.byId(app.id, id);
-            if (!row) return [];
-            store.dequeue(id);
-            const retry = !!row.sub.retry;
-            const sub = { ...row.sub, last: now(), retry: false };
-            store.rewrite(app.id, { ...row, sub });
-            return [{ id, sub, retry }];
-          }),
-        );
-        await Promise.all(batch.map(({ id, sub, retry }) => deliver(app, id, sub, retry)));
+    const failures: (() => void)[] = [];
+    let active = 0;
+    let resume: (() => void) | undefined;
+    function flush() {
+      for (const apply of failures) apply();
+      failures.length = 0;
+    }
+    function waitForSlot() {
+      return new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+    }
+    async function sendPage(after: number, through: number) {
+      const page = guard(() => store.queued(app.id, after, through));
+      let index = 0;
+      while (index < page.length && healthy) {
+        if (active === concurrency) {
+          await waitForSlot();
+          if (!healthy) break;
+        }
+        // Commit completed failures together with the next attempts before I/O.
+        const batch = guard(() => {
+          flush();
+          const attempts = [];
+          const time = now();
+          while (index < page.length && active + attempts.length < concurrency) {
+            const attempt = take(app.id, page[index++].id, time);
+            if (attempt) attempts.push(attempt);
+          }
+          return attempts;
+        });
+        for (const { id, sub, retry } of batch) {
+          active++;
+          void deliver(app, id, sub, retry).then((apply) => {
+            if (apply) failures.push(apply);
+            active--;
+            resume?.();
+            resume = undefined;
+          });
+        }
       }
+      return page;
     }
-  }
-  let busy = false;
-  async function tick() {
-    if (busy || !healthy) return;
-    busy = true;
     try {
-      if (now() - swept >= 60 * minute) sweep();
-      await Promise.all(apps.map(drain));
+      await pages(app.id, sendPage);
     } finally {
-      busy = false;
+      while (active) await waitForSlot();
     }
+    if (healthy && failures.length) guard(flush);
   }
-  return { server, tick };
+  let running: Promise<void> | undefined;
+  let signalled = false;
+  async function run() {
+    do {
+      signalled = false;
+      if (now() - swept >= 60 * minute) await sweep();
+      if (enabled && healthy) {
+        // Shutdown must wait for every app even if one fails a storage operation.
+        const results = await Promise.allSettled(apps.map(drain));
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+      }
+    } while (signalled && healthy);
+  }
+  function tick() {
+    if (!healthy) return;
+    return (running ??= run()
+      .catch(() => {
+        healthy = false;
+        console.error("Relay tick failed.");
+      })
+      .finally(() => {
+        running = undefined;
+      }));
+  }
+  async function close() {
+    await new Promise((resolve) => server.close(resolve));
+    await running;
+    store.close();
+  }
+  return { server, tick, close };
 }

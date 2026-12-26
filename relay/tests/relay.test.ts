@@ -1,12 +1,12 @@
 import { request } from "node:http";
 import { once } from "node:events";
-import { createHmac } from "node:crypto";
+import { createHmac, Decipheriv, Hmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { createRelay, type Route } from "../relay.ts";
 import { openStore } from "../store.ts";
 import signalV2 from "../../intake/tests/signal-v2.json" with { type: "json" };
@@ -25,6 +25,7 @@ const start = 1_800_000_000_000;
 const minute = 60_000;
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (cleanup.length) await cleanup.pop()!();
 });
 
@@ -71,17 +72,16 @@ async function fixture({
       now: () => now,
     });
   }
-  let relay = open();
+  let relay = await open();
   async function listen() {
     relay.server.listen(0, "127.0.0.1");
     await once(relay.server, "listening");
   }
   async function close() {
     if (!relay.server.listening) return;
-    await new Promise<void>((resolve) => {
-      relay.server.close(() => resolve());
-      relay.server.closeAllConnections();
-    });
+    const closing = relay.close();
+    relay.server.closeAllConnections();
+    await closing;
   }
   cleanup.push(async () => {
     await close();
@@ -89,6 +89,7 @@ async function fixture({
   });
   await listen();
   const url = () => "http://127.0.0.1:" + (relay.server.address() as AddressInfo).port;
+  const connections: (string | null)[] = [];
   async function post(
     action: string,
     body: unknown,
@@ -101,6 +102,7 @@ async function fixture({
       body: JSON.stringify(body),
     });
     expect(await response.text()).toBe("");
+    connections.push(response.headers.get("connection"));
     return response.status;
   }
   const signal = (generation: number, app = "one", secret = signalKey, prefixes = [""]) =>
@@ -109,19 +111,21 @@ async function fixture({
     signal(generation, "one", signalKey, prefixes);
   return {
     bucketSignal,
+    connections,
     get server() {
       return relay.server;
     },
     apps,
-    secondWriter() {
-      const second = open();
-      second.server.close();
+    async secondWriter() {
+      const second = await open();
+      await second.close();
     },
     post,
     signal,
     deliveries,
     results,
     path,
+    storedBytes: () => Buffer.concat([readFileSync(path), readFileSync(path + "-wal")]),
     url,
     async restart(
       next = enabled,
@@ -132,7 +136,7 @@ async function fixture({
       await close();
       between?.(path);
       enabled = next;
-      relay = open(storageKey, configured);
+      relay = await open(storageKey, configured);
       await listen();
     },
     async tick(minutes = 0) {
@@ -206,9 +210,7 @@ test("sweep and drain process bounded pages even when the first page is deleted"
   });
   await f.tick();
   expect(status).toEqual([204, 202]);
-  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual(tokens);
-  await f.tick();
-  expect(f.deliveries.at(-1)).toContain(token);
+  expect(f.deliveries.map((item) => item.split("/")[2])).toEqual([...tokens, token]);
 });
 
 test("refresh accepts a maximum-size token and prefix list during capability rotation", async () => {
@@ -318,7 +320,7 @@ test.each([
 test("expired subscriptions are purged without exposing credentials in storage or metrics", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
-  const bytes = readFileSync(f.path);
+  const bytes = f.storedBytes();
   expect(bytes.length).toBeGreaterThan(0);
   expect(bytes.includes(token)).toBe(false);
   expect(bytes.includes(owner)).toBe(false);
@@ -363,17 +365,18 @@ test("turning delivery off preserves opt-out and suppresses scheduled wakes", as
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
   expect(await f.signal(1)).toBe(202);
+  expect(await f.signal(2)).toBe(202);
   await f.restart(false);
-  expect(await f.signal(2)).toBe(503);
-  await f.tick();
-  expect(f.deliveries).toEqual([]);
+  expect(await f.signal(3)).toBe(503);
+  await f.tick(30);
+  expect(f.deliveries).toHaveLength(1);
   expect(await f.post("unsubscribe", scope)).toBe(204);
 });
 
 test("a second writer cannot overwrite a committed opt-out from a stale snapshot", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
-  expect(f.secondWriter).toThrow(/locked/);
+  await expect(f.secondWriter()).rejects.toThrow(/locked/);
   expect(await f.post("unsubscribe", scope)).toBe(204);
   await f.restart();
   expect(await f.post("refresh", registration)).toBe(403);
@@ -382,12 +385,12 @@ test("a second writer cannot overwrite a committed opt-out from a stale snapshot
 test("refresh during delivery cannot replay the same wake or lose the replacement token", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
-  expect(await f.signal(1)).toBe(202);
   let refreshed = 0;
   f.results.push(async () => {
     refreshed = await f.post("refresh", { ...follow, token: replacement });
     return "invalid";
   });
+  expect(await f.signal(1)).toBe(202);
   await f.tick();
   expect(refreshed).toBe(204);
   await f.tick();
@@ -410,14 +413,15 @@ test("re-enabling the relay discards wakes queued before shutdown", async () => 
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
   expect(await f.signal(1)).toBe(202);
+  expect(await f.signal(2)).toBe(202);
   await f.restart(false);
   await f.restart(true);
-  await f.tick();
-  expect(f.deliveries).toEqual([]);
-  expect(await f.signal(1)).toBe(409);
-  expect(await f.signal(2)).toBe(202);
-  await f.tick();
+  await f.tick(30);
   expect(f.deliveries).toHaveLength(1);
+  expect(await f.signal(2)).toBe(409);
+  expect(await f.signal(3)).toBe(202);
+  await f.tick();
+  expect(f.deliveries).toHaveLength(2);
 });
 
 test("the APNs token cannot double as the device capability", async () => {
@@ -453,7 +457,7 @@ test("bucket signals wake only subscriptions whose prefix covers a changed bucke
   expect(
     await f.post("register", { ...follow, token: "aa".repeat(32), prefixes: [] }, "78".repeat(32)),
   ).toBe(400);
-  expect(readFileSync(f.path).includes(deep)).toBe(false);
+  expect(f.storedBytes().includes(deep)).toBe(false);
   // The depth grew from 2 to 18 bits: the coarser "10" still covers the changed bucket.
   expect(await f.bucketSignal(1, ["111", deep])).toBe(202);
   await f.tick();
@@ -650,7 +654,7 @@ test.each(["SQLite write", "queued row read"])(
     } else {
       expect(await f.post("register", registration)).toBe(204);
       expect(await f.signal(1)).toBe(202);
-      await expect(f.tick()).rejects.toThrow();
+      expect(f.deliveries).toEqual([]);
     }
     expect(await health()).toEqual([503, ""]);
   },
@@ -687,21 +691,156 @@ test("a thrown route error schedules one retry", async () => {
   expect(await (await fetch(f.url() + "/metrics")).json()).toMatchObject({ retry: 1, sent: 1 });
 });
 
-test("a nested tick leaves newly queued work for the next drain", async () => {
+test("a signal during delivery requests a follow-up drain without overlapping sends", async () => {
   const f = await fixture();
   expect(await f.post("register", registration)).toBe(204);
-  expect(await f.signal(1)).toBe(202);
   const status: number[] = [];
   f.results.push(async () => {
     status.push(await f.post("register", { ...registration, token: replacement }, other));
-    status.push(await f.signal(2));
-    await f.tick();
+    status.push(await f.signal(2), f.deliveries.length);
     return "sent";
   });
+  expect(await f.signal(1)).toBe(202);
   await f.tick();
-  expect(status).toEqual([204, 202]);
-  expect(f.deliveries).toHaveLength(1);
-  await f.tick();
+  expect(status).toEqual([204, 202, 1]);
   expect(f.deliveries).toHaveLength(2);
   expect(f.deliveries[1]).toContain(replacement);
+});
+
+test("relay storage uses WAL and incremental vacuum even on existing volumes", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  await f.restart(true, (path) => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM");
+    } finally {
+      db.close();
+    }
+  });
+  expect(await f.post("refresh", registration)).toBe(204);
+  await f.restart(true, (path) => {
+    const db = new DatabaseSync(path);
+    try {
+      expect(db.prepare("SELECT * FROM pragma_journal_mode, pragma_auto_vacuum").get()).toEqual({
+        journal_mode: "wal",
+        auto_vacuum: 2,
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("a signal hashes shared prefixes once and enqueues the ancestor only once", () => {
+  const store = openStore(":memory:", key, ["one"]);
+  try {
+    const id = store.put("one", owner, {
+      ...registration,
+      prefixes: ["1"],
+      expires: start,
+      last: 0,
+    });
+    const hashes = vi.spyOn(Hmac.prototype, "digest");
+    store.signal("one", ["100", "101"]);
+    expect(store.queued("one", 0, id).map((row) => row.id)).toEqual([id]);
+    expect(hashes).toHaveBeenCalledTimes(5); // "", 1, 10, 100, 101
+  } finally {
+    store.close();
+  }
+});
+
+test.each(["sent", "retry"] as const)(
+  "a %s wake skips decryption until due and invalidates on changes",
+  async (result) => {
+    const f = await fixture();
+    expect(await f.post("register", registration)).toBe(204);
+    f.results.push(result);
+    expect(await f.signal(1)).toBe(202);
+    await f.tick();
+    expect(await f.signal(2)).toBe(202);
+    await f.tick();
+    const decrypt = vi.spyOn(Decipheriv.prototype, "final");
+    await f.tick(1);
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(await f.post("refresh", { ...follow, token: replacement })).toBe(204);
+    decrypt.mockClear();
+    await f.tick();
+    expect(decrypt).toHaveBeenCalledTimes(1);
+    expect(f.deliveries).toHaveLength(1);
+    expect(await f.post("unsubscribe", scope)).toBe(204);
+    expect(await f.post("register", registration, other)).toBe(204);
+    decrypt.mockClear();
+    expect(await f.signal(3)).toBe(202);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(2);
+    expect(decrypt).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("a committed signal fills sixteen slots and refills a free slot while the others wait", async () => {
+  const f = await fixture();
+  const hold = Promise.withResolvers<"sent">();
+  const first = Promise.withResolvers<"sent">();
+  const last = Promise.withResolvers<"sent">();
+  for (let i = 1; i <= 17; i++) {
+    const device = i.toString(16).padStart(64, "0");
+    expect(
+      await f.post(
+        "register",
+        { ...follow, token: device },
+        (i + 17).toString(16).padStart(64, "0"),
+      ),
+    ).toBe(204);
+    f.results.push(async () => {
+      if (i === 17) {
+        last.resolve("sent");
+        return "sent";
+      }
+      return i === 1 ? first.promise : hold.promise;
+    });
+  }
+  try {
+    expect(await f.signal(1)).toBe(202);
+    expect(f.deliveries).toHaveLength(16);
+    first.resolve("sent");
+    await last.promise;
+    expect(f.deliveries).toHaveLength(17);
+  } finally {
+    first.resolve("sent");
+    hold.resolve("sent");
+    await f.tick();
+  }
+});
+
+test("normal relay responses keep connections reusable but oversized bodies close them", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  expect(await f.signal(1, "one", key)).toBe(401);
+  expect(await f.post("unsubscribe", scope, other)).toBe(403);
+  expect(await f.signal(1)).toBe(202);
+  expect(await f.signal(1)).toBe(409);
+  expect(f.connections).not.toContain("close");
+  expect(await f.post("register", { ...registration, token: "a".repeat(2048) })).toBe(413);
+  expect(f.connections.at(-1)).toBe("close");
+});
+
+test("shutdown preserves a pending signal delivery's retry across restart", async () => {
+  const f = await fixture();
+  expect(await f.post("register", registration)).toBe(204);
+  const reply = Promise.withResolvers<"retry">();
+  f.results.push(() => reply.promise);
+  try {
+    expect(await f.signal(1)).toBe(202);
+    expect(f.deliveries).toHaveLength(1);
+    const closed = once(f.server, "close");
+    const restarting = f.restart();
+    await closed;
+    reply.resolve("retry");
+    await restarting;
+  } finally {
+    reply.resolve("retry");
+  }
+  await f.tick(15);
+  expect(f.deliveries).toHaveLength(2);
 });
