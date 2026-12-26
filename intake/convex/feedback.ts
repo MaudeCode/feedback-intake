@@ -2,7 +2,7 @@ import { bucketKey } from "./lib/feed";
 import { ConvexError, v, type Infer } from "convex/values";
 
 import { internal } from "./_generated/api";
-import type { Doc, Id } from "./_generated/dataModel";
+import type { Doc } from "./_generated/dataModel";
 import {
   internalMutation,
   internalQuery,
@@ -11,8 +11,16 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
-import { addStoredBytes, consumeBudget, openBudget, type Budget } from "./lib/budget";
-import { sha256HexPattern, timingSafeEqual } from "./lib/crypto";
+import { consumeBudget, openBudget, type Budget } from "./lib/budget";
+import {
+  addStoredBytes,
+  attachmentsOf,
+  deleteAttachments,
+  deleteDiagnosticReports,
+  diagnosticChunks,
+  storedBytes,
+} from "./lib/storage";
+import { isValidTestFlightVerification } from "./lib/testflight";
 import {
   ackVerificationValidator,
   attachmentRefusalValidator,
@@ -29,6 +37,10 @@ import {
 import { configuredApps, isAnonymousReport, resolveApp } from "./lib/apps";
 import { patchSubmission, testFlightQueueSummary } from "./testflight";
 
+// Jobs queued before the move still call feedback:closeUploads. Remove in a later
+// release after a full 30-minute upload window is live and no such jobs remain.
+export { closeUploads } from "./attachments";
+
 const hour = 60 * 60 * 1_000;
 const day = 24 * hour;
 const megabyte = 1_000_000;
@@ -42,71 +54,6 @@ const admissionValidator = v.union(
   v.object({ index: v.number(), status: v.union(v.literal("stored"), v.literal("missing")) }),
 );
 type Admission = Infer<typeof admissionValidator>;
-
-const uploadRefusalValidator = v.union(
-  v.object({ status: v.literal("unauthorized") }),
-  v.object({ status: v.literal("expired") }),
-);
-
-async function attachmentsOf(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
-  return await ctx.db
-    .query("feedbackAttachments")
-    .withIndex("by_report_id_and_index", (query) => query.eq("reportId", reportId))
-    .collect();
-}
-
-async function attachmentAt(ctx: { db: QueryCtx["db"] }, reportId: string, index: number) {
-  const id = ctx.db.normalizeId("feedbackReports", reportId);
-  return (
-    id &&
-    (await ctx.db
-      .query("feedbackAttachments")
-      .withIndex("by_report_id_and_index", (query) => query.eq("reportId", id).eq("index", index))
-      .unique())
-  );
-}
-
-async function storedBytes(ctx: { db: QueryCtx["db"] }) {
-  return (await ctx.db.query("feedbackAttachmentUsage").first())?.storedBytes ?? 0;
-}
-
-export async function deleteBlob(ctx: MutationCtx, attachment: Doc<"feedbackAttachments">) {
-  if (!attachment.storageId) return 0;
-  await ctx.storage.delete(attachment.storageId);
-  return attachment.bytes;
-}
-
-// Return released bytes so each mutation adjusts the shared usage row only once.
-export async function deleteAttachments(
-  ctx: MutationCtx,
-  report: Doc<"feedbackReports">,
-  attachments?: Doc<"feedbackAttachments">[],
-) {
-  let released = 0;
-  for (const attachment of attachments ?? (await attachmentsOf(ctx, report._id))) {
-    released += await deleteBlob(ctx, attachment);
-    await ctx.db.delete(attachment._id);
-  }
-  if (report.crashLogStorageId) {
-    await ctx.storage.delete(report.crashLogStorageId);
-    released += report.crashLogBytes ?? 0;
-  }
-  return released;
-}
-
-export function diagnosticChunks(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
-  return ctx.db
-    .query("feedbackDiagnosticChunks")
-    .withIndex("by_report_and_index", (q) => q.eq("reportId", reportId));
-}
-
-export async function deleteDiagnosticChunks(
-  ctx: MutationCtx,
-  chunks: Doc<"feedbackDiagnosticChunks">[],
-) {
-  for (const chunk of chunks) await ctx.db.delete(chunk._id);
-  return chunks.reduce((bytes, chunk) => bytes + chunk.bytes.byteLength, 0);
-}
 
 async function replayAdmissions(
   ctx: MutationCtx,
@@ -128,19 +75,6 @@ async function replayAdmissions(
   }
   return admissions;
 }
-
-export const getDiagnosticReports = internalQuery({
-  args: { reportId: v.string() },
-  returns: v.array(v.bytes()),
-  handler: async (ctx, { reportId }) => {
-    const id = ctx.db.normalizeId("feedbackReports", reportId);
-    const report = id ? await ctx.db.get(id) : null;
-    if (report?.status !== "pending" || !report.hasDiagnosticReports) return [];
-    const chunks = await diagnosticChunks(ctx, report._id).collect();
-    // An expiry batch may have already removed the start of this JSON payload.
-    return chunks[0]?.index === 0 ? chunks.map((chunk) => chunk.bytes) : [];
-  },
-});
 
 export function followFor(ctx: { db: QueryCtx["db"] }, appSlug: string, requestId: string) {
   return ctx.db
@@ -410,7 +344,7 @@ export const submit = internalMutation({
     }
 
     if (uploading) {
-      await ctx.scheduler.runAt(args.now + uploadWindowMs, internal.feedback.closeUploads, {
+      await ctx.scheduler.runAt(args.now + uploadWindowMs, internal.attachments.closeUploads, {
         reportId,
       });
     }
@@ -420,92 +354,6 @@ export const submit = internalMutation({
       follow: follow ? (enabled ? ("accepted" as const) : ("withoutFollow" as const)) : undefined,
       ...(manifest ? { attachments: admissions } : {}),
     };
-  },
-});
-
-const uploadTargetArgs = {
-  appSlug: v.string(),
-  reportId: v.string(),
-  index: v.number(),
-  tokenHash: v.string(),
-  now: v.number(),
-};
-
-async function uploadTarget(
-  ctx: { db: QueryCtx["db"] },
-  args: { appSlug: string; reportId: string; index: number; tokenHash: string; now: number },
-): Promise<Doc<"feedbackAttachments"> | "unauthorized" | "expired"> {
-  const attachment = await attachmentAt(ctx, args.reportId, args.index);
-  if (
-    !attachment ||
-    attachment.appSlug !== args.appSlug ||
-    attachment.status !== "awaiting" ||
-    !attachment.tokenHash ||
-    !timingSafeEqual(attachment.tokenHash, args.tokenHash)
-  ) {
-    return "unauthorized";
-  }
-  return (attachment.uploadExpiresAt ?? 0) > args.now ? attachment : "expired";
-}
-
-export const uploadSlot = internalQuery({
-  args: uploadTargetArgs,
-  returns: v.union(
-    v.object({
-      status: v.literal("ok"),
-      contentType: attachmentTypeValidator,
-      bytes: v.number(),
-      sha256: v.string(),
-    }),
-    uploadRefusalValidator,
-  ),
-  handler: async (ctx, args) => {
-    const target = await uploadTarget(ctx, args);
-    if (typeof target === "string") return { status: target };
-    return {
-      status: "ok" as const,
-      contentType: target.contentType,
-      bytes: target.bytes,
-      sha256: target.sha256,
-    };
-  },
-});
-
-export const recordUpload = internalMutation({
-  args: { ...uploadTargetArgs, storageId: v.id("_storage") },
-  returns: v.union(v.object({ status: v.literal("stored") }), uploadRefusalValidator),
-  handler: async (ctx, args) => {
-    const target = await uploadTarget(ctx, args);
-    if (typeof target === "string") return { status: target };
-    await ctx.db.patch(target._id, {
-      status: "stored",
-      storageId: args.storageId,
-      tokenHash: undefined,
-    });
-    await addStoredBytes(ctx, target.bytes);
-    const awaiting = (await attachmentsOf(ctx, target.reportId)).some(
-      (item) => item.status === "awaiting",
-    );
-    const report = await ctx.db.get(target.reportId);
-    if (!awaiting && report?.status === "uploading")
-      await ctx.db.patch(report._id, { status: "pending" });
-    return { status: "stored" as const };
-  },
-});
-
-export const closeUploads = internalMutation({
-  args: { reportId: v.id("feedbackReports") },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    const report = await ctx.db.get(args.reportId);
-    if (report?.status !== "uploading") return null;
-    for (const attachment of await attachmentsOf(ctx, report._id)) {
-      if (attachment.status === "awaiting") {
-        await ctx.db.patch(attachment._id, { status: "missing", tokenHash: undefined });
-      }
-    }
-    await ctx.db.patch(report._id, { status: "pending" });
-    return null;
   },
 });
 
@@ -743,25 +591,6 @@ export const resumeDelivery = internalMutation({
   },
 });
 
-export const storedAttachment = internalQuery({
-  args: { reportId: v.string(), index: v.number() },
-  returns: v.union(v.null(), v.id("_storage")),
-  handler: async (ctx, args) => {
-    return (await attachmentAt(ctx, args.reportId, args.index))?.storageId ?? null;
-  },
-});
-
-export const storedCrashLog = internalQuery({
-  args: { reportId: v.string() },
-  returns: v.union(v.null(), v.id("_storage")),
-  handler: async (ctx, { reportId }) => {
-    const id = ctx.db.normalizeId("feedbackReports", reportId);
-    const report = id ? await ctx.db.get(id) : null;
-    if (report?.status !== "pending" || !report.crashLogStorageId) return null;
-    return report.crashLogStorageId;
-  },
-});
-
 async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliveredAt: number) {
   const existing = await ctx.db
     .query("feedbackDeliveryState")
@@ -775,68 +604,6 @@ async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliver
   else if (deliveredAt > existing.lastSuccessfulDeliveryAt) {
     await ctx.db.patch(existing._id, { lastSuccessfulDeliveryAt: deliveredAt });
   }
-}
-
-function isValidTestFlightVerification(
-  report: Doc<"feedbackReports">,
-  attachments: Doc<"feedbackAttachments">[],
-  verification: Infer<typeof ackVerificationValidator> | undefined,
-): boolean {
-  const tf = report.payload.testflight;
-  if (!tf) return true;
-  if (!verification) return false;
-  if (
-    !verification.ticketId.trim() ||
-    !verification.kanvilProjectId.trim() ||
-    !Number.isSafeInteger(verification.verifiedAt) ||
-    verification.verifiedAt <= 0
-  ) {
-    return false;
-  }
-  const byName = new Map(verification.attachments.map((item) => [item.name, item]));
-  if (byName.size !== verification.attachments.length) return false;
-
-  let expectedCount = 0;
-  for (const attachment of attachments) {
-    if (attachment.status !== "stored") return false;
-    const isPng = attachment.contentType === "image/png";
-    const expectedName = isPng
-      ? `attachment-${attachment.index}.png`
-      : `attachment-${attachment.index}.jpg`;
-    const expectedType = isPng ? "image/png" : "image/jpeg";
-    const verified = byName.get(expectedName);
-    if (
-      !verified ||
-      verified.contentType !== expectedType ||
-      !Number.isSafeInteger(verified.bytes) ||
-      verified.bytes < 1 ||
-      verified.bytes > 10_000_000 ||
-      !sha256HexPattern.test(verified.sha256)
-    ) {
-      return false;
-    }
-    expectedCount += 1;
-  }
-
-  if (tf.submissionType === "screenshot") {
-    if (verification.crashLogStatus !== "not_applicable") return false;
-  } else if (tf.crashLogStatus === "attached") {
-    if (verification.crashLogStatus !== "attached" || !report.crashLogStorageId) return false;
-    const verifiedLog = byName.get("testflight-crash-log.txt");
-    if (
-      !verifiedLog ||
-      verifiedLog.contentType !== "text/plain" ||
-      verifiedLog.bytes !== report.crashLogBytes ||
-      verifiedLog.sha256 !== report.crashLogSha256
-    ) {
-      return false;
-    }
-    expectedCount += 1;
-  } else {
-    if (verification.crashLogStatus !== "absent") return false;
-  }
-
-  return verification.attachments.length === expectedCount;
 }
 
 export const acknowledge = internalMutation({
@@ -899,7 +666,7 @@ export const acknowledge = internalMutation({
     await recordFeedbackDelivery(ctx, report.appSlug, args.now);
     let released = await deleteAttachments(ctx, report, attachments);
     if (report.hasDiagnosticReports)
-      released += await deleteDiagnosticChunks(
+      released += await deleteDiagnosticReports(
         ctx,
         await diagnosticChunks(ctx, report._id).collect(),
       );

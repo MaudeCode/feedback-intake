@@ -1,5 +1,14 @@
-import { asObject } from "./feedback";
-import { bytesToHex, hmacSha256Hex, sha256Bytes, timingSafeEqual } from "./crypto";
+import type { Infer } from "convex/values";
+
+import type { Doc } from "../_generated/dataModel";
+import { type ackVerificationValidator, asObject } from "./feedback";
+import {
+  bytesToHex,
+  hmacSha256Hex,
+  sha256Bytes,
+  sha256HexPattern,
+  timingSafeEqual,
+} from "./crypto";
 
 export const maximumTestFlightWebhookBytes = 64 * 1_024;
 export const maximumTestFlightCrashLogBytes = 2 * 1024 * 1024;
@@ -201,4 +210,66 @@ const backoffScheduleMs = [60_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_0
 export function retryDelayMs(attempts: number): number {
   const index = Math.min(Math.max(0, attempts - 1), backoffScheduleMs.length - 1);
   return backoffScheduleMs[index]!;
+}
+
+export function isValidTestFlightVerification(
+  report: Doc<"feedbackReports">,
+  attachments: Doc<"feedbackAttachments">[],
+  verification: Infer<typeof ackVerificationValidator> | undefined,
+): boolean {
+  const tf = report.payload.testflight;
+  if (!tf) return true;
+  if (!verification) return false;
+  if (
+    !verification.ticketId.trim() ||
+    !verification.kanvilProjectId.trim() ||
+    !Number.isSafeInteger(verification.verifiedAt) ||
+    verification.verifiedAt <= 0
+  ) {
+    return false;
+  }
+  const byName = new Map(verification.attachments.map((item) => [item.name, item]));
+  if (byName.size !== verification.attachments.length) return false;
+
+  let expectedCount = 0;
+  for (const attachment of attachments) {
+    if (attachment.status !== "stored") return false;
+    const isPng = attachment.contentType === "image/png";
+    const expectedName = isPng
+      ? `attachment-${attachment.index}.png`
+      : `attachment-${attachment.index}.jpg`;
+    const expectedType = isPng ? "image/png" : "image/jpeg";
+    const verified = byName.get(expectedName);
+    if (
+      !verified ||
+      verified.contentType !== expectedType ||
+      !Number.isSafeInteger(verified.bytes) ||
+      verified.bytes < 1 ||
+      verified.bytes > 10_000_000 ||
+      !sha256HexPattern.test(verified.sha256)
+    ) {
+      return false;
+    }
+    expectedCount += 1;
+  }
+
+  if (tf.submissionType === "screenshot") {
+    if (verification.crashLogStatus !== "not_applicable") return false;
+  } else if (tf.crashLogStatus === "attached") {
+    if (verification.crashLogStatus !== "attached" || !report.crashLogStorageId) return false;
+    const verifiedLog = byName.get("testflight-crash-log.txt");
+    if (
+      !verifiedLog ||
+      verifiedLog.contentType !== "text/plain" ||
+      verifiedLog.bytes !== report.crashLogBytes ||
+      verifiedLog.sha256 !== report.crashLogSha256
+    ) {
+      return false;
+    }
+    expectedCount += 1;
+  } else {
+    if (verification.crashLogStatus !== "absent") return false;
+  }
+
+  return verification.attachments.length === expectedCount;
 }

@@ -15,7 +15,7 @@ import {
   payloadValidator,
   testflightSubmissionTypeValidator,
 } from "./lib/feedback";
-import { addStoredBytes } from "./lib/budget";
+import { addStoredBytes } from "./lib/storage";
 import { retryDelayMs } from "./lib/testflight";
 
 const actionLeaseMs = 5 * 60 * 1_000;
