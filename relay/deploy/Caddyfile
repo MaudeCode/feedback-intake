@@ -11,13 +11,18 @@
 	request_body {
 		max_size {args[0]}
 	}
-	reverse_proxy 127.0.0.1:8080 {
+	reverse_proxy 172.30.0.2:8080 {
+		# Hold requests while a release replaces the relay.
+		lb_try_duration 15s
 		header_up -X-Forwarded-For
 		header_up -X-Forwarded-Proto
 		header_up -X-Forwarded-Host
 		header_up -Via
 		transport http {
 			max_conns_per_host 32
+			dial_timeout 1s
+			# A POST on a connection the old relay just closed would fail.
+			keepalive off
 		}
 	}
 }
@@ -57,10 +62,8 @@ https://{$SIGNAL_HOST}:10443 {
 	@release expression `{method} == "GET" && {uri} == "/release"`
 	handle @release {
 		header Content-Type "text/plain; version=0.0.4"
-		respond <<TEXT
-			feedback_relay_image_info{image="{$RELAY_IMAGE}"} 1
-
-			TEXT
+		root /srv
+		file_server
 	}
 	handle {
 		respond 404
