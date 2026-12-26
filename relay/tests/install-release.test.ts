@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,19 +14,22 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 const repo = join(import.meta.dirname, "../..");
-const settings = "WAKE_ENABLED=true\nRELAY_IMAGE=old\nRELAY_HOST=push.example.test\n";
+const settings = "WAKE_ENABLED=true\nRELAY_IMAGE=old\nTS_IP=100.64.0.1\n";
 let root: string, host: string, log: string;
 
 // Stand-ins record each command. The one named by FAIL exits with an error.
 const stub = `#!/bin/sh
-echo "$(basename "$0") $*" >> "$LOG"
+if [ "\${0##*/}" = timeout ]; then shift; exec "$@"; fi
+echo "\${0##*/} $*" >> "$LOG"
+# FAIL spares the release that ran before.
+case "$*" in *"$FAIL"*) grep -qs '^RELAY_IMAGE=old$' .env || exit 1 ;; esac
 case "$*" in
   "image inspect"*) echo "ghcr.io/maudecode/feedback-relay@sha256:abc" ;;
   *--images) echo "docker.io/library/caddy:2" ;;
   *--services) printf '%s\\n' caddy relay-a relay-b ;;
+  *" address") echo "2: tailscale0 inet 100.64.0.1/32" ;;
+  *"ps --format"*"$UNHEALTHY") echo unhealthy ;;
 esac
-# FAIL spares the release that ran before.
-case "$*" in *"$FAIL"*) grep -qs '^RELAY_IMAGE=old$' .env ;; esac
 `;
 
 beforeEach(() => {
@@ -36,10 +40,10 @@ beforeEach(() => {
     mkdirSync(join(root, dir), { recursive: true });
   cpSync(join(repo, "install-release"), join(root, "checkout/install-release"));
   cpSync(join(repo, "relay/deploy"), join(root, "checkout/relay/deploy"), { recursive: true });
-  for (const name of ["docker", "systemctl", "sleep"]) {
-    writeFileSync(join(root, "bin", name), stub);
-    chmodSync(join(root, "bin", name), 0o755);
-  }
+  const commands = "docker systemctl sleep flock timeout sysctl iptables ip curl".split(" ");
+  writeFileSync(join(root, "stub"), stub);
+  chmodSync(join(root, "stub"), 0o755);
+  for (const name of commands) symlinkSync(join(root, "stub"), join(root, "bin", name));
   writeFileSync(join(host, ".env"), settings);
   const git = (...args: string[]) =>
     execFileSync(
@@ -57,9 +61,9 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-const install = (fail = "nothing fails") =>
-  spawnSync("./install-release", {
-    cwd: join(root, "checkout"),
+const run = (command: string, cwd: string, fail = "nothing fails", unhealthy = "none") =>
+  spawnSync(command, {
+    cwd: join(root, cwd),
     encoding: "utf8",
     env: {
       ...process.env,
@@ -68,8 +72,11 @@ const install = (fail = "nothing fails") =>
       SYSTEMD_DIR: join(root, "units"),
       LOG: log,
       FAIL: fail,
+      UNHEALTHY: unhealthy,
     },
   });
+const install = (fail?: string) => run("./install-release", "checkout", fail);
+const heal = (fail?: string, unhealthy?: string) => run("./heal.sh", "host", fail, unhealthy);
 
 const up = "docker compose up --detach --wait --wait-timeout 120";
 const all = `${up} --remove-orphans`;
@@ -78,13 +85,14 @@ const reload = "docker compose exec -T caddy caddy reload --config /etc/caddy/Ca
 const services = () =>
   readFileSync(log, "utf8")
     .split("\n")
-    .filter((command) => /compose (down|up|exec)|systemctl (re)?start|sleep/.test(command));
+    .filter((command) => /compose (down|up|exec)|systemctl restart|sleep 3$/.test(command));
 const env = () => readFileSync(join(host, ".env"), "utf8");
+const oldRelease = 'feedback_relay_image_info{image="old"} 1\n';
 // Leave a host that runs an earlier release with the same files.
 function installed() {
   expect(install().status).toBe(0);
   writeFileSync(join(host, ".env"), settings);
-  writeFileSync(join(host, "release/release"), "old\n");
+  writeFileSync(join(host, "release/release"), oldRelease);
   rmSync(log);
 }
 
@@ -92,10 +100,10 @@ test("installs the tag's image by digest and keeps the host's settings", () => {
   const { status, stderr } = install();
   expect(status, stderr).toBe(0);
   expect(env()).toBe(
-    "WAKE_ENABLED=true\nRELAY_HOST=push.example.test\n" +
+    "WAKE_ENABLED=true\nTS_IP=100.64.0.1\n" +
       "RELAY_IMAGE=ghcr.io/maudecode/feedback-relay:1.2.3@sha256:abc\n",
   );
-  for (const file of ["Caddyfile", "compose.yaml", "egress.sh"])
+  for (const file of ["Caddyfile", "compose.yaml", "egress.sh", "heal.sh"])
     expect(readFileSync(join(host, file), "utf8")).toBe(
       readFileSync(join(repo, "relay/deploy", file), "utf8"),
     );
@@ -108,11 +116,7 @@ test("replaces one relay at a time while Caddy and the firewall keep running", (
   installed();
   const { status, stderr } = install();
   expect(status, stderr).toBe(0);
-  expect(services()).toEqual([
-    "systemctl start feedback-relay-egress.service",
-    ...oneByOne,
-    reload,
-  ]);
+  expect(services()).toEqual([...oneByOne, reload]);
 });
 
 test.each(["host/egress.sh", "units/feedback-relay-egress.service"])(
@@ -125,11 +129,13 @@ test.each(["host/egress.sh", "units/feedback-relay-egress.service"])(
       "docker compose down --remove-orphans",
       "systemctl restart feedback-relay-egress.service",
       all,
+      ...oneByOne,
+      reload,
     ]);
   },
 );
 
-test.each(["pull", "config --quiet", "caddy validate"])(
+test.each(["feedback-relay:1.2.3", "config --quiet", "caddy validate"])(
   "leaves the running relays alone when %s fails",
   (fail) => {
     installed();
@@ -149,7 +155,7 @@ test.each(["relay-a", "relay-b", "caddy reload"])(
     expect(install(fail).status).not.toBe(0);
     expect(env()).toBe(settings);
     expect(readFileSync(join(host, "Caddyfile"), "utf8")).toBe("running\n");
-    expect(readFileSync(join(host, "release/release"), "utf8")).toBe("old\n");
+    expect(readFileSync(join(host, "release/release"), "utf8")).toBe(oldRelease);
     expect(services().slice(-6)).toEqual([...oneByOne, reload]);
     expect(services()).not.toContain("docker compose down --remove-orphans");
   },
@@ -160,9 +166,45 @@ test("restores a changed firewall with the relays stopped", () => {
   writeFileSync(join(host, "egress.sh"), "older\n");
   expect(install("compose up").status).not.toBe(0);
   expect(readFileSync(join(host, "egress.sh"), "utf8")).toBe("older\n");
-  expect(services().slice(-3)).toEqual([
+  expect(services().slice(-9)).toEqual([
     "docker compose down --remove-orphans",
     "systemctl restart feedback-relay-egress.service",
     all,
+    ...oneByOne,
+    reload,
   ]);
+});
+
+const replaceCaddy = "docker compose up --detach --no-deps --force-recreate caddy";
+test.each([
+  ["Docker", "ps --quiet", "systemctl restart docker"],
+  ["a firewall rule", "FEEDBACK-RELAY -j DROP", "systemctl restart feedback-relay-egress.service"],
+  ["Tailscale", "address", "systemctl restart tailscaled"],
+  ["Caddy", "http://127.0.0.1", replaceCaddy],
+])("repairs %s and keeps the relays running", (_part, broken, repair) => {
+  expect(install().status).toBe(0);
+  rmSync(log);
+  const { status, stderr } = heal(broken);
+  expect(status, stderr).toBe(0);
+  expect(services()).toEqual([repair, ...oneByOne, reload]);
+});
+
+test("replaces a hung relay only", () => {
+  expect(install().status).toBe(0);
+  rmSync(log);
+  expect(heal(undefined, "relay-b").status).toBe(0);
+  expect(services()).toEqual(
+    [...oneByOne, reload].map((command) =>
+      command.endsWith("relay-b") ? `${up} --force-recreate relay-b` : command,
+    ),
+  );
+});
+
+test("finishes an interrupted release and only then reports it", () => {
+  installed();
+  writeFileSync(join(host, ".env"), settings.replace("old", "new"));
+  expect(heal("up --detach --wait --wait-timeout 120 relay-b").status).not.toBe(0);
+  expect(readFileSync(join(host, "release/release"), "utf8")).toBe(oldRelease);
+  expect(heal().status).toBe(0);
+  expect(readFileSync(join(host, "release/release"), "utf8")).toContain('image="new"');
 });

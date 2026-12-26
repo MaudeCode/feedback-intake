@@ -35,6 +35,13 @@ function signature(generation: number, app: string, secret: Buffer, prefixes: st
     .digest("hex");
 }
 
+const counts = ({ sent = 0, invalid = 0, retry = 0, failed = 0 }) =>
+  `feedback_relay_wakes_total{result="sent"} ${sent}
+feedback_relay_wakes_total{result="invalid"} ${invalid}
+feedback_relay_wakes_total{result="retry"} ${retry}
+feedback_relay_wakes_total{result="failed"} ${failed}
+`;
+
 async function fixture({
   maxSubscriptions,
   minPrefixLength,
@@ -127,6 +134,7 @@ async function fixture({
   return {
     bucketSignal,
     connections,
+    metrics: async () => (await fetch(url() + "/metrics")).text(),
     get server() {
       return relay.server;
     },
@@ -374,12 +382,7 @@ test("expired subscriptions are purged without exposing credentials in storage o
   expect(f.deliveries).toEqual([]);
   expect(await f.post("refresh", registration)).toBe(403);
   expect(await f.post("register", registration, other)).toBe(204);
-  expect(await (await fetch(f.url() + "/metrics")).json()).toEqual({
-    sent: 0,
-    invalid: 0,
-    retry: 0,
-    failed: 0,
-  });
+  expect(await f.metrics()).toBe(counts({}));
 });
 
 test("invalid tokens are removed and transient failures retry once with backoff", async () => {
@@ -397,12 +400,7 @@ test("invalid tokens are removed and transient failures retry once with backoff"
   expect(f.deliveries.at(-1)).toContain(replacement);
   await f.tick(60);
   expect(f.deliveries).toHaveLength(3);
-  expect(await (await fetch(f.url() + "/metrics")).json()).toEqual({
-    sent: 0,
-    invalid: 1,
-    retry: 1,
-    failed: 1,
-  });
+  expect(await f.metrics()).toBe(counts({ invalid: 1, retry: 1, failed: 1 }));
 });
 
 test("turning delivery off preserves opt-out and suppresses scheduled wakes", async () => {
@@ -740,7 +738,7 @@ test("a thrown route error schedules one retry", async () => {
   await f.tick();
   await f.tick(15);
   expect(f.deliveries).toHaveLength(2);
-  expect(await (await fetch(f.url() + "/metrics")).json()).toMatchObject({ retry: 1, sent: 1 });
+  expect(await f.metrics()).toBe(counts({ retry: 1, sent: 1 }));
 });
 
 test("a signal during delivery requests a follow-up drain without overlapping sends", async () => {
