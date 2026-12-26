@@ -50,6 +50,17 @@ public enum FeedbackImagePreparer: Sendable {
     public static let maxPixelSize = 2_560
     public static let maxBytes = 10_000_000
 
+    /// Downsample away from the caller's actor.
+    public static func prepareAsync(
+        _ data: Data,
+        format: FeedbackImageFormat = .jpeg,
+        maxPixelSize: Int = maxPixelSize,
+        maxBytes: Int = maxBytes,
+        jpegQuality: Double = 0.8
+    ) async -> (image: PreparedFeedbackImage, data: Data)? {
+        prepare(data, format: format, maxPixelSize: maxPixelSize, maxBytes: maxBytes, jpegQuality: jpegQuality)
+    }
+
     public static func prepare(
         _ data: Data,
         format: FeedbackImageFormat = .jpeg,
@@ -57,7 +68,7 @@ public enum FeedbackImagePreparer: Sendable {
         maxBytes: Int = maxBytes,
         jpegQuality: Double = 0.8
     ) -> (image: PreparedFeedbackImage, data: Data)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
@@ -83,7 +94,7 @@ public enum FeedbackImagePreparer: Sendable {
             return nil
         }
 
-        let encoded = output as Data
+        let encoded = Data(referencing: output)
         let prepared = PreparedFeedbackImage(
             contentType: format.rawValue,
             bytes: encoded.count,

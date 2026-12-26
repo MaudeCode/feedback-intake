@@ -168,6 +168,24 @@ public struct FeedbackClient: Sendable {
         return try JSONDecoder().decode(FeedbackAcceptedResponse.self, from: data)
     }
 
+    /// Run independent requests in a sliding window. Results arrive in completion order.
+    func concurrentResults<Input: Sendable, Output: Sendable>(
+        _ inputs: [Input], limit: Int, operation: @escaping @Sendable (Input) async throws -> Output
+    ) async throws -> [Output] {
+        try await withThrowingTaskGroup(of: Output.self) { group in
+            var results: [Output] = []
+            for (index, input) in inputs.enumerated() {
+                if index >= limit, let result = try await group.next() {
+                    results.append(result)
+                }
+                try Task.checkCancellation()
+                group.addTask { try await operation(input) }
+            }
+            for try await result in group { results.append(result) }
+            return results
+        }
+    }
+
     /// Uploads one admitted attachment. Returns `false` when the intake explicitly refuses the file;
     /// throws on transport errors so the caller treats the send as unconfirmed or drops cleanly.
     public func upload(_ fileData: Data, reportId: String, index: Int, token: String) async throws -> Bool {
@@ -228,17 +246,14 @@ public struct FeedbackClient: Sendable {
                 let accepted = try submission.get()
                 // A later upload failure cannot rule out admission of this report.
                 unresolved = true
-                var dropped = 0
-                for admission in accepted.attachments ?? [] where admission.status != "stored" {
-                    guard admission.status == "accepted",
-                          let token = admission.uploadToken,
-                          attachments.indices.contains(admission.index),
-                          try await upload(attachments[admission.index], reportId: accepted.reportId, index: admission.index, token: token)
-                    else {
-                        dropped += 1
-                        continue
-                    }
+                let admissions = (accepted.attachments ?? []).filter { $0.status != "stored" }
+                let uploads = try await concurrentResults(admissions, limit: 3) { admission in
+                    guard admission.status == "accepted", let token = admission.uploadToken,
+                          attachments.indices.contains(admission.index) else { return false }
+                    return try await upload(attachments[admission.index], reportId: accepted.reportId,
+                                            index: admission.index, token: token)
                 }
+                let dropped = uploads.filter { !$0 }.count
                 let status: FeedbackFollowStatus
                 switch following {
                 case nil: status = .withoutFollow

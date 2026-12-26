@@ -202,13 +202,15 @@ public enum FeedbackDeliveryOutcome: Sendable {
 public extension String {
     /// Whole characters up to `limit` UTF-16 code units, matching JavaScript's `String.length`.
     func utf16Prefix(_ limit: Int) -> String {
-        guard utf16.count > limit else { return self }
-        var result = ""
-        for character in self {
-            guard result.utf16.count + character.utf16.count <= limit else { break }
-            result.append(character)
+        var count = 0
+        var end = startIndex
+        while end < endIndex {
+            let next = index(after: end)
+            count += self[end..<next].utf16.count
+            guard count <= limit else { break }
+            end = next
         }
-        return result
+        return String(self[..<end])
     }
 }
 
