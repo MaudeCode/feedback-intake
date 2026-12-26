@@ -12,7 +12,7 @@ import {
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
 import { consumeBudget, type Budget } from "./lib/budget";
-import { timingSafeEqual } from "./lib/crypto";
+import { sha256HexPattern, timingSafeEqual } from "./lib/crypto";
 import {
   ackVerificationValidator,
   attachmentRefusalValidator,
@@ -770,8 +770,6 @@ async function recordFeedbackDelivery(ctx: MutationCtx, appSlug: string, deliver
     await ctx.db.patch(existing._id, { lastSuccessfulDeliveryAt: deliveredAt });
   }
 }
-
-const sha256HexPattern = /^[0-9a-f]{64}$/u;
 
 function isValidTestFlightVerification(
   report: Doc<"feedbackReports">,

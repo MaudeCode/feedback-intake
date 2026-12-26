@@ -1,6 +1,6 @@
 import { v, type Infer } from "convex/values";
 
-import { base64ToBytes, bytesToBase64Url, sha256Hex, timingSafeEqual } from "./crypto";
+import { base64ToBytes, bytesToBase64Url, sha256HexPattern, verifySha256Token } from "./crypto";
 
 export const attachmentTypeValidator = v.union(
   v.literal("image/png"),
@@ -13,15 +13,24 @@ export const attachmentRefusalValidator = v.union(
   v.literal("disabled"),
 );
 export const tierValidator = v.union(v.literal("verified"), v.literal("unverified"));
+export const deliveryFailureStages = [
+  "sanitization",
+  "ticket_creation",
+  "attachment_transfer",
+  "verification",
+  "acknowledgement",
+  "apple_fetch",
+  "apple_cleanup",
+] as const;
 export const deliveryFailureStageValidator = v.union(
-  v.literal("sanitization"),
-  v.literal("ticket_creation"),
-  v.literal("attachment_transfer"),
-  v.literal("verification"),
-  v.literal("acknowledgement"),
-  v.literal("apple_fetch"),
-  v.literal("apple_cleanup"),
+  ...deliveryFailureStages.map((stage) => v.literal(stage)),
 );
+
+export function isDeliveryFailureStage(
+  value: unknown,
+): value is Infer<typeof deliveryFailureStageValidator> {
+  return oneOf(value, deliveryFailureStages) !== null;
+}
 
 export const testflightSubmissionTypeValidator = v.union(
   v.literal("screenshot"),
@@ -89,8 +98,61 @@ export const ackVerificationValidator = v.object({
       sha256: v.string(),
     }),
   ),
-  crashLogStatus: v.union(v.literal("attached"), v.literal("absent"), v.literal("not_applicable")),
+  crashLogStatus: v.union(
+    ...testflightCrashLogStatusValidator.members,
+    v.literal("not_applicable"),
+  ),
 });
+
+export function parseAckVerification(
+  value: unknown,
+): Infer<typeof ackVerificationValidator> | null | undefined {
+  if (value === undefined) return undefined;
+  const fields = record(value, Object.keys(ackVerificationValidator.fields));
+  if (!fields) return null;
+  const crashLogStatus = oneOf(
+    fields.crashLogStatus,
+    ackVerificationValidator.fields.crashLogStatus.members.map((status) => status.value),
+  );
+  if (
+    typeof fields.ticketId !== "string" ||
+    typeof fields.kanvilProjectId !== "string" ||
+    typeof fields.verifiedAt !== "number" ||
+    !Number.isSafeInteger(fields.verifiedAt) ||
+    !Array.isArray(fields.attachments) ||
+    !crashLogStatus
+  ) {
+    return null;
+  }
+  const attachments: Infer<typeof ackVerificationValidator>["attachments"] = [];
+  const attachmentKeys = Object.keys(ackVerificationValidator.fields.attachments.element.fields);
+  for (const item of fields.attachments) {
+    const entry = record(item, attachmentKeys);
+    if (
+      !entry ||
+      typeof entry.name !== "string" ||
+      typeof entry.contentType !== "string" ||
+      typeof entry.bytes !== "number" ||
+      !Number.isSafeInteger(entry.bytes) ||
+      typeof entry.sha256 !== "string"
+    ) {
+      return null;
+    }
+    attachments.push({
+      name: entry.name,
+      contentType: entry.contentType,
+      bytes: entry.bytes,
+      sha256: entry.sha256,
+    });
+  }
+  return {
+    ticketId: fields.ticketId,
+    kanvilProjectId: fields.kanvilProjectId,
+    verifiedAt: fields.verifiedAt,
+    attachments,
+    crashLogStatus,
+  };
+}
 
 const reportFields = {
   requestId: v.string(),
@@ -138,9 +200,9 @@ export const attachmentLimits = {
 export async function operatorAccess(
   token: string | null | undefined,
 ): Promise<"disabled" | "denied" | "granted"> {
-  const expected = process.env.FEEDBACK_OPERATOR_TOKEN_SHA256?.trim().toLowerCase();
-  if (!expected) return "disabled";
-  return token && timingSafeEqual(await sha256Hex(token), expected) ? "granted" : "denied";
+  const expected = process.env.FEEDBACK_OPERATOR_TOKEN_SHA256;
+  if (!expected?.trim()) return "disabled";
+  return (await verifySha256Token(token, expected)) ? "granted" : "denied";
 }
 
 export const maximumFeedbackBytes = 32 * 1_024;
@@ -149,9 +211,15 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 type Fields = Record<string, unknown>;
 
+export function asObject(value: unknown): Fields | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Fields)
+    : null;
+}
+
 export function record(value: unknown, keys: readonly string[]): Fields | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return Object.keys(value).every((key) => keys.includes(key)) ? (value as Fields) : null;
+  const fields = asObject(value);
+  return fields && Object.keys(fields).every((key) => keys.includes(key)) ? fields : null;
 }
 
 function text(
@@ -175,16 +243,10 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | nul
 export function splitFeedbackDiagnostics(
   value: unknown,
 ): { report: unknown; diagnostics?: ArrayBuffer } | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const { client } = value as { client?: unknown };
-  if (
-    typeof client !== "object" ||
-    client === null ||
-    Array.isArray(client) ||
-    !("diagnosticReports" in client)
-  ) {
-    return { report: value };
-  }
+  const report = asObject(value);
+  if (!report) return null;
+  const client = asObject(report.client);
+  if (!client || !("diagnosticReports" in client)) return { report };
   const fields = record(client, [
     "platform",
     "appVersion",
@@ -216,7 +278,7 @@ export function splitFeedbackDiagnostics(
   }
   const bytes = new TextEncoder().encode(JSON.stringify(reports));
   if (bytes.byteLength > maximumDiagnosticReportBytes) return null;
-  return { report: { ...(value as Fields), client: metadata }, diagnostics: bytes.buffer };
+  return { report: { ...report, client: metadata }, diagnostics: bytes.buffer };
 }
 
 /** Validates a report; `installId` is optional here and required by the caller outside `isAnonymousReport`. */
@@ -295,7 +357,7 @@ function parseAttachments(value: unknown): Attachment[] | null {
       bytes < 1 ||
       bytes > attachmentLimits.types[contentType] ||
       typeof sha256 !== "string" ||
-      !/^[0-9a-f]{64}$/u.test(sha256)
+      !sha256HexPattern.test(sha256)
     ) {
       return null;
     }

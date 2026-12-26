@@ -48,7 +48,9 @@ the service to apply a change.
   Supply `appSlug`, the pinned inbox project UUID `inboxId`, and bare HTTPS
   origins `intake`, `kanvil` and `relay`. Use a random 32-byte per-app
   `publisherToken` encoded as hex. Set `FEEDBACK_PUBLISHER_<UPPERCASE_SLUG>`
-  on intake to the lowercase SHA-256 hex digest of its text.
+  on intake to the SHA-256 hex digest of its text. Replace hyphens in the
+  uppercase slug with underscores. If two apps with following enabled map
+  to the same variable, intake refuses publication for both.
   `feedbackToken` is the dedicated feedback-only reader key pinned to the
   inbox and destination. `privatePem` is the active P-256 publisher key and
   `keyId` is its public pin name. `topic` and `signalKey` follow the

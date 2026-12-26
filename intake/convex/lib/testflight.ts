@@ -1,4 +1,5 @@
-import { hmacSha256Hex, sha256Bytes, timingSafeEqual } from "./crypto";
+import { asObject } from "./feedback";
+import { bytesToHex, hmacSha256Hex, sha256Bytes, timingSafeEqual } from "./crypto";
 
 export const maximumTestFlightWebhookBytes = 64 * 1_024;
 export const maximumTestFlightCrashLogBytes = 2 * 1024 * 1024;
@@ -33,12 +34,6 @@ export async function verifyAppleWebhookSignature(
   const provided = match[1]!.toLowerCase();
   const expected = await hmacSha256Hex(secret, rawBody);
   return timingSafeEqual(provided, expected);
-}
-
-function asObject(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 export function parseAppleWebhookEvent(parsed: unknown): ParsedAppleWebhookEvent {
@@ -104,7 +99,7 @@ export async function deterministicRequestId(
   const bytes = Uint8Array.from(digest.subarray(0, 16));
   bytes[6] = (bytes[6]! & 0x0f) | 0x50;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const hex = bytesToHex(bytes);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 

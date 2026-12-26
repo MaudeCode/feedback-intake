@@ -1517,7 +1517,7 @@ describe("private receipt", () => {
     expect((await backend.run((ctx) => ctx.db.get(row._id)))!.bucket).toBe(row.bucket);
   });
 
-  it("serves one anonymous depth and refuses the bridge credential for publication", async () => {
+  it("serves one anonymous depth without credentials or query parameters", async () => {
     const { backend } = await setup();
     const path = root + "/buckets";
     const page = await backend.fetch(path);
@@ -1527,16 +1527,62 @@ describe("private receipt", () => {
     for (const headers of [{ cookie: "a=b" }, { authorization: "Bearer secret" }] as HeadersInit[])
       expect((await backend.fetch(path, { headers })).status).toBe(400);
     expect((await backend.fetch(path + "?id=1")).status).toBe(400);
+  });
+
+  it("authenticates a hyphenated publisher with a padded uppercase digest", async () => {
+    const backend = convexTest(schema, modules);
+    const app = { appId: "example-app", allowFollowing: true };
+    vi.stubEnv("INTAKE_APPS_JSON", JSON.stringify([app]));
     const scan = (token: string) =>
-      backend.fetch("/v1/publisher/xenon/scan", {
+      backend.fetch("/v1/publisher/example-app/scan", {
         method: "POST",
         headers: { authorization: "Bearer " + token },
         body: JSON.stringify({ bucket: "" }),
       });
-    vi.stubEnv("FEEDBACK_PUBLISHER_XENON", createHash("sha256").update("publisher").digest("hex"));
+    const digest = createHash("sha256").update("publisher").digest("hex");
+    vi.stubEnv("FEEDBACK_PUBLISHER_EXAMPLE_APP", `  ${digest.toUpperCase()}  `);
     expect((await scan(operatorToken)).status).toBe(401);
     expect((await scan("publisher")).status).toBe(200);
+
+    // A second app using the same environment name must never share the credential.
+    vi.stubEnv("INTAKE_APPS_JSON", JSON.stringify([app, { ...app, appId: "example_app" }]));
+    expect((await scan("publisher")).status).toBe(401);
   });
+
+  it.each([
+    ["defer", 4096, 204],
+    ["ack", 16384, 200],
+    ["follow/revoke", 128, 200],
+  ] as const)(
+    "rejects oversized %s before changing the report or receipt",
+    async (route, limit, status) => {
+      const { backend, submit, rows } = await setup();
+      const { follow, secret } = followRequest();
+      const accepted = await submit(makeReport({ follow }));
+      const { reportId } = await accepted.json();
+      const revoke = route === "follow/revoke";
+      const path = revoke ? root + "/follow/revoke" : `/v1/feedback/${reportId}/${route}`;
+      const body = JSON.stringify(
+        revoke ? { secret } : route === "ack" ? { ticketKey: "IN-1", inbox } : {},
+      );
+      const post = (length: number) =>
+        backend.fetch(path, {
+          method: "POST",
+          headers: revoke ? {} : { authorization: `Bearer ${operatorToken}` },
+          body: body.padEnd(length),
+        });
+
+      const rejected = await post(limit + 1);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toEqual({ error: "body_too_large" });
+      expect(await rows()).toHaveLength(1);
+      expect(
+        await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
+      ).toEqual([reportId]);
+      expect((await post(limit)).status).toBe(status);
+      await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    },
+  );
 
   it("binds the receipt to the attested report and exact inbox across cleanup", async () => {
     const { backend, submit, rows, ack } = await setup();

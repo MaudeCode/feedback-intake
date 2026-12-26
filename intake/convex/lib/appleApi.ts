@@ -1,5 +1,6 @@
 import { base64ToBytes, bytesToBase64Url, sha256Hex } from "./crypto";
-import { attachmentLimits, detectAttachmentType } from "./feedback";
+import { readBoundedBody, readBoundedJson } from "./streams";
+import { asObject, attachmentLimits, detectAttachmentType } from "./feedback";
 import { maximumTestFlightScreenshots, type TestFlightSubmissionType } from "./testflight";
 
 const defaultAppleApiBase = "https://api.appstoreconnect.apple.com";
@@ -149,39 +150,6 @@ function resourcePath(submissionType: TestFlightSubmissionType): string {
     : "betaFeedbackCrashSubmissions";
 }
 
-async function readBoundedResponse(
-  response: Response,
-  maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (!response.body) return new Uint8Array(0);
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
-}
-
-function asObject(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function cleanString(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -233,15 +201,13 @@ export async function fetchTestFlightSubmission(
     await subResponse.body?.cancel();
     return { status: "error", code };
   }
-  const subRaw = await readBoundedResponse(subResponse, maxApiResponseBytes);
-  if (!subRaw) return { status: "error", code: "apple_response_too_large" };
-  let subParsed: unknown;
-  try {
-    subParsed = JSON.parse(new TextDecoder().decode(subRaw));
-  } catch {
-    return { status: "error", code: "apple_invalid_json" };
-  }
-  const subRoot = asObject(subParsed);
+  const subBody = await readBoundedJson(subResponse, maxApiResponseBytes);
+  if (!subBody.ok)
+    return {
+      status: "error",
+      code: subBody.reason === "too_large" ? "apple_response_too_large" : "apple_invalid_json",
+    };
+  const subRoot = asObject(subBody.value);
   const subData = subRoot && asObject(subRoot.data);
   const subAttrs = (subData && asObject(subData.attributes)) ?? {};
   const subRels = (subData && asObject(subData.relationships)) ?? {};
@@ -279,15 +245,13 @@ export async function fetchTestFlightSubmission(
     await buildResponse.body?.cancel();
     return { status: "error", code };
   }
-  const buildRaw = await readBoundedResponse(buildResponse, maxApiResponseBytes);
-  if (!buildRaw) return { status: "error", code: "apple_build_too_large" };
-  let buildParsed: unknown;
-  try {
-    buildParsed = JSON.parse(new TextDecoder().decode(buildRaw));
-  } catch {
-    return { status: "error", code: "apple_build_invalid_json" };
-  }
-  const buildRoot = asObject(buildParsed);
+  const buildBody = await readBoundedJson(buildResponse, maxApiResponseBytes);
+  if (!buildBody.ok)
+    return {
+      status: "error",
+      code: buildBody.reason === "too_large" ? "apple_build_too_large" : "apple_build_invalid_json",
+    };
+  const buildRoot = asObject(buildBody.value);
   const buildData = buildRoot && asObject(buildRoot.data);
   const buildAttrs = (buildData && asObject(buildData.attributes)) ?? {};
   const buildRels = (buildData && asObject(buildData.relationships)) ?? {};
@@ -370,15 +334,14 @@ export async function fetchTestFlightCrashLog(
     await response.body?.cancel();
     return { status: "error", code };
   }
-  const raw = await readBoundedResponse(response, maxApiResponseBytes);
-  if (!raw) return { status: "error", code: "apple_crashlog_too_large" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(raw));
-  } catch {
-    return { status: "error", code: "apple_crashlog_invalid_json" };
-  }
-  const root = asObject(parsed);
+  const body = await readBoundedJson(response, maxApiResponseBytes);
+  if (!body.ok)
+    return {
+      status: "error",
+      code:
+        body.reason === "too_large" ? "apple_crashlog_too_large" : "apple_crashlog_invalid_json",
+    };
+  const root = asObject(body.value);
   if (!root) return { status: "error", code: "apple_crashlog_invalid_payload" };
   if (root.data === null) return { status: "absent" };
   const data = asObject(root.data);
@@ -410,7 +373,7 @@ export async function downloadTestFlightScreenshot(url: string): Promise<Downloa
     await response.body?.cancel();
     return { status: "error", code };
   }
-  const data = await readBoundedResponse(response, maxScreenshotBytes);
+  const data = await readBoundedBody(response, maxScreenshotBytes);
   if (!data || data.byteLength === 0) {
     return { status: "error", code: "screenshot_invalid_size" };
   }
