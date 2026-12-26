@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
+import { finishUploads } from "./attachments";
 import { followFor } from "./feedback";
 import { longestBudgetWindowMs } from "./lib/budget";
 import { deleteFollow } from "./lib/feed";
@@ -19,7 +20,8 @@ const batchSize = 100;
 // Reads include the documents Convex loads on delete. Reserve room for both scans and writes.
 const diagBatchSize = 8;
 const reportBatchSize = 20;
-const day = 24 * 60 * 60 * 1_000;
+const hour = 60 * 60 * 1_000;
+const day = 24 * hour;
 
 async function resetTestFlightSubmissionForRefetch(
   ctx: MutationCtx,
@@ -42,6 +44,7 @@ export const prune = internalMutation({
       challenges,
       deliveredReports,
       pendingReports,
+      overdueUploads,
       staleAttachments,
       staleDiagChunks,
       rateLimits,
@@ -68,6 +71,12 @@ export const prune = internalMutation({
           query.eq("status", "pending").lt("createdAt", now - 30 * day),
         )
         .take(reportBatchSize),
+      ctx.db
+        .query("feedbackReports")
+        .withIndex("by_status_and_created_at", (query) =>
+          query.eq("status", "uploading").lt("createdAt", now - hour),
+        )
+        .take(batchSize),
       ctx.db
         .query("feedbackAttachments")
         .withIndex("by_status_and_created_at", (query) =>
@@ -97,6 +106,9 @@ export const prune = internalMutation({
         )
         .take(batchSize),
     ]);
+
+    // Recover missed close jobs after the 30-minute upload window, retaining the original age.
+    for (const report of overdueUploads) await finishUploads(ctx, report);
 
     const requeuedReportIds = new Set<Id<"feedbackReports">>();
     let deletedCount = 0;
@@ -164,9 +176,14 @@ export const prune = internalMutation({
     await addStoredBytes(ctx, -released);
 
     if (
-      [expiredFollows, challenges, rateLimits, cleanedTestFlight, rejectedTestFlight].some(
-        (rows) => rows.length === batchSize,
-      ) ||
+      [
+        expiredFollows,
+        challenges,
+        overdueUploads,
+        rateLimits,
+        cleanedTestFlight,
+        rejectedTestFlight,
+      ].some((rows) => rows.length === batchSize) ||
       [deliveredReports, pendingReports, staleAttachments].some(
         (rows) => rows.length === reportBatchSize,
       ) ||

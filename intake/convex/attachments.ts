@@ -1,7 +1,12 @@
 import { v } from "convex/values";
 
 import type { Doc } from "./_generated/dataModel";
-import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  type MutationCtx,
+  type QueryCtx,
+} from "./_generated/server";
 import { timingSafeEqual } from "./lib/crypto";
 import { attachmentTypeValidator } from "./lib/feedback";
 import { addStoredBytes, attachmentsOf, diagnosticChunks } from "./lib/storage";
@@ -92,18 +97,21 @@ export const recordUpload = internalMutation({
   },
 });
 
+export async function finishUploads(ctx: MutationCtx, report: Doc<"feedbackReports"> | null) {
+  if (report?.status !== "uploading") return;
+  for (const attachment of await attachmentsOf(ctx, report._id)) {
+    if (attachment.status === "awaiting") {
+      await ctx.db.patch(attachment._id, { status: "missing", tokenHash: undefined });
+    }
+  }
+  await ctx.db.patch(report._id, { status: "pending" });
+}
+
 export const closeUploads = internalMutation({
   args: { reportId: v.id("feedbackReports") },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const report = await ctx.db.get(args.reportId);
-    if (report?.status !== "uploading") return null;
-    for (const attachment of await attachmentsOf(ctx, report._id)) {
-      if (attachment.status === "awaiting") {
-        await ctx.db.patch(attachment._id, { status: "missing", tokenHash: undefined });
-      }
-    }
-    await ctx.db.patch(report._id, { status: "pending" });
+    await finishUploads(ctx, await ctx.db.get(args.reportId));
     return null;
   },
 });

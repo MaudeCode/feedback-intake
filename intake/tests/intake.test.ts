@@ -2,12 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import { createHash, createHmac } from "node:crypto";
 import { submit } from "../convex/feedback";
 import { publisherPost, publisherSetup } from "./publisherFixture";
+import { followRequest, inbox, setupFollow } from "./followFixture";
+import { dummyFeedbackUpdate } from "../publisher/updates";
 import { configuredApps } from "../convex/lib/apps";
 import { api, internal } from "../convex/_generated/api";
 import {
   type Backend,
   appsConfig,
   imageAttachment,
+  diagnostics,
+  png,
   upload,
   storedReports,
   expectError,
@@ -247,6 +251,118 @@ describe("multi-app feedback intake", () => {
     const remaining = await storedReports(backend, "xenon");
     expect(remaining.map((r) => r.requestId)).toEqual(["3", "4", "5", "6"]);
     expect(remaining.some((r) => r.hasDiagnosticReports)).toBe(false);
+  });
+
+  it("recovers overdue uploads without losing stored evidence or a follow", async () => {
+    const { backend, submit, rows, ack } = await setupFollow();
+    const { follow } = followRequest();
+    const report = makeReport({
+      follow,
+      attachments: [imageAttachment(), imageAttachment()],
+      client: { platform: "ios", diagnosticReports: diagnostics() },
+    });
+    const { reportId, attachments } = await (await submit(report)).json();
+    expect((await upload(backend, reportId, attachments[0].uploadToken)).status).toBe(200);
+    const pending = () => backend.query(internal.feedback.listPending, { limit: 2 });
+    // Move the clock without running the scheduled close.
+    vi.setSystemTime(now + 3_600_000);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await pending()).toEqual([]);
+    const fresh = await (await submit(makeReport({ attachments: [imageAttachment()] }))).json();
+    vi.setSystemTime(now + 3_600_001);
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await pending()).toMatchObject([
+      {
+        reportId,
+        createdAt: now,
+        requiresInboxIdentity: true,
+        attachments: [{ status: "stored" }, { status: "missing" }],
+      },
+    ]);
+    const slots = await backend.run(({ db }) => db.query("feedbackAttachments").collect());
+    const missing = slots.find((slot) => slot.reportId === reportId && slot.index === 1);
+    expect(missing?.status).toBe("missing");
+    expect(missing?.tokenHash).toBeUndefined();
+    const stored = await backend.fetch(`/v1/feedback/${reportId}/attachments/0`, {
+      headers: { authorization: `Bearer ${operatorToken}` },
+    });
+    expect(Buffer.from(await stored.arrayBuffer())).toEqual(png);
+    expect(
+      await backend.query(internal.attachments.getDiagnosticReports, { reportId }),
+    ).toHaveLength(1);
+    expect(await rows()).toMatchObject([{ reportId, publicKey: follow.publicKey }]);
+    expect((await upload(backend, fresh.reportId, fresh.attachments[0].uploadToken)).status).toBe(
+      200,
+    );
+    expect((await ack(reportId, inbox)).status).toBe(200);
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await pending()).toMatchObject([{ reportId: fresh.reportId }]);
+  });
+
+  it("continues upload recovery when a full batch leaves more reports", async () => {
+    const backend = createBackend(true);
+    const createdAt = now - 3_600_001;
+    await backend.run(async ({ db }) => {
+      for (let i = 0; i < 101; i++) {
+        const report = makeReport();
+        const reportId = await db.insert("feedbackReports", {
+          appSlug: "xenon",
+          requestId: report.requestId,
+          payloadHash: "hash",
+          tier: "verified",
+          payload: {
+            ...report,
+            kind: "bug",
+            client: { platform: "ios" },
+            server: { webVersion: "1" },
+            attachments: [imageAttachment()],
+          },
+          status: "uploading",
+          createdAt,
+          queuedAt: createdAt,
+        });
+        await db.insert("feedbackAttachments", {
+          reportId,
+          appSlug: "xenon",
+          index: 0,
+          ...imageAttachment(),
+          createdAt,
+          status: "awaiting",
+          tokenHash: "expired",
+          uploadExpiresAt: createdAt + 1_800_000,
+        });
+      }
+    });
+    const count = async () =>
+      (await storedReports(backend, "xenon")).filter((r) => r.status === "pending").length;
+    await backend.mutation(internal.cleanup.prune, {});
+    expect(await count()).toBe(100);
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await count()).toBe(101);
+  });
+
+  it("limits feed commit clock skew to five minutes and preserves the observed head", async () => {
+    const { backend } = await publisherSetup(0);
+    const post = publisherPost(backend);
+    const dummies = Array(64).fill(await dummyFeedbackUpdate("first"));
+    const commit = async (generation: number, observedAt: number) =>
+      (
+        await post("commit", {
+          generation,
+          observedAt,
+          changes: false,
+          bucket: "",
+          entries: [],
+          dummies,
+        })
+      ).status;
+    // Move beyond the fixture's commits so Convex's monotonic clock starts at this exact tick.
+    const at = now + 1_000;
+    vi.setSystemTime(at);
+    expect(await commit(1, at + 300_001)).toBe(409);
+    expect(await commit(1, at + 300_000)).toBe(200);
+    expect(await commit(2, at + 299_999)).toBe(409);
+    expect(await commit(2, at + 300_000)).toBe(200);
   });
 
   it("prunes expired delivered reports on schedule", async () => {

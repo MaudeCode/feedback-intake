@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { validObservedAt } from "../publisher/contract";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import {
   bucket,
@@ -110,9 +111,7 @@ export const commit = internalMutation({
     if (
       generation !== (head?.generation ?? 0) + 1 ||
       generation > 0xffffffff ||
-      !Number.isSafeInteger(observedAt) ||
-      observedAt < (head?.observedAt ?? 0) ||
-      observedAt > now ||
+      !validObservedAt(observedAt, head?.observedAt ?? 0, now) ||
       !validBucket(prefix) ||
       depth < currentDepth ||
       (depth > currentDepth && depth !== (await targetDepth(ctx, appSlug, now, currentDepth))) ||

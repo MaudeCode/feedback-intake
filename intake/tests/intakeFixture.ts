@@ -140,10 +140,22 @@ export async function expectError(response: Response, status: number, error: str
   expect(await response.json()).toEqual({ error });
 }
 
+export function diagnostics(frames: string[] = []) {
+  return [
+    {
+      kind: "crash",
+      start: "2026-12-10T00:00:00Z",
+      end: "2026-12-10T01:00:00Z",
+      build: "42",
+      frames,
+    },
+  ];
+}
+
 export const png = Buffer.from("89504e470d0a1a0a0102", "hex");
 export function imageAttachment(bytes = png) {
   return {
-    contentType: "image/png",
+    contentType: "image/png" as const,
     bytes: bytes.length,
     sha256: createHash("sha256").update(bytes).digest("hex"),
   };

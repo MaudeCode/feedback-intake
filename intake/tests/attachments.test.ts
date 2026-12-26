@@ -9,6 +9,7 @@ import {
   png,
   upload,
   imageAttachment,
+  diagnostics,
   createBackend,
   registerDevice,
   makeReport,
@@ -16,17 +17,6 @@ import {
   xenonAppleId,
 } from "./intakeFixture";
 
-function diagnostics(frames: string[] = []) {
-  return [
-    {
-      kind: "crash",
-      start: "2026-12-10T00:00:00Z",
-      end: "2026-12-10T01:00:00Z",
-      build: "42",
-      frames,
-    },
-  ];
-}
 const diagnosticReport = () =>
   makeReport({ client: { platform: "ios", diagnosticReports: diagnostics() } });
 const imageReport = (bytes = png) => makeReport({ attachments: [imageAttachment(bytes)] });

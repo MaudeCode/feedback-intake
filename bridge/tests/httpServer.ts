@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { onTestFinished } from "vitest";
-import { closeServer } from "../health.ts";
+import { closeServer } from "../closeServer.ts";
 
 export function localOrigin(http: Server) {
   onTestFinished(() => (http.listening ? closeServer(http) : undefined));

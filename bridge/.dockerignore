@@ -3,6 +3,7 @@
 !attachments.ts
 !bearer.ts
 !bridge.ts
+!closeServer.ts
 !config.ts
 !deliver.ts
 !delivery-status.ts
