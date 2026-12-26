@@ -107,24 +107,38 @@ public final class UserDefaultsFeedbackKeyStore: FeedbackKeyStore, @unchecked Se
 }
 
 // Actor isolation alone permits another submission to enter at every await.
-private actor SubmissionGate {
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+actor SubmissionGate {
+    // A present, empty queue means the current owner has no waiters.
+    private var queues: [String: [CheckedContinuation<Void, Never>]] = [:]
 
-    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
-        if busy {
-            await withCheckedContinuation { waiters.append($0) }
+    private func acquire(_ key: String) async -> Bool {
+        if queues[key] == nil {
+            queues[key] = []
+            return false
         }
-        busy = true
-        defer {
-            if waiters.isEmpty {
-                busy = false
-            } else {
-                waiters.removeFirst().resume()
-            }
+        await withCheckedContinuation { queues[key]?.append($0) }
+        return true
+    }
+
+    private func release(_ key: String) {
+        if queues[key]?.isEmpty == true {
+            queues[key] = nil
+        } else {
+            queues[key]?.removeFirst().resume()
         }
-        try Task.checkCancellation()
-        return try await operation()
+    }
+
+    nonisolated func run<T>(for key: String, _ operation: (Bool) async throws -> T) async throws -> T {
+        let waited = await acquire(key)
+        let result: Result<T, Error>
+        do {
+            try Task.checkCancellation()
+            result = .success(try await operation(waited))
+        } catch {
+            result = .failure(error)
+        }
+        await release(key)
+        return try result.get()
     }
 }
 
@@ -164,7 +178,7 @@ public final class FeedbackAttestor: Sendable {
     func withAssertion<T: Sendable>(
         for body: Data, operation: @Sendable ([String: String]) async -> T
     ) async throws -> T {
-        try await submissions.run {
+        try await submissions.run(for: storageKey) { _ in
             let headers = try await self.makeHeaders(for: body)
             return await operation(headers)
         }

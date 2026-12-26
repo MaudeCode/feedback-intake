@@ -121,6 +121,9 @@ private struct PendingReceipt: Codable {
 }
 
 extension FeedbackClient {
+    // Keychain receipts are shared across client and attestor instances.
+    private static let receiptOperations = SubmissionGate()
+
     private func receiptKey(_ requestId: String) throws -> String {
         guard endpoint.isValid, UUID(uuidString: requestId) != nil else { throw FeedbackRefusal.invalid }
         return Data("\(endpoint.origin.absoluteString)\n\(endpoint.appId)\n\(requestId.lowercased())".utf8).feedbackSHA256Hex
@@ -140,27 +143,33 @@ extension FeedbackClient {
         guard payload.client.platform == "ios" else { return .refused(.invalid, unconfirmed: previouslyUnconfirmed) }
         do {
             let key = try receiptKey(payload.requestId)
-            if try store.read(key) == nil {
-                // Older servers reject unknown JSON fields. Pin the negotiated format before the first POST.
-                let (_, response) = try await sendRequest("OPTIONS", endpoint.feedbackPath, body: Data(), expecting: 204)
-                let pending = PendingReceipt(fingerprint: payload.encoded().feedbackSHA256,
-                                             supported: response.value(forHTTPHeaderField: "X-Feedback-Follow") == "1",
-                                             now: now)
-                try store.insertIfAbsent(JSONEncoder().encode(pending), for: key)
+            return try await Self.receiptOperations.run(for: key) { waited in
+                let existing = try store.read(key) != nil
+                if !existing {
+                    // Older servers reject unknown JSON fields. Pin the negotiated format before the first POST.
+                    let (_, response) = try await sendRequest("OPTIONS", endpoint.feedbackPath, body: Data(), expecting: 204)
+                    let pending = PendingReceipt(fingerprint: payload.encoded().feedbackSHA256,
+                                                 supported: response.value(forHTTPHeaderField: "X-Feedback-Follow") == "1",
+                                                 now: now)
+                    try store.insertIfAbsent(JSONEncoder().encode(pending), for: key)
+                }
+                guard let pending = try receipt(key, in: store) else { throw FeedbackRefusal.unavailable }
+                guard let body = try pending.submission(payload) else { return .conflict }
+                // A queued send can inherit an accepted or unresolved receipt. Its
+                // own refusal cannot rule out admission by the preceding send.
+                let unresolved = previouslyUnconfirmed || (waited && existing)
+                let outcome = await deliver(body: body, attachments: attachments, attestor: attestor,
+                                            previouslyUnconfirmed: unresolved, following: pending.privateKey != nil)
+                switch outcome {
+                case .confirmed(let confirmation) where confirmation.follow == .accepted:
+                    break
+                case .confirmed, .refused(_, unconfirmed: false):
+                    try? store.remove(key)
+                case .unconfirmed, .conflict, .refused(_, unconfirmed: true):
+                    break
+                }
+                return outcome
             }
-            guard let pending = try receipt(key, in: store) else { throw FeedbackRefusal.unavailable }
-            guard let body = try pending.submission(payload) else { return .conflict }
-            let outcome = await deliver(body: body, attachments: attachments, attestor: attestor,
-                                        previouslyUnconfirmed: previouslyUnconfirmed, following: pending.privateKey != nil)
-            switch outcome {
-            case .confirmed(let confirmation) where confirmation.follow == .accepted:
-                break
-            case .confirmed, .refused(_, unconfirmed: false):
-                try? store.remove(key)
-            case .unconfirmed, .conflict, .refused(_, unconfirmed: true):
-                break
-            }
-            return outcome
         } catch let refusal as FeedbackRefusal {
             return .refused(refusal, unconfirmed: previouslyUnconfirmed)
         } catch {
@@ -171,14 +180,16 @@ extension FeedbackClient {
     /// Only remove the local receipt after the server confirms retirement.
     public func revokeFollow(requestId: String, store: any FeedbackReceiptStore = KeychainFeedbackReceiptStore()) async throws {
         let key = try receiptKey(requestId)
-        if let secret = try receipt(key, in: store)?.secret {
-            let body = try JSONEncoder().encode(["secret": secret])
-            let (data, _) = try await sendRequest("POST", endpoint.followRevokePath, body: body, expecting: 200)
-            guard try JSONDecoder().decode([String: String].self, from: data)["status"] == "revoked" else {
-                throw URLError(.badServerResponse)
+        try await Self.receiptOperations.run(for: key) { _ in
+            if let secret = try receipt(key, in: store)?.secret {
+                let body = try JSONEncoder().encode(["secret": secret])
+                let (data, _) = try await sendRequest("POST", endpoint.followRevokePath, body: body, expecting: 200)
+                guard try JSONDecoder().decode([String: String].self, from: data)["status"] == "revoked" else {
+                    throw URLError(.badServerResponse)
+                }
             }
+            try store.remove(key)
         }
-        try store.remove(key)
     }
 
     /// Load the locally matched recipient. Persist the last applied revision with

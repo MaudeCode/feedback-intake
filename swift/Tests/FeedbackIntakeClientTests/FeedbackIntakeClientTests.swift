@@ -406,6 +406,20 @@ final class FeedbackIntakeClientTests: XCTestCase {
     }
 
     @available(macOS 15.4, iOS 18.4, *)
+    private func concurrentDeliveries(
+        on queue: DispatchQueue, send: @escaping @Sendable (String) async -> FeedbackDeliveryOutcome
+    ) async -> [FeedbackDeliveryOutcome] {
+        queue.suspend()
+        let tasks = ["first", "second"].map { name in
+            Task(executorPreference: queue) { await send(name) }
+        }
+        queue.resume()
+        var outcomes: [FeedbackDeliveryOutcome] = []
+        for task in tasks { outcomes.append(await task.value) }
+        return outcomes
+    }
+
+    @available(macOS 15.4, iOS 18.4, *)
     func testConcurrentDeliveriesRegisterOnceAndSubmitInCounterOrder() async throws {
         let queue = DispatchQueue(label: "concurrent-deliveries")
         for registered in [false, true] {
@@ -441,15 +455,10 @@ final class FeedbackIntakeClientTests: XCTestCase {
                 return try await server.call(request)
             }
             let attestor = FeedbackAttestor(device: device, client: client, keyStore: store)
-            queue.suspend()
-            let deliveries = ["first", "second"].map { body in
-                Task(executorPreference: queue) {
-                    await client.deliver(body: Data(body.utf8), attachments: [], attestor: attestor)
-                }
+            let outcomes = await concurrentDeliveries(on: queue) { body in
+                await client.deliver(body: Data(body.utf8), attachments: [], attestor: attestor)
             }
-            queue.resume()
-            for task in deliveries {
-                let outcome = await task.value
+            for outcome in outcomes {
                 guard case .confirmed = outcome else {
                     XCTFail("Unexpected delivery: \(outcome)")
                     continue
@@ -725,6 +734,47 @@ extension FeedbackIntakeClientTests {
                 payload, attachments: [], attestor: attestor, previouslyUnconfirmed: unresolved,
                 store: store, now: { Date(timeIntervalSince1970: 1_800_000_000) }
             ) else { return XCTFail("A refused preflight must allow the next submission") }
+        }
+    }
+
+    @available(macOS 15.4, iOS 18.4, *)
+    func testConcurrentDraftRefusalPreservesTheAcceptedReceipt() async throws {
+        let queue = DispatchQueue(label: "same-draft")
+        let payload = FeedbackSubmissionPayload(kind: .bug, title: "Draft", body: "Detail", client: .init())
+        for firstRefused in [true, false] {
+            let store = ReceiptVault()
+            var posts = 0
+            let server = RecordedTransport(Array(repeating: { request in
+                if request.httpMethod == "OPTIONS" { return (Data(), 204, ["X-Feedback-Follow": "1"]) }
+                posts += 1
+                if (posts == 1) == firstRefused { return (Data(), 503, [:]) }
+                return (Data(#"{"reportId":"shared","follow":"accepted"}"#.utf8), 202, [:])
+            }, count: 4))
+            let (base, attestor) = makeClient(transport: server)
+            let client = FeedbackClient(endpoint: base.endpoint) { request in
+                if request.httpMethod == "POST" {
+                    // Let the competing send start before returning a decision.
+                    await withCheckedContinuation { continuation in
+                        queue.async { continuation.resume() }
+                    }
+                }
+                return try await server.call(request)
+            }
+            let outcomes = await concurrentDeliveries(on: queue) { _ in
+                await client.deliverFollowing(payload, attachments: [], attestor: attestor, store: store,
+                                              now: { Date(timeIntervalSince1970: 1_800_000_000) })
+            }
+            XCTAssertEqual(posts, 2)
+            XCTAssertEqual(outcomes.filter {
+                if case .refused(.unavailable, _) = $0 { return true }
+                return false
+            }.count, 1)
+            XCTAssertEqual(outcomes.filter {
+                if case .confirmed(let result) = $0 { return result.follow == .accepted }
+                return false
+            }.count, 1)
+            XCTAssertNoThrow(try client.updateReader(requestId: payload.requestId, after: 0, store: store),
+                             "Accepted follow lost after concurrent refusal, refused first: \(firstRefused)")
         }
     }
 
