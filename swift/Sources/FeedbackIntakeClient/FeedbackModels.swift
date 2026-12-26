@@ -119,9 +119,15 @@ public struct FeedbackSubmissionPayload: Codable, Equatable, Sendable {
     }
 
     public func encoded() -> Data {
+        (try? JSONEncoder.feedbackCanonical().encode(self)) ?? Data()
+    }
+}
+
+internal extension JSONEncoder {
+    static func feedbackCanonical() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(self)) ?? Data()
+        return encoder
     }
 }
 

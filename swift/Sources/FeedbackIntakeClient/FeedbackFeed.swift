@@ -58,14 +58,14 @@ extension FeedbackClient {
             let bucket: String
             let envelopes: [FeedbackUpdateReader.Envelope]
         }
-        let root = try feedPath("buckets")
+        let root = try endpoint.bucketsPath()
         guard let head = try await feedGet(root, tag: previous?.tag, limit: 1024) else { throw FeedbackRefusal.unavailable }
         let depth = try head.data.map { try JSONDecoder().decode(Depth.self, from: $0).depth } ?? previous!.depth
         guard (0...24).contains(depth) else { throw FeedbackRefusal.invalid }
         var pages: [String: (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])] = [:]
         for prefix in Set(readers.map { $0.bucketPrefix(depth: depth) }).sorted() {
             let cached = previous?.depth == depth ? previous?.pages[prefix] : nil
-            guard let reply = try await feedGet(root + "/p" + prefix, tag: cached?.tag, limit: FeedbackBuckets.pageLimit) else {
+            guard let reply = try await feedGet(endpoint.bucketsPath(prefix: prefix), tag: cached?.tag, limit: FeedbackBuckets.pageLimit) else {
                 continue
             }
             guard let data = reply.data else {
@@ -77,14 +77,6 @@ extension FeedbackClient {
             pages[prefix] = (reply.tag, page.envelopes)
         }
         return FeedbackBuckets(depth: depth, tag: head.tag, pages: pages)
-    }
-
-    private func feedPath(_ route: String) throws -> String {
-        let origin = endpoint.origin
-        guard origin.scheme == "https", origin.host != nil, origin.user == nil, origin.password == nil,
-              origin.query == nil, origin.fragment == nil, origin.path.isEmpty || origin.path == "/",
-              FeedbackEndpoint.isValidAppId(endpoint.appId) else { throw FeedbackRefusal.invalid }
-        return "/v1/apps/\(endpoint.appId)/\(route)"
     }
 
     /// An anonymous GET with no cookies or credentials. `data` is nil for 304, which only a

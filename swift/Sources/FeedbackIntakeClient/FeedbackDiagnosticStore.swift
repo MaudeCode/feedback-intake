@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 #if os(iOS)
 import MetricKit
@@ -56,8 +55,7 @@ public final class FeedbackDiagnosticStore: Sendable {
         }
 
         let existingIDs = Set(entries.keys)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoder = JSONEncoder.feedbackCanonical()
         for report in reports {
             guard let end = try? Date.ISO8601FormatStyle().parse(report.end),
                   end >= cutoff,
@@ -66,7 +64,7 @@ public final class FeedbackDiagnosticStore: Sendable {
             else {
                 continue
             }
-            let id = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let id = data.feedbackSHA256Hex
             entries[id] = Entry(id: id, report: report, end: end, data: data)
         }
 
