@@ -11,7 +11,7 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
-import { consumeBudget, type Budget } from "./lib/budget";
+import { addStoredBytes, consumeBudget, openBudget, type Budget } from "./lib/budget";
 import { sha256HexPattern, timingSafeEqual } from "./lib/crypto";
 import {
   ackVerificationValidator,
@@ -26,8 +26,8 @@ import {
   tierValidator,
   withoutInstallId,
 } from "./lib/feedback";
-import { isAnonymousReport, resolveApp } from "./lib/apps";
-import { collectActiveTestFlightSubmissions } from "./testflight";
+import { configuredApps, isAnonymousReport, resolveApp } from "./lib/apps";
+import { patchSubmission, testFlightQueueSummary } from "./testflight";
 
 const hour = 60 * 60 * 1_000;
 const day = 24 * hour;
@@ -70,44 +70,42 @@ async function storedBytes(ctx: { db: QueryCtx["db"] }) {
   return (await ctx.db.query("feedbackAttachmentUsage").first())?.storedBytes ?? 0;
 }
 
-async function addStoredBytes(ctx: MutationCtx, delta: number) {
-  const usage = await ctx.db.query("feedbackAttachmentUsage").first();
-  if (usage) await ctx.db.patch(usage._id, { storedBytes: Math.max(0, usage.storedBytes + delta) });
-  else await ctx.db.insert("feedbackAttachmentUsage", { storedBytes: Math.max(0, delta) });
-}
-
 export async function deleteBlob(ctx: MutationCtx, attachment: Doc<"feedbackAttachments">) {
-  if (!attachment.storageId) return;
+  if (!attachment.storageId) return 0;
   await ctx.storage.delete(attachment.storageId);
-  await addStoredBytes(ctx, -attachment.bytes);
+  return attachment.bytes;
 }
 
-export async function deleteAttachments(ctx: MutationCtx, reportId: Id<"feedbackReports">) {
-  for (const attachment of await attachmentsOf(ctx, reportId)) {
-    await deleteBlob(ctx, attachment);
+// Return released bytes so each mutation adjusts the shared usage row only once.
+export async function deleteAttachments(
+  ctx: MutationCtx,
+  report: Doc<"feedbackReports">,
+  attachments?: Doc<"feedbackAttachments">[],
+) {
+  let released = 0;
+  for (const attachment of attachments ?? (await attachmentsOf(ctx, report._id))) {
+    released += await deleteBlob(ctx, attachment);
     await ctx.db.delete(attachment._id);
   }
+  if (report.crashLogStorageId) {
+    await ctx.storage.delete(report.crashLogStorageId);
+    released += report.crashLogBytes ?? 0;
+  }
+  return released;
 }
 
-function diagnosticChunks(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
+export function diagnosticChunks(ctx: { db: QueryCtx["db"] }, reportId: Id<"feedbackReports">) {
   return ctx.db
     .query("feedbackDiagnosticChunks")
-    .withIndex("by_report_and_index", (q) => q.eq("reportId", reportId))
-    .collect();
+    .withIndex("by_report_and_index", (q) => q.eq("reportId", reportId));
 }
 
-export async function deleteDiagnosticReports(ctx: MutationCtx, reportId: Id<"feedbackReports">) {
-  const chunks = await diagnosticChunks(ctx, reportId);
+export async function deleteDiagnosticChunks(
+  ctx: MutationCtx,
+  chunks: Doc<"feedbackDiagnosticChunks">[],
+) {
   for (const chunk of chunks) await ctx.db.delete(chunk._id);
-  if (chunks.length) {
-    await addStoredBytes(ctx, -chunks.reduce((bytes, chunk) => bytes + chunk.bytes.byteLength, 0));
-  }
-}
-
-export async function deleteCrashLog(ctx: MutationCtx, report: Doc<"feedbackReports">) {
-  if (!report.crashLogStorageId) return;
-  await ctx.storage.delete(report.crashLogStorageId);
-  if (report.crashLogBytes) await addStoredBytes(ctx, -report.crashLogBytes);
+  return chunks.reduce((bytes, chunk) => bytes + chunk.bytes.byteLength, 0);
 }
 
 async function replayAdmissions(
@@ -138,7 +136,9 @@ export const getDiagnosticReports = internalQuery({
     const id = ctx.db.normalizeId("feedbackReports", reportId);
     const report = id ? await ctx.db.get(id) : null;
     if (report?.status !== "pending" || !report.hasDiagnosticReports) return [];
-    return (await diagnosticChunks(ctx, report._id)).map((chunk) => chunk.bytes);
+    const chunks = await diagnosticChunks(ctx, report._id).collect();
+    // An expiry batch may have already removed the start of this JSON payload.
+    return chunks[0]?.index === 0 ? chunks.map((chunk) => chunk.bytes) : [];
   },
 });
 
@@ -161,7 +161,12 @@ export const revokeFollow = internalMutation({
   returns: v.null(),
   handler: async (ctx, { appSlug, verifier }) => {
     const follow = await byVerifier(ctx, appSlug, verifier);
-    if (follow) await ctx.db.delete(follow._id);
+    if (follow) {
+      const report = await ctx.db.get(follow.reportId);
+      if (report?.requiresInboxIdentity)
+        await ctx.db.patch(report._id, { requiresInboxIdentity: false });
+      await ctx.db.delete(follow._id);
+    }
     return null;
   },
 });
@@ -305,18 +310,18 @@ export const submit = internalMutation({
       { key: "feedback-bytes:all:global", windowMs: day, limit: 600 * megabyte },
     ];
 
-    let committed = await storedBytes(ctx);
     const diagnosticBytes = args.diagnosticReports?.byteLength ?? 0;
-    if (diagnosticBytes) {
-      if (args.attachmentsDisabled) return { status: "diagnostics_disabled" as const };
-      if (committed + diagnosticBytes > storedBytesCeiling) {
+    if (diagnosticBytes && args.attachmentsDisabled)
+      return { status: "diagnostics_disabled" as const };
+    const media =
+      diagnosticBytes || (args.attested && manifest?.length && !args.attachmentsDisabled)
+        ? await openBudget(ctx, args.now, byteBudgets)
+        : null;
+    let committed = media ? await storedBytes(ctx) : 0;
+    if (diagnosticBytes && media) {
+      if (committed + diagnosticBytes > storedBytesCeiling)
         return { status: "rate_limited" as const, retryAfterMs: hour };
-      }
-      const diagBudget = await consumeBudget(
-        ctx,
-        args.now,
-        byteBudgets.map((b) => ({ ...b, cost: diagnosticBytes })),
-      );
+      const diagBudget = media.charge(diagnosticBytes);
       if (!diagBudget.ok)
         return { status: "rate_limited" as const, retryAfterMs: diagBudget.retryAfterMs };
       committed += diagnosticBytes;
@@ -329,14 +334,7 @@ export const submit = internalMutation({
         ? ("disabled" as const)
         : tier !== "verified"
           ? ("tier" as const)
-          : committed + entry.bytes > storedBytesCeiling ||
-              !(
-                await consumeBudget(
-                  ctx,
-                  args.now,
-                  byteBudgets.map((b) => ({ ...b, cost: entry.bytes })),
-                )
-              ).ok
+          : committed + entry.bytes > storedBytesCeiling || !media?.charge(entry.bytes).ok
             ? ("quota" as const)
             : null;
       if (reason) {
@@ -346,6 +344,7 @@ export const submit = internalMutation({
         admissions.push({ index, status: "accepted", expiresAt: args.now + uploadWindowMs });
       }
     }
+    await media?.commit();
 
     const uploading = admissions.some((admission) => admission.status === "accepted");
     const reportId = await ctx.db.insert("feedbackReports", {
@@ -355,6 +354,7 @@ export const submit = internalMutation({
       tier,
       ...(args.attested && !args.anonymous ? { keyId: args.attested.keyId } : {}),
       ...(installHash ? { installHash } : {}),
+      requiresInboxIdentity: Boolean(enabled),
       payload: { ...args.report, server: { webVersion: releaseInfo.version } },
       ...(args.diagnosticReports ? { hasDiagnosticReports: true } : {}),
       status: uploading ? "uploading" : "pending",
@@ -554,41 +554,47 @@ export const listPending = internalQuery({
   ),
   handler: async (ctx, args) => {
     const reports = await readyReports(ctx, args.limit, args.appSlug);
+    const apps = configuredApps();
     return await Promise.all(
-      reports.map(async (report) => ({
-        reportId: report._id,
-        appId: report.appSlug,
-        tier: report.tier,
-        createdAt: report.createdAt,
-        payload: isAnonymousReport(
-          resolveApp(report.appSlug),
-          report.tier,
-          report.payload.client.platform,
-        )
-          ? withoutInstallId(report.payload)
-          : report.payload,
-        requiresInboxIdentity: (await followFor(ctx, report.appSlug, report.requestId))
-          ? true
-          : undefined,
-        hasDiagnosticReports: report.hasDiagnosticReports,
-        ...(report.crashLogStorageId
-          ? {
-              hasCrashLog: true,
-              crashLogBytes: report.crashLogBytes,
-              crashLogSha256: report.crashLogSha256,
-            }
-          : {}),
-        attachments: (await attachmentsOf(ctx, report._id)).map(
-          ({ index, contentType, bytes, sha256, status, reason }) => ({
+      reports.map(async (report) => {
+        const app = apps.get(report.appSlug) ?? null;
+        // Only older reports lack the admission decision. Honor accepted receipts
+        // even if the app stops accepting new follows before delivery.
+        const needsInbox =
+          report.requiresInboxIdentity ??
+          (app?.allowFollowing && (await followFor(ctx, report.appSlug, report.requestId)));
+        const attachments =
+          report.payload.attachments?.length ||
+          report.payload.testflight?.submissionType === "screenshot"
+            ? await attachmentsOf(ctx, report._id)
+            : [];
+        return {
+          reportId: report._id,
+          appId: report.appSlug,
+          tier: report.tier,
+          createdAt: report.createdAt,
+          payload: isAnonymousReport(app, report.tier, report.payload.client.platform)
+            ? withoutInstallId(report.payload)
+            : report.payload,
+          requiresInboxIdentity: needsInbox ? true : undefined,
+          hasDiagnosticReports: report.hasDiagnosticReports,
+          ...(report.crashLogStorageId
+            ? {
+                hasCrashLog: true,
+                crashLogBytes: report.crashLogBytes,
+                crashLogSha256: report.crashLogSha256,
+              }
+            : {}),
+          attachments: attachments.map(({ index, contentType, bytes, sha256, status, reason }) => ({
             index,
             contentType,
             bytes,
             sha256,
             status: status === "awaiting" ? ("missing" as const) : status,
             reason,
-          }),
-        ),
-      })),
+          })),
+        };
+      }),
     );
   },
 });
@@ -658,7 +664,7 @@ export const queueStatus = internalQuery({
               q.eq("status", "pending").gt("deliveryFailureStage", undefined),
             )
             .first(),
-      collectActiveTestFlightSubmissions(ctx, appSlug),
+      testFlightQueueSummary(ctx, appSlug),
     ]);
     const { pendingFetch, failedFetch, pendingCleanup, failedCleanup, oldestPendingAt } = tfSummary;
     const stateMax = deliveryStates.reduce(
@@ -853,7 +859,12 @@ export const acknowledge = internalMutation({
     if (!report) return { status: "not_found" as const };
     const follow = await followFor(ctx, report.appSlug, report.requestId);
     if (follow && follow.expiresAt > args.now) {
-      if (!args.inbox) return { status: "verification_required" as const };
+      if (!args.inbox) {
+        // Repair a pre-marker report on retry even if following has since been disabled.
+        if (report.status === "pending" && report.requiresInboxIdentity === undefined)
+          await ctx.db.patch(report._id, { requiresInboxIdentity: true });
+        return { status: "verification_required" as const };
+      }
       if (
         follow.inbox &&
         (follow.inbox.ticketId !== args.inbox.ticketId ||
@@ -879,19 +890,25 @@ export const acknowledge = internalMutation({
       deliveredAt: args.now,
       deliveryFailureStage: undefined,
       retryAt: undefined,
+      hasDiagnosticReports: undefined,
+      requiresInboxIdentity: undefined,
       crashLogStorageId: undefined,
       crashLogBytes: undefined,
       crashLogSha256: undefined,
     });
     await recordFeedbackDelivery(ctx, report.appSlug, args.now);
-    await deleteAttachments(ctx, report._id);
-    if (report.hasDiagnosticReports) await deleteDiagnosticReports(ctx, report._id);
-    if (report.crashLogStorageId) await deleteCrashLog(ctx, report);
+    let released = await deleteAttachments(ctx, report, attachments);
+    if (report.hasDiagnosticReports)
+      released += await deleteDiagnosticChunks(
+        ctx,
+        await diagnosticChunks(ctx, report._id).collect(),
+      );
+    await addStoredBytes(ctx, -released);
 
     if (report.payload.testflight && report.testflightSubmissionId && args.verification) {
       const submission = await ctx.db.get(report.testflightSubmissionId);
       if (submission && submission.status === "ready") {
-        await ctx.db.patch(submission._id, {
+        await patchSubmission(ctx, submission, {
           status: "cleanup_pending",
           ticketKey: args.ticketKey,
           ticketId: args.verification.ticketId.trim(),

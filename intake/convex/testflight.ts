@@ -15,16 +15,67 @@ import {
   payloadValidator,
   testflightSubmissionTypeValidator,
 } from "./lib/feedback";
+import { addStoredBytes } from "./lib/budget";
 import { retryDelayMs } from "./lib/testflight";
 
 const actionLeaseMs = 5 * 60 * 1_000;
 const sweepBatchSize = 50;
 
-async function addStoredBytes(ctx: MutationCtx, delta: number) {
-  if (delta === 0) return;
-  const usage = await ctx.db.query("feedbackAttachmentUsage").first();
-  if (usage) await ctx.db.patch(usage._id, { storedBytes: Math.max(0, usage.storedBytes + delta) });
-  else await ctx.db.insert("feedbackAttachmentUsage", { storedBytes: Math.max(0, delta) });
+const activeStatuses = [
+  "queued",
+  "fetching",
+  "fetch_failed",
+  "cleanup_pending",
+  "cleanup_running",
+  "cleanup_verifying",
+  "cleanup_failed",
+] as const;
+
+const statusLimit = 100;
+type Submission = Doc<"testflightSubmissions">;
+
+// Keep counts local to each app. Queue health needs counts as well as the oldest
+// timestamp, and the database cannot count an index range without loading its rows.
+async function updateCounts(
+  ctx: MutationCtx,
+  appSlug: string,
+  from?: Submission["status"],
+  to?: Submission["status"],
+) {
+  if (from === to) return;
+  const row = await ctx.db
+    .query("testflightQueueCounts")
+    .withIndex("by_app", (q) => q.eq("appSlug", appSlug))
+    .unique();
+  const counts = { ...row?.counts };
+  if (from) {
+    if (!counts[from]) throw new Error("Missing TestFlight queue count");
+    counts[from]--;
+  }
+  if (to) counts[to] = (counts[to] ?? 0) + 1;
+  if (!row) await ctx.db.insert("testflightQueueCounts", { appSlug, counts });
+  else if (Object.values(counts).every((n) => n === 0)) await ctx.db.delete(row._id);
+  else await ctx.db.patch(row._id, { counts });
+}
+
+export async function patchSubmission(
+  ctx: MutationCtx,
+  row: Submission,
+  patch: Partial<Submission> & Pick<Submission, "status">,
+) {
+  const active = activeStatuses.some((status) => status === patch.status);
+  const pendingSince = active
+    ? isFetchStatus(patch.status)
+      ? row.receivedAt
+      : (patch.verifiedAt ?? row.verifiedAt ?? row.receivedAt)
+    : undefined;
+  await updateCounts(
+    ctx,
+    row.appSlug,
+    row.pendingSince === undefined ? undefined : row.status,
+    active ? patch.status : undefined,
+  );
+  await ctx.db.patch(row._id, { ...patch, pendingSince });
 }
 
 export const receiveWebhook = internalMutation({
@@ -61,10 +112,12 @@ export const receiveWebhook = internalMutation({
       status: "queued",
       lastEventId: args.eventId,
       receivedAt: args.now,
+      pendingSince: args.now,
       attempts: 0,
       cleanupAttempts: 0,
       nextAttemptAt: args.now,
     });
+    await updateCounts(ctx, args.appSlug, undefined, "queued");
     await ctx.scheduler.runAfter(0, internal.testflightActions.fetchSubmission, { testflightId });
     return { status: "accepted" as const, testflightId };
   },
@@ -94,7 +147,7 @@ export const beginFetch = internalMutation({
     if (isTestFlightGloballyDisabled()) return { proceed: false as const };
     if (!resolveTestFlightConfig(resolveApp(row.appSlug))) return { proceed: false as const };
     const attempts = row.attempts + 1;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "fetching",
       attempts,
       leaseUntil: now + actionLeaseMs,
@@ -123,7 +176,7 @@ export const recordFetchFailure = internalMutation({
     if (!row || row.status !== "fetching") return null;
     const delay = retryDelayMs(row.attempts);
     const nextAttemptAt = now + delay;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "fetch_failed",
       lastError: errorCode,
       leaseUntil: undefined,
@@ -145,7 +198,7 @@ export const rejectSubmission = internalMutation({
   handler: async (ctx, { testflightId, reason }) => {
     const row = await ctx.db.get(testflightId);
     if (!row || (row.status !== "fetching" && row.status !== "queued")) return null;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "rejected",
       rejectionReason: reason,
       leaseUntil: undefined,
@@ -200,7 +253,7 @@ export const enqueueReport = internalMutation({
       )
       .unique();
     if (existing) {
-      await ctx.db.patch(row._id, {
+      await patchSubmission(ctx, row, {
         status: "ready",
         reportId: existing._id,
         verifiedAppStoreConnectAppId: args.verifiedAppStoreConnectAppId,
@@ -250,7 +303,7 @@ export const enqueueReport = internalMutation({
     }
     await addStoredBytes(ctx, addedBytes);
 
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "ready",
       reportId,
       verifiedAppStoreConnectAppId: args.verifiedAppStoreConnectAppId,
@@ -306,7 +359,7 @@ export const beginCleanup = internalMutation({
           : null;
     if (!previousStatus) return { proceed: false as const };
     const cleanupAttempts = row.cleanupAttempts + 1;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "cleanup_running",
       cleanupAttempts,
       leaseUntil: now + actionLeaseMs,
@@ -336,7 +389,7 @@ export const recordCleanupFailure = internalMutation({
     if (!row || row.status !== "cleanup_running") return null;
     const delay = retryDelayMs(row.cleanupAttempts);
     const nextAttemptAt = now + delay;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: nextStatus,
       lastError: errorCode,
       leaseUntil: undefined,
@@ -355,7 +408,7 @@ export const completeCleanup = internalMutation({
   handler: async (ctx, { testflightId, now }) => {
     const row = await ctx.db.get(testflightId);
     if (!row || row.status !== "cleanup_running") return null;
-    await ctx.db.patch(row._id, {
+    await patchSubmission(ctx, row, {
       status: "cleaned",
       cleanedAt: now,
       leaseUntil: undefined,
@@ -367,111 +420,122 @@ export const completeCleanup = internalMutation({
 });
 
 export const sweepPending = internalMutation({
-  args: {},
+  args: { cutoff: v.optional(v.number()), cursors: v.optional(v.record(v.string(), v.string())) },
   returns: v.object({ scheduledFetches: v.number(), scheduledCleanups: v.number() }),
-  handler: async (ctx) => {
-    const now = Date.now();
+  handler: async (ctx, { cutoff: now = Date.now(), cursors }) => {
     let scheduledFetches = 0;
     let scheduledCleanups = 0;
-
-    const fetchStatuses = ["queued", "fetch_failed", "fetching"] as const;
-    for (const status of fetchStatuses) {
-      const rows = await ctx.db
-        .query("testflightSubmissions")
-        .withIndex("by_status_and_next_attempt", (q) => q.eq("status", status))
-        .take(sweepBatchSize);
-      for (const row of rows) {
-        const due =
-          status === "fetching" ? (row.leaseUntil ?? 0) <= now : (row.nextAttemptAt ?? 0) <= now;
-        if (!due) continue;
-        await ctx.scheduler.runAfter(0, internal.testflightActions.fetchSubmission, {
-          testflightId: row._id,
-        });
-        scheduledFetches += 1;
-      }
+    // Keep the range fixed and advance only full pages. Actions may not have started yet.
+    let full = false;
+    const next: Record<string, string> = {};
+    for (const status of activeStatuses) {
+      if (cursors && cursors[status] === undefined) continue;
+      const submissions = ctx.db.query("testflightSubmissions");
+      const due =
+        status === "fetching" || status === "cleanup_running"
+          ? submissions.withIndex("by_status_and_lease_until", (q) =>
+              q.eq("status", status).lte("leaseUntil", now),
+            )
+          : submissions.withIndex("by_status_and_next_attempt", (q) =>
+              q.eq("status", status).lte("nextAttemptAt", now),
+            );
+      const { page, continueCursor, isDone } = await due.paginate({
+        cursor: cursors?.[status] ?? null,
+        numItems: sweepBatchSize,
+      });
+      const fetch = isFetchStatus(status);
+      const action = fetch
+        ? internal.testflightActions.fetchSubmission
+        : internal.testflightActions.cleanupSubmission;
+      for (const row of page) await ctx.scheduler.runAfter(0, action, { testflightId: row._id });
+      if (fetch) scheduledFetches += page.length;
+      else scheduledCleanups += page.length;
+      if (!isDone) next[status] = continueCursor;
+      if (page.length === sweepBatchSize) full = true;
     }
-
-    const cleanupStatuses = [
-      "cleanup_pending",
-      "cleanup_verifying",
-      "cleanup_failed",
-      "cleanup_running",
-    ] as const;
-    for (const status of cleanupStatuses) {
-      const rows = await ctx.db
-        .query("testflightSubmissions")
-        .withIndex("by_status_and_next_attempt", (q) => q.eq("status", status))
-        .take(sweepBatchSize);
-      for (const row of rows) {
-        const due =
-          status === "cleanup_running"
-            ? (row.leaseUntil ?? 0) <= now
-            : (row.nextAttemptAt ?? 0) <= now;
-        if (!due) continue;
-        await ctx.scheduler.runAfter(0, internal.testflightActions.cleanupSubmission, {
-          testflightId: row._id,
-        });
-        scheduledCleanups += 1;
-      }
-    }
-
+    if (full || Object.keys(next).length)
+      await ctx.scheduler.runAfter(0, internal.testflight.sweepPending, {
+        cutoff: now,
+        cursors: next,
+      });
     return { scheduledFetches, scheduledCleanups };
   },
 });
 
-export async function collectActiveTestFlightSubmissions(
-  ctx: { db: QueryCtx["db"] },
-  appSlug?: string,
-) {
-  const activeStatuses = [
-    "queued",
-    "fetching",
-    "fetch_failed",
-    "cleanup_pending",
-    "cleanup_running",
-    "cleanup_verifying",
-    "cleanup_failed",
-  ] as const;
+function isFetchStatus(status: Submission["status"]) {
+  return status === "queued" || status === "fetching" || status === "fetch_failed";
+}
+
+export async function testFlightQueueSummary(ctx: QueryCtx, appSlug?: string) {
+  const counters =
+    appSlug === undefined
+      ? await ctx.db.query("testflightQueueCounts").collect()
+      : await ctx.db
+          .query("testflightQueueCounts")
+          .withIndex("by_app", (q) => q.eq("appSlug", appSlug))
+          .collect();
   const groups = await Promise.all(
-    activeStatuses.map((statusName) =>
-      appSlug !== undefined
-        ? ctx.db
-            .query("testflightSubmissions")
-            .withIndex("by_app_and_status", (q) =>
-              q.eq("appSlug", appSlug).eq("status", statusName),
-            )
-            .take(100)
-        : ctx.db
-            .query("testflightSubmissions")
-            .withIndex("by_status_and_received_at", (q) => q.eq("status", statusName))
-            .take(100),
-    ),
+    activeStatuses.map(async (status) => {
+      const tracked = counters.reduce((sum, row) => sum + (row.counts[status] ?? 0), 0);
+      const range = (legacy: boolean) =>
+        appSlug === undefined
+          ? ctx.db.query("testflightSubmissions").withIndex("by_status_and_pending_since", (q) => {
+              const byStatus = q.eq("status", status);
+              return legacy
+                ? byStatus.eq("pendingSince", undefined)
+                : byStatus.gt("pendingSince", undefined);
+            })
+          : ctx.db
+              .query("testflightSubmissions")
+              .withIndex("by_app_status_and_pending_since", (q) => {
+                const byStatus = q.eq("appSlug", appSlug).eq("status", status);
+                return legacy
+                  ? byStatus.eq("pendingSince", undefined)
+                  : byStatus.gt("pendingSince", undefined);
+              });
+      // Rows from before the index rollout join the counts on their next transition.
+      const rows = await range(true).take(statusLimit);
+      const oldest = tracked ? await range(false).first() : null;
+      return { status, tracked, rows, oldest: oldest?.pendingSince };
+    }),
   );
-  const rows: Doc<"testflightSubmissions">[] = groups.flat();
+  return summarize(groups);
+}
+
+function summarize(
+  groups: { status: Submission["status"]; rows: Submission[]; tracked?: number; oldest?: number }[],
+) {
   let pendingFetch = 0;
   let failedFetch = 0;
   let pendingCleanup = 0;
   let failedCleanup = 0;
-  let oldestPendingAt: number | null = null;
-  for (const row of rows) {
-    const isFetch =
-      row.status === "queued" || row.status === "fetching" || row.status === "fetch_failed";
-    const ts = isFetch ? row.receivedAt : (row.verifiedAt ?? row.receivedAt);
-    oldestPendingAt = oldestPendingAt === null ? ts : Math.min(oldestPendingAt, ts);
-    if (isFetch) {
-      pendingFetch += 1;
-      if (row.status === "fetch_failed") failedFetch += 1;
+  const times: number[] = [];
+  for (const { status, rows, tracked = 0, oldest } of groups) {
+    const count = Math.min(statusLimit, tracked + rows.length);
+    if (oldest !== undefined) times.push(oldest);
+    if (isFetchStatus(status)) {
+      pendingFetch += count;
+      if (status === "fetch_failed") failedFetch += count;
+      for (const row of rows) times.push(row.receivedAt);
     } else {
-      pendingCleanup += 1;
-      if (
-        row.status === "cleanup_failed" ||
-        (row.status === "cleanup_verifying" && row.lastError !== undefined)
-      ) {
-        failedCleanup += 1;
-      }
+      pendingCleanup += count;
+      if (status === "cleanup_failed") failedCleanup += count;
+      // New verifying jobs always come from recordCleanupFailure with an error.
+      if (status === "cleanup_verifying")
+        failedCleanup += Math.min(
+          statusLimit,
+          tracked + rows.filter((row) => row.lastError !== undefined).length,
+        );
+      for (const row of rows) times.push(row.verifiedAt ?? row.receivedAt);
     }
   }
-  return { rows, pendingFetch, failedFetch, pendingCleanup, failedCleanup, oldestPendingAt };
+  return {
+    pendingFetch,
+    failedFetch,
+    pendingCleanup,
+    failedCleanup,
+    oldestPendingAt: times.length ? Math.min(...times) : null,
+  };
 }
 
 export const status = internalQuery({
@@ -498,8 +562,22 @@ export const status = internalQuery({
     ),
   }),
   handler: async (ctx, { appSlug }) => {
-    const { rows, pendingFetch, failedFetch, pendingCleanup, failedCleanup } =
-      await collectActiveTestFlightSubmissions(ctx, appSlug);
+    const groups = await Promise.all(
+      activeStatuses.map(async (status) => ({
+        status,
+        rows: await (appSlug !== undefined
+          ? ctx.db
+              .query("testflightSubmissions")
+              .withIndex("by_app_and_status", (q) => q.eq("appSlug", appSlug).eq("status", status))
+              .take(statusLimit)
+          : ctx.db
+              .query("testflightSubmissions")
+              .withIndex("by_status_and_received_at", (q) => q.eq("status", status))
+              .take(statusLimit)),
+      })),
+    );
+    const rows = groups.flatMap((group) => group.rows);
+    const { pendingFetch, failedFetch, pendingCleanup, failedCleanup } = summarize(groups);
     return {
       pendingFetch,
       failedFetch,
@@ -507,7 +585,7 @@ export const status = internalQuery({
       failedCleanup,
       items: rows
         .sort((a, b) => a.receivedAt - b.receivedAt)
-        .slice(0, 100)
+        .slice(0, statusLimit)
         .map((row) => ({
           appId: row.appSlug,
           submissionType: row.submissionType,

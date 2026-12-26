@@ -16,6 +16,7 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
+import { configuredApps } from "../convex/lib/apps";
 import schema from "../convex/schema";
 import { createAuthority, createDevice, type Authority } from "./appAttestDevice";
 
@@ -397,6 +398,113 @@ describe("multi-app feedback intake", () => {
     expect(
       await backend.query(api.feedback.pendingSignal, { token: operatorToken, appId: "xenon" }),
     ).toEqual([reportId]);
+  });
+
+  it("lists plain pending reports without per-report attachment or follow reads", async () => {
+    const backend = convexTest({ schema, modules, transactionLimits: true });
+    for (let i = 0; i < 3; i++) {
+      const response = await backend.fetch("/v1/apps/xenon/feedback", {
+        method: "POST",
+        body: JSON.stringify(makeReport({ client: { platform: "web" } })),
+      });
+      expect(response.status).toBe(202);
+    }
+    const pending = await backend.run((ctx) =>
+      ctx.runQuery(
+        internal.feedback.listPending,
+        { limit: 3 },
+        { transactionLimits: { databaseQueries: 1 } },
+      ),
+    );
+    expect(pending.map((report) => report.attachments)).toEqual([[], [], []]);
+  });
+
+  it("charges only admitted attachments in order against one shared byte budget", async () => {
+    const backend = convexTest({ schema, modules, transactionLimits: { documentsWritten: 11 } });
+    const xenon = await registerDevice(backend, "xenon", xenonAppleId);
+    const key = "feedback-bytes:xenon:global";
+    await backend.run(({ db }) =>
+      db.insert("rateLimits", { key, attempts: 199_999_900, windowStartedAt: now }),
+    );
+    const response = await xenon.submit(
+      makeReport({
+        attachments: [70, 40, 30].map((bytes) => ({
+          contentType: "image/png",
+          bytes,
+          sha256: "a".repeat(64),
+        })),
+      }),
+    );
+    expect(response.status).toBe(202);
+    const { attachments } = await response.json();
+    expect(attachments).toMatchObject([
+      { status: "accepted" },
+      { status: "refused", reason: "quota" },
+      { status: "accepted" },
+    ]);
+    const rows = await backend.run(({ db }) => db.query("rateLimits").collect());
+    expect(rows.find((row) => row.key === key)?.attempts).toBe(200_000_000);
+    expect(rows.find((row) => row.key === "feedback-bytes:all:global")?.attempts).toBe(100);
+  });
+
+  it("reuses parsed app definitions until the raw environment changes", () => {
+    const apps = configuredApps();
+    expect(apps.get("xenon")?.anonymousVerifiedReports).toBe(true);
+    expect(configuredApps()).toBe(apps);
+    vi.stubEnv("INTAKE_APPS_JSON", appsConfig(false));
+    expect(configuredApps().get("xenon")?.anonymousVerifiedReports).toBe(false);
+    vi.stubEnv("INTAKE_APPS_JSON", "invalid");
+    expect(configuredApps().size).toBe(0);
+  });
+
+  it("drains stale diagnostic chunks in bounded transactions across report expiry", async () => {
+    // Convex charges both the scan and each delete. Allow one split-report probe, not a second scan.
+    const backend = convexTest({
+      schema,
+      modules,
+      transactionLimits: { bytesRead: 9 * 1024 * 1024 },
+    });
+    const bytes = new ArrayBuffer(512 * 1024);
+    const day = 86_400_000;
+    await backend.run(async ({ db }) => {
+      for (let i = 0; i < 7; i++) {
+        const createdAt = now - (i < 3 ? 31 : 8) * day;
+        const reportId = await db.insert("feedbackReports", {
+          appSlug: "xenon",
+          requestId: String(i),
+          payloadHash: "hash",
+          tier: "verified",
+          payload: {
+            ...makeReport(),
+            kind: "bug",
+            client: { platform: "ios" },
+            server: { webVersion: "1" },
+          },
+          hasDiagnosticReports: true,
+          createdAt,
+          queuedAt: createdAt,
+          ...(i === 0
+            ? { status: "delivered" as const, deliveredAt: createdAt }
+            : { status: "pending" as const }),
+        });
+        for (let index = 0; index < 3; index++)
+          await db.insert("feedbackDiagnosticChunks", { reportId, index, bytes, createdAt });
+      }
+      await db.insert("feedbackAttachmentUsage", { storedBytes: 21 * bytes.byteLength });
+    });
+    const usage = () => backend.run(({ db }) => db.query("feedbackAttachmentUsage").unique());
+    await backend.mutation(internal.cleanup.prune, {});
+    expect((await usage())?.storedBytes).toBe(13 * bytes.byteLength);
+    expect(
+      (await storedReports(backend, "xenon")).find((r) => r.requestId === "2")
+        ?.hasDiagnosticReports,
+    ).toBe(true);
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await backend.run(({ db }) => db.query("feedbackDiagnosticChunks").first())).toBeNull();
+    expect((await usage())?.storedBytes).toBe(0);
+    const remaining = await storedReports(backend, "xenon");
+    expect(remaining.map((r) => r.requestId)).toEqual(["3", "4", "5", "6"]);
+    expect(remaining.some((r) => r.hasDiagnosticReports)).toBe(false);
   });
 
   it("prunes expired delivered reports and stale pending reports on schedule", async () => {
@@ -1602,6 +1710,8 @@ describe("private receipt", () => {
       ).status,
     ).toBe(409);
     expect((await submit({ ...report, follow: undefined })).status).toBe(409);
+    // Disabling new follows must not strand a receipt already accepted for delivery.
+    vi.stubEnv("INTAKE_APPS_JSON", appsConfig());
     const pending = await backend.query(internal.feedback.listPending, { limit: 1 });
     expect(pending[0]).toMatchObject({ requiresInboxIdentity: true });
     for (const value of [follow.verifier, follow.publicKey, secret])

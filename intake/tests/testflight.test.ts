@@ -853,6 +853,65 @@ describe("TestFlight webhook routing, verification, and cleanup", () => {
     ).toHaveLength(1);
   });
 
+  it("reports TestFlight queue counts and age without reading the entire backlog", async () => {
+    const backend = convexTest({ schema, modules, transactionLimits: { documentsRead: 10 } });
+    vi.stubEnv("TESTFLIGHT_INTAKE_DISABLED", "1");
+    for (let i = 0; i < 20; i++) {
+      await backend.mutation(internal.testflight.receiveWebhook, {
+        appSlug: i ? "xenon" : "leonida",
+        submissionType: "crash",
+        submissionId: String(i),
+        requestId: String(i),
+        eventId: String(i),
+        now: now + i,
+      });
+    }
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await backend.query(internal.feedback.queueStatus, { appSlug: "xenon" })).toMatchObject({
+      oldestPendingCreatedAt: now + 1,
+      testflight: { pendingFetch: 19, failedFetch: 0 },
+    });
+    expect(await backend.query(internal.feedback.queueStatus, {})).toMatchObject({
+      oldestPendingCreatedAt: now,
+      testflight: { pendingFetch: 20 },
+    });
+  });
+
+  it("sweeps expired leases beyond active jobs and continues a full due batch exactly once", async () => {
+    const backend = convexTest(schema, modules);
+    // Leave the jobs unchanged while the continuation runs. No Apple requests are needed.
+    vi.stubEnv("TESTFLIGHT_INTAKE_DISABLED", "1");
+    const due = await backend.run(async ({ db }) => {
+      const ids = [];
+      for (const status of ["fetching", "cleanup_running"] as const) {
+        for (let i = 0; i < 101; i++) {
+          const id = await db.insert("testflightSubmissions", {
+            appSlug: "xenon",
+            submissionType: "crash",
+            submissionId: status + i,
+            requestId: status + i,
+            lastEventId: "event",
+            receivedAt: now - 1000,
+            status,
+            attempts: 1,
+            cleanupAttempts: 0,
+            leaseUntil: i < 50 ? now + 1000 : now,
+          });
+          if (i >= 50) ids.push(id);
+        }
+      }
+      return ids;
+    });
+    expect(await backend.mutation(internal.testflight.sweepPending, {})).toEqual({
+      scheduledFetches: 50,
+      scheduledCleanups: 50,
+    });
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    const jobs = await backend.run(({ db }) => db.system.query("_scheduled_functions").collect());
+    const ids = jobs.flatMap((job) => job.args[0].testflightId ?? []);
+    expect(ids.sort()).toEqual(due.sort());
+  });
+
   it("handles concurrent webhooks, ambiguous delete reconciliation, lease-expired sweep recovery, and post-prune replay without duplicating tickets", async () => {
     const apple = createFakeAppleApi([
       {
