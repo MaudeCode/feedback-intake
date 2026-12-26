@@ -145,6 +145,7 @@ function createFakeAppleApi(submissions: FakeAppleSubmission[]) {
   const screenshotFailures = new Map<string, number>();
 
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    init?.signal?.throwIfAborted();
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const method = (init?.method ?? "GET").toUpperCase();
     calls.push({ method, url });
@@ -617,6 +618,71 @@ describe("TestFlight webhooks", () => {
 });
 
 describe("TestFlight retrieval", () => {
+  it.each([{}, { data: { relationships: { build: { data: {} } } } }])(
+    "retries incomplete Apple build metadata %#",
+    async (payload) => {
+      const { submit, apple, step, state, drain, pending } = setup(shot);
+      apple.fetchMock.mockResolvedValueOnce(Response.json(payload));
+      await submit(shot);
+      await step();
+      expect(await state()).toMatchObject({
+        status: "fetch_failed",
+        lastError: "apple_missing_build_relationship",
+        nextAttemptAt: now + 60_000,
+      });
+      await drain();
+      expect(await pending()).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    [30_000, "apple_network_error"],
+    [60_000, "screenshot_network_error"],
+  ] as const)("retries after the %i ms request deadline", async (deadline, lastError) => {
+    const { submit, step, state, drain, pending } = setup(shot);
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) =>
+        ms === deadline
+          ? AbortSignal.abort(new DOMException("Request timed out", "TimeoutError"))
+          : new AbortController().signal,
+      );
+    try {
+      await submit(shot);
+      await step();
+      expect(await state()).toMatchObject({ status: "fetch_failed", lastError });
+    } finally {
+      timeout.mockRestore();
+    }
+    await drain();
+    expect(await pending()).toHaveLength(1);
+  });
+
+  it.each(["apple_network_error", "screenshot_network_error"])(
+    "records %s when the response stream aborts",
+    async (lastError) => {
+      const { submit, apple, step, state, drain, pending } = setup(shot);
+      const fetch = apple.fetchMock.getMockImplementation()!;
+      apple.fetchMock.mockImplementation(async (input, init) => {
+        if ((input === screenshotSignedUrl) !== (lastError === "screenshot_network_error"))
+          return fetch(input, init);
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new DOMException("Aborted", "AbortError"));
+            },
+          }),
+        );
+      });
+      await submit(shot);
+      await step();
+      expect(await state()).toMatchObject({ status: "fetch_failed", lastError });
+      apple.fetchMock.mockImplementation(fetch);
+      await drain();
+      expect(await pending()).toHaveLength(1);
+    },
+  );
+
   it("marks a missing crash log absent only after Apple confirms it", async () => {
     const { submit, drain, pending } = setup(crash);
     await submit(crash);
@@ -856,6 +922,48 @@ describe("TestFlight cleanup", () => {
 });
 
 describe("TestFlight recovery", () => {
+  it.each([crash, leonida])(
+    "prevents a stale fetch from publishing or rejecting $id after reclaim",
+    async (item) => {
+      const { backend, apple, submit, step, state, pending } = setup(item);
+      await submit(item);
+      const testflightId = (await state())!._id;
+      const fetch = apple.fetchMock.getMockImplementation()!;
+      apple.fetchMock.mockImplementationOnce(async (input, init) => {
+        vi.setSystemTime((await state())!.leaseUntil!);
+        await backend.mutation(internal.testflight.beginFetch, { testflightId, now: Date.now() });
+        return fetch(input, init);
+      });
+      await step();
+      expect(await state()).toMatchObject({
+        status: "fetching",
+        attempts: 2,
+        leaseUntil: Date.now() + 300_000,
+      });
+      expect(await pending()).toEqual([]);
+    },
+  );
+
+  it.each([404, 503])("ignores stale cleanup confirmation HTTP %i after reclaim", async (code) => {
+    const { backend, apple, submit, verify, step, state } = setup(shot);
+    await submit(shot);
+    await step();
+    await verify(shot);
+    const testflightId = (await state())!._id;
+    const fetch = apple.fetchMock.getMockImplementation()!;
+    apple.fetchMock.mockImplementationOnce(fetch).mockImplementationOnce(async () => {
+      vi.setSystemTime((await state())!.leaseUntil!);
+      await backend.mutation(internal.testflight.beginCleanup, { testflightId, now: Date.now() });
+      return new Response(null, { status: code });
+    });
+    await step();
+    expect(await state()).toMatchObject({
+      status: "cleanup_running",
+      cleanupAttempts: 2,
+      leaseUntil: Date.now() + 300_000,
+    });
+  });
+
   it("sweeps a stuck fetch after its lease expires and delivers one report", async () => {
     const { backend, submit, step, drain, state, pending } = setup(shot);
     await submit(shot);

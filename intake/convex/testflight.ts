@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { type ObjectType, v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
@@ -131,10 +131,23 @@ export const receiveWebhook = internalMutation({
   },
 });
 
-const fetchAttempt = { testflightId: v.id("testflightSubmissions"), attempt: v.number() };
+const fetchAttempt = { testflightId: v.id("testflightSubmissions"), expectedAttempts: v.number() };
+const cleanupAttempt = {
+  testflightId: v.id("testflightSubmissions"),
+  expectedCleanupAttempts: v.number(),
+};
 
-function ownsFetch(row: Submission | null, attempt: number): row is Submission {
-  return row?.status === "fetching" && row.attempts === attempt;
+async function ownedSubmission(
+  ctx: MutationCtx,
+  claim: ObjectType<typeof fetchAttempt> | ObjectType<typeof cleanupAttempt>,
+) {
+  const row = await ctx.db.get(claim.testflightId);
+  if ("expectedAttempts" in claim) {
+    return row?.status === "fetching" && row.attempts === claim.expectedAttempts ? row : null;
+  }
+  return row?.status === "cleanup_running" && row.cleanupAttempts === claim.expectedCleanupAttempts
+    ? row
+    : null;
 }
 
 async function discardAssets(ctx: MutationCtx, row: Submission) {
@@ -205,9 +218,10 @@ export const reserveAsset = internalMutation({
     v.literal("attachments_disabled"),
     v.literal("attachment_quota"),
   ),
-  handler: async (ctx, { testflightId, attempt, bytes }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!ownsFetch(row, attempt)) return "stale" as const;
+  handler: async (ctx, args) => {
+    const { testflightId, bytes } = args;
+    const row = await ownedSubmission(ctx, args);
+    if (!row) return "stale" as const;
     if (attachmentsDisabled()) return "attachments_disabled" as const;
     const reservedAt = Date.now();
     const media = await openMediaBudget(ctx, reservedAt, row.appSlug);
@@ -225,9 +239,10 @@ export const reserveAsset = internalMutation({
 export const stageAsset = internalMutation({
   args: { ...fetchAttempt, storageId: v.id("_storage") },
   returns: v.boolean(),
-  handler: async (ctx, { testflightId, attempt, storageId }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!ownsFetch(row, attempt)) {
+  handler: async (ctx, args) => {
+    const { testflightId, storageId } = args;
+    const row = await ownedSubmission(ctx, args);
+    if (!row) {
       await ctx.storage.delete(storageId);
       return false;
     }
@@ -267,9 +282,10 @@ export const recordFetchFailure = internalMutation({
     now: v.number(),
   },
   returns: v.null(),
-  handler: async (ctx, { testflightId, attempt, errorCode, now }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!ownsFetch(row, attempt)) return null;
+  handler: async (ctx, args) => {
+    const { errorCode, now } = args;
+    const row = await ownedSubmission(ctx, args);
+    if (!row) return null;
     await scheduleFetchRetry(ctx, row, errorCode, now);
     return null;
   },
@@ -281,9 +297,10 @@ export const rejectSubmission = internalMutation({
     reason: v.string(),
   },
   returns: v.null(),
-  handler: async (ctx, { testflightId, attempt, reason }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!ownsFetch(row, attempt)) return null;
+  handler: async (ctx, args) => {
+    const { reason } = args;
+    const row = await ownedSubmission(ctx, args);
+    if (!row) return null;
     await patchSubmission(ctx, row, {
       status: "rejected",
       rejectionReason: reason,
@@ -321,8 +338,9 @@ export const enqueueReport = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const row = await ctx.db.get(args.testflightId);
-    if (!ownsFetch(row, args.attempt)) return null;
+    const row = await ownedSubmission(ctx, args);
+    // Reclaim already discarded the previous attempt's staged assets.
+    if (!row) return null;
     const assets = [...args.attachments, ...(args.crashLog ? [args.crashLog] : [])];
     const reserved = row.assetReservations ?? [];
     if (
@@ -467,15 +485,16 @@ export const beginCleanup = internalMutation({
 
 export const recordCleanupFailure = internalMutation({
   args: {
-    testflightId: v.id("testflightSubmissions"),
+    ...cleanupAttempt,
     nextStatus: v.union(v.literal("cleanup_failed"), v.literal("cleanup_verifying")),
     errorCode: v.string(),
     now: v.number(),
   },
   returns: v.null(),
-  handler: async (ctx, { testflightId, nextStatus, errorCode, now }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!row || row.status !== "cleanup_running") return null;
+  handler: async (ctx, args) => {
+    const row = await ownedSubmission(ctx, args);
+    if (!row) return null;
+    const { nextStatus, errorCode, now } = args;
     const delay = retryDelayMs(row.cleanupAttempts);
     const nextAttemptAt = now + delay;
     await patchSubmission(ctx, row, {
@@ -492,11 +511,12 @@ export const recordCleanupFailure = internalMutation({
 });
 
 export const completeCleanup = internalMutation({
-  args: { testflightId: v.id("testflightSubmissions"), now: v.number() },
+  args: { ...cleanupAttempt, now: v.number() },
   returns: v.null(),
-  handler: async (ctx, { testflightId, now }) => {
-    const row = await ctx.db.get(testflightId);
-    if (!row || row.status !== "cleanup_running") return null;
+  handler: async (ctx, args) => {
+    const row = await ownedSubmission(ctx, args);
+    if (!row) return null;
+    const { now } = args;
     await patchSubmission(ctx, row, {
       status: "cleaned",
       cleanedAt: now,

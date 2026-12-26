@@ -167,19 +167,30 @@ function cleanString(value: unknown, maxLength: number): string | undefined {
 async function appleFetch(
   credentials: AppleApiCredentials,
   path: string,
-  method: "GET" | "DELETE",
+  operation: "json" | "delete" | "confirm",
   now: number,
-): Promise<Response | null> {
+) {
   const jwt = await createAppleJwt(credentials, now);
   try {
-    return await fetch(`${credentials.apiBaseUrl}${path}`, {
-      method,
+    const response = await fetch(`${credentials.apiBaseUrl}${path}`, {
+      method: operation === "delete" ? "DELETE" : "GET",
+      signal: AbortSignal.timeout(30_000),
       headers: {
         authorization: `Bearer ${jwt}`,
         accept: "application/json",
       },
       redirect: "error",
     });
+    // The deadline can also expire after headers arrive, while reading the body.
+    if (operation === "json" && response.ok) {
+      return {
+        status: response.status,
+        ok: true,
+        body: await readBoundedJson(response, maxApiResponseBytes),
+      };
+    }
+    await response.body?.cancel();
+    return { status: response.status, ok: response.ok, body: null };
   } catch {
     return null;
   }
@@ -191,14 +202,13 @@ async function appleFetchJson(
   now: number,
   errorPrefix: "apple" | "apple_build" | "apple_crashlog",
 ) {
-  const response = await appleFetch(credentials, path, "GET", now);
+  const response = await appleFetch(credentials, path, "json", now);
   if (!response) return { status: "error", code: `${errorPrefix}_network_error` } as const;
-  if (!response.ok) {
-    await response.body?.cancel();
+  if (!response.body) {
     if (response.status === 404) return { status: "not_found" } as const;
     return { status: "error", code: `${errorPrefix}_http_${response.status}` } as const;
   }
-  const body = await readBoundedJson(response, maxApiResponseBytes);
+  const { body } = response;
   if (!body.ok) {
     const code =
       body.reason === "too_large" && errorPrefix === "apple"
@@ -231,17 +241,7 @@ export async function fetchTestFlightSubmission(
   const buildRelData = buildRel && asObject(buildRel.data);
   const buildId = typeof buildRelData?.id === "string" ? buildRelData.id.trim() : "";
   if (!subData || !buildId) {
-    return {
-      status: "ok",
-      submission: {
-        ownership: {
-          appStoreConnectAppId: null,
-          appBundleId: null,
-          submissionBuildBundleId: cleanString(subAttrs.buildBundleId, 255) ?? null,
-        },
-        screenshotUrls: [],
-      },
-    };
+    return { status: "error", code: "apple_missing_build_relationship" };
   }
 
   // Independently resolve the build -> app and preReleaseVersion from App Store Connect.
@@ -349,18 +349,21 @@ export async function downloadTestFlightScreenshot(url: string): Promise<Downloa
   if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
     return { status: "error", code: "invalid_screenshot_url" };
   }
-  let response: Response;
+  let data;
   try {
-    response = await fetch(parsedUrl.href, { method: "GET", redirect: "error" });
+    const response = await fetch(parsedUrl.href, {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { status: "error", code: `screenshot_http_${response.status}` };
+    }
+    data = await readBoundedBody(response, maxScreenshotBytes);
   } catch {
     return { status: "error", code: "screenshot_network_error" };
   }
-  if (!response.ok) {
-    const code = `screenshot_http_${response.status}`;
-    await response.body?.cancel();
-    return { status: "error", code };
-  }
-  const data = await readBoundedBody(response, maxScreenshotBytes);
   if (!data || data.byteLength === 0) {
     return { status: "error", code: "screenshot_invalid_size" };
   }
@@ -386,11 +389,10 @@ export async function deleteTestFlightSubmission(
   const response = await appleFetch(
     credentials,
     submissionPath(submissionType, submissionId),
-    "DELETE",
+    "delete",
     now,
   );
   if (!response) return { status: "error", code: "apple_delete_network_error" };
-  await response.body?.cancel();
   if (response.status === 204 || response.status === 200) return { status: "deleted" };
   if (response.status === 404) return { status: "not_found" };
   return { status: "error", code: `apple_delete_http_${response.status}` };
@@ -405,11 +407,10 @@ export async function confirmTestFlightSubmissionAbsent(
   const response = await appleFetch(
     credentials,
     submissionPath(submissionType, submissionId),
-    "GET",
+    "confirm",
     now,
   );
   if (!response) return { status: "error", code: "apple_confirm_network_error" };
-  await response.body?.cancel();
   if (response.status === 404 || response.status === 410) return { status: "absent" };
   if (response.ok) return { status: "present" };
   return { status: "error", code: `apple_confirm_http_${response.status}` };
