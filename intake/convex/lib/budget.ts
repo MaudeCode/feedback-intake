@@ -61,10 +61,3 @@ export async function openBudget(ctx: MutationCtx, now: number, budgets: readonl
     },
   };
 }
-
-export async function addStoredBytes(ctx: MutationCtx, delta: number) {
-  if (delta === 0) return;
-  const usage = await ctx.db.query("feedbackAttachmentUsage").first();
-  if (usage) await ctx.db.patch(usage._id, { storedBytes: Math.max(0, usage.storedBytes + delta) });
-  else await ctx.db.insert("feedbackAttachmentUsage", { storedBytes: Math.max(0, delta) });
-}

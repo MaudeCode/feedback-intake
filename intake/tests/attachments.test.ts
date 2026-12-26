@@ -1,3 +1,4 @@
+import { makeFunctionReference } from "convex/server";
 import { describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
@@ -223,6 +224,25 @@ describe("attachments", () => {
     await vi.advanceTimersByTimeAsync(1);
     await backend.finishInProgressScheduledFunctions();
     expect(await pending()).toMatchObject([{ reportId, attachments: [{ status: "missing" }] }]);
+  });
+
+  it("closes uploads queued before the move and schedules new deadlines under attachments", async () => {
+    const { backend, reportId } = await openUpload();
+    expect(await storedReports(backend, "xenon")).toMatchObject([{ status: "uploading" }]);
+
+    await backend.mutation(makeFunctionReference<"mutation">("feedback:closeUploads"), {
+      reportId,
+    });
+    expect(await storedReports(backend, "xenon")).toMatchObject([
+      { _id: reportId, status: "pending" },
+    ]);
+    const slot = await backend.run(({ db }) => db.query("feedbackAttachments").unique());
+    expect(slot).toMatchObject({ reportId, status: "missing" });
+    expect(slot?.tokenHash).toBeUndefined();
+
+    await backend.finishAllScheduledFunctions(vi.runAllTimers);
+    const job = await backend.run(({ db }) => db.system.query("_scheduled_functions").unique());
+    expect(job).toMatchObject({ name: "attachments:closeUploads", args: [{ reportId }] });
   });
 
   it("disables uploads and diagnostics but keeps the report text", async () => {

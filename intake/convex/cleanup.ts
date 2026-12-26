@@ -3,16 +3,17 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
+import { followFor } from "./feedback";
+import { configuredApps } from "./lib/apps";
+import { longestBudgetWindowMs } from "./lib/budget";
+import { bucketKey } from "./lib/feed";
 import {
+  addStoredBytes,
   deleteAttachments,
   deleteBlob,
-  deleteDiagnosticChunks,
+  deleteDiagnosticReports,
   diagnosticChunks,
-  followFor,
-} from "./feedback";
-import { configuredApps } from "./lib/apps";
-import { addStoredBytes, longestBudgetWindowMs } from "./lib/budget";
-import { bucketKey } from "./lib/feed";
+} from "./lib/storage";
 import { patchSubmission } from "./testflight";
 import { retryDelayMs } from "./lib/testflight";
 
@@ -144,7 +145,7 @@ export const prune = internalMutation({
       released += await deleteBlob(ctx, attachment);
       await ctx.db.patch(attachment._id, { status: "missing", storageId: undefined });
     }
-    released += await deleteDiagnosticChunks(ctx, staleDiagChunks);
+    released += await deleteDiagnosticReports(ctx, staleDiagChunks);
     for (const reportId of new Set(staleDiagChunks.map((chunk) => chunk.reportId))) {
       if (await diagnosticChunks(ctx, reportId).first()) continue;
       const report = await ctx.db.get(reportId);
