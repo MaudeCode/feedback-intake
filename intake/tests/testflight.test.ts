@@ -1026,9 +1026,16 @@ describe("TestFlight recovery", () => {
     ]);
     await drain();
     const reports = await pending();
-    expect(
-      reports.find((r) => r.payload.testflight?.submissionId === shot.id)?.attachments,
-    ).toEqual([expect.objectContaining({ status: "stored" })]);
+    const refreshed = reports.find((r) => r.payload.testflight?.submissionId === shot.id)!;
+    expect(refreshed).toMatchObject({
+      testflightReceivedAt: now,
+      attachments: [{ status: "stored" }],
+    });
+    expect(refreshed.createdAt).toBeGreaterThanOrEqual(now + 8 * day);
+    expect(await backend.run(({ db }) => db.query("feedbackAttachments").unique())).toMatchObject({
+      reportId: refreshed.reportId,
+      createdAt: refreshed.createdAt,
+    });
     expect(reports.some((r) => r.payload.testflight?.submissionId === crash.id)).toBe(true);
   });
 

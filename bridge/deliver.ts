@@ -184,7 +184,7 @@ type UploadFile = {
 async function verifyKanvilTestFlightDelivery(
   project: string,
   source: SourceConfig,
-  ticket: { id: string; key: string; description: string },
+  ticket: { id: string; key: string; description: string; legacyDescription: () => string },
   tf: TestFlightMetadata,
   expectedFiles: UploadFile[],
 ) {
@@ -195,7 +195,9 @@ async function verifyKanvilTestFlightDelivery(
     receipt.id !== ticket.id ||
     receipt.key !== ticket.key ||
     receipt.projectId !== source.kanvilProjectId ||
-    receipt.descriptionSha256 !== sha256Hex(ticket.description)
+    // Keep pre-rollout tickets verifiable until their pending queue rows expire.
+    (receipt.descriptionSha256 !== sha256Hex(ticket.description) &&
+      receipt.descriptionSha256 !== sha256Hex(ticket.legacyDescription()))
   ) {
     throw new Error("Kanvil intake receipt mismatch");
   }
@@ -375,7 +377,12 @@ export async function deliverSource(
         verification = await verifyKanvilTestFlightDelivery(
           project,
           source,
-          { id: ticket.id, key: ticket.key, description: ticketDescription },
+          {
+            id: ticket.id,
+            key: ticket.key,
+            description: ticketDescription,
+            legacyDescription: () => description(report, outcomes, source.appId, "legacy"),
+          },
           tf,
           kept,
         );

@@ -90,9 +90,9 @@ async function delivery(report: { reportId: string }, images: Buffer[] = [], cra
     readBack: (stored: StoredFile[]) => stored,
     failUpload: "",
   };
-  const base = "/v1/feedback/" + report.reportId;
   const project = "/api/v1/projects/xenon-inbox/tickets";
   const url = await server(async (request, response) => {
+    const base = "/v1/feedback/" + report.reportId;
     const path = new URL(request.url!, "http://fixture").pathname;
     const send = (body: unknown, status = 200) => {
       response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -221,9 +221,14 @@ it("acknowledges a crash with the verified log digest and length", async () => {
 });
 
 it("records confirmed absence of a crash log in the ticket and acknowledgement", async () => {
-  const f = await delivery(crashWithoutLog());
+  const report = crashWithoutLog();
+  const f = await delivery(report);
   expect(await f.deliver()).toBe(0);
   const [ticket] = f.tickets.values();
+  expect(ticket.description).toContain(`| Report ID | ${report.payload.requestId} |`);
+  expect(ticket.description).toContain(
+    `| Received at | ${new Date(report.createdAt).toISOString()} |`,
+  );
   expect(ticket.description).toContain("Confirmed absent by Apple");
   expect(f.acked).toMatchObject([
     {
@@ -236,6 +241,40 @@ it("records confirmed absence of a crash log in the ticket and acknowledgement",
       },
     },
   ]);
+});
+
+it("acknowledges a refetched TestFlight report against the original ticket", async () => {
+  const report = { ...crashWithoutLog(), testflightReceivedAt: 1_800_000_000_000 };
+  const f = await delivery(report);
+  f.fault.receiptStatus = 503;
+  expect(await f.deliver()).toBe(1);
+  expect(f.acked).toEqual([]);
+  expect(f.tickets.size).toBe(1);
+
+  report.reportId = randomUUID();
+  report.createdAt += 31 * 86_400_000;
+  f.fault.receiptStatus = 200;
+  expect(await f.deliver()).toBe(0);
+  expect(f.acked).toMatchObject([{ ticketKey: "XENIN-1", verification: { ticketId: "tid-1" } }]);
+  expect(f.tickets.size).toBe(1);
+  const ticket = f.tickets.get(report.payload.requestId)!;
+  expect(ticket.description).toContain(`| Report ID | ${report.payload.requestId} |`);
+  expect(ticket.description).toContain("| Received at | 2027-01-15T08:00:00.000Z |");
+});
+
+it("acknowledges an in-flight TestFlight ticket with a pre-rollout receipt", async () => {
+  const report = {
+    ...crashWithoutLog(),
+    reportId: "original-queue-row",
+    testflightReceivedAt: 1_800_000_000_000,
+  };
+  const f = await delivery(report);
+  // Digest of the pre-rollout crash description with the queue ID and enqueue time.
+  f.fault.receiptChanges = {
+    descriptionSha256: "ce248226391a7b0ef0df434871d589122151568885c7111bc1ba14991f07b7ae",
+  };
+  expect(await f.deliver()).toBe(0);
+  expect(f.acked).toMatchObject([{ ticketKey: "XENIN-1" }]);
 });
 
 it.each([
