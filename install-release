@@ -27,14 +27,23 @@ docker run --rm --network none --env-file .env --volume "$next/Caddyfile:/etc/ca
   caddy validate --config /etc/caddy/Caddyfile
 cd - > /dev/null
 
+# Caddy holds requests while the relay alone is replaced. Its own settings need a restart, and the relay never runs
+# while its firewall is rebuilt, so a change to either stops everything first. The volumes stay.
+start=start
+if ! { cmp -s Caddyfile "$host/Caddyfile" && cmp -s egress.sh "$host/egress.sh" &&
+  cmp -s feedback-relay-egress.service "$units/feedback-relay-egress.service"; }; then
+  (cd "$next" && docker compose down)
+  start=restart
+fi
 cp "$next/Caddyfile" "$next/compose.yaml" "$next/egress.sh" "$next/README.md" "$next/.env" "$host"
 cp feedback-relay-egress.service "$units"
 cd "$host"
-# The firewall matches the network's bridge, so it goes back up between the two. The volumes stay.
-docker compose down
 systemctl daemon-reload
 systemctl enable feedback-relay-egress
-systemctl restart feedback-relay-egress
+systemctl "$start" feedback-relay-egress
+mkdir -p release
 docker compose up --detach --wait --wait-timeout 120
+# Caddy serves this file, so it names only a release that became healthy.
+echo "feedback_relay_image_info{image=\"$version@${digest#*@}\"} 1" > release/release
 docker image prune --all --force
 echo "The relay runs $version"

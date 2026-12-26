@@ -21,11 +21,13 @@ Caddy matches the raw request URI, so queries and case or encoding variants get 
 
 ## Releases
 
-A release's tag makes the deployer run [`install-release`](../../install-release) from that tag. It pulls the version's image, checks the new files, then stops the relay, installs them with the image's digest as `RELAY_IMAGE` in `.env`, restores the firewall and starts the relay. The relay is down for a few seconds. When the pull or a check fails, the running relay is untouched.
+A release's tag makes the deployer run [`install-release`](../../install-release) from that tag. It pulls the version's image, checks the new files, then installs them with the image's digest as `RELAY_IMAGE` in `.env` and replaces the relay. When the pull or a check fails, the running relay is untouched.
+
+Caddy keeps running and holds requests for up to 15 seconds until the new relay answers, so nothing fails. A release that changes the Caddyfile, the firewall or its unit stops Caddy too, and the host refuses connections for a few seconds.
 
 `feedback-relay-egress.service` limits new IPv4 connections to TCP 443 on Apple's 17.0.0.0/8 and blocks new connections to the host. Compose disables IPv6. Where `ip6tables` is available, the filter also drops IPv6 from the dedicated `br-fbk-relay` bridge. The bridge name in Compose and the firewall must match.
 
-`GET /release` reports the installed image to Prometheus, so an alert can compare it with the other services.
+`GET /release` reports the last image that became healthy to Prometheus, so an alert can compare it with the other services.
 
 To go back, first check that the older relay can read the current database. Then run `git checkout <tag> && ./install-release` in a clone on the host. The deployer leaves it there until a newer version is released.
 

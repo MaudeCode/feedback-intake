@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -70,6 +71,11 @@ const install = (fail = "nothing fails") =>
     },
   });
 
+const services = () =>
+  readFileSync(log, "utf8")
+    .split("\n")
+    .filter((command) => /compose (down|up)|systemctl (re)?start/.test(command));
+
 test("installs the tag's image by digest, keeps the host's settings and restores the firewall before starting", () => {
   const { status, stderr } = install();
   expect(status, stderr).toBe(0);
@@ -81,13 +87,40 @@ test("installs the tag's image by digest, keeps the host's settings and restores
     expect(readFileSync(join(host, file), "utf8")).toBe(
       readFileSync(join(repo, "relay/deploy", file), "utf8"),
     );
-  const commands = readFileSync(log, "utf8").split("\n");
-  expect(commands.filter((c) => /compose (down|up)|restart/.test(c))).toEqual([
+  expect(readFileSync(join(host, "release/release"), "utf8")).toBe(
+    'feedback_relay_image_info{image="ghcr.io/maudecode/feedback-relay:1.2.3@sha256:abc"} 1\n',
+  );
+  expect(services()).toEqual([
     "docker compose down",
     "systemctl restart feedback-relay-egress",
     "docker compose up --detach --wait --wait-timeout 120",
   ]);
 });
+
+test("keeps Caddy and the firewall running when only the relay changed", () => {
+  install();
+  rmSync(log);
+  const { status, stderr } = install();
+  expect(status, stderr).toBe(0);
+  expect(services()).toEqual([
+    "systemctl start feedback-relay-egress",
+    "docker compose up --detach --wait --wait-timeout 120",
+  ]);
+});
+
+test.each(["host/Caddyfile", "host/egress.sh", "units/feedback-relay-egress.service"])(
+  "stops everything first when %s changed",
+  (file) => {
+    install();
+    writeFileSync(join(root, file), "older\n");
+    rmSync(log);
+    install();
+    expect(services().slice(0, 2)).toEqual([
+      "docker compose down",
+      "systemctl restart feedback-relay-egress",
+    ]);
+  },
+);
 
 test.each(["pull", "config --quiet", "caddy validate"])(
   "leaves the running relay alone when %s fails",
@@ -99,6 +132,7 @@ test.each(["pull", "config --quiet", "caddy validate"])(
   },
 );
 
-test("reports a relay that never becomes healthy", () => {
+test("reports a relay that never becomes healthy, and not as the installed release", () => {
   expect(install("compose up").status).not.toBe(0);
+  expect(existsSync(join(host, "release/release"))).toBe(false);
 });
