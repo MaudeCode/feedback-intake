@@ -26,7 +26,9 @@ case "$*" in *"$FAIL"*) grep -qs '^RELAY_IMAGE=old$' .env || exit 1 ;; esac
 case "$*" in
   "image inspect"*) echo "ghcr.io/maudecode/feedback-relay@sha256:abc" ;;
   *--images) echo "docker.io/library/caddy:2" ;;
-  *--services) printf '%s\\n' caddy relay-a relay-b ;;
+  *--services)
+    if grep -q '^GATEWAY_IMAGE=' .env; then printf '%s\\n' gateway-a gateway-b; fi
+    printf '%s\\n' caddy relay-a relay-b ;;
   *" address") echo "2: tailscale0 inet 100.64.0.1/32" ;;
   *"ps --format"*"$UNHEALTHY") echo unhealthy ;;
 esac
@@ -207,4 +209,27 @@ test("finishes an interrupted release and only then reports it", () => {
   expect(readFileSync(join(host, "release/release"), "utf8")).toBe(oldRelease);
   expect(heal().status).toBe(0);
   expect(readFileSync(join(host, "release/release"), "utf8")).toContain('image="new"');
+});
+
+test("rolls both gateway copies independently and repairs a hung copy", () => {
+  installed();
+  mkdirSync(join(host, "gateway-config"));
+  for (const name of ["github", "apple-42", "peer-a", "peer-b"])
+    writeFileSync(join(host, "gateway-config", name), name.repeat(10));
+  writeFileSync(join(host, ".env"), settings + "GATEWAY_HOST=hooks.example.com\n");
+  const result = install();
+  expect(result.status, result.stderr).toBe(0);
+  const rollout = [`${up} gateway-a`, "sleep 3", `${up} gateway-b`, "sleep 3", ...oneByOne, reload];
+  expect(services()).toEqual(rollout);
+  expect(env()).toContain("GATEWAY_IMAGE=ghcr.io/maudecode/feedback-gateway:1.2.3@sha256:abc");
+  rmSync(log);
+  expect(heal(undefined, "gateway-b").status).toBe(0);
+  expect(services()).toEqual(
+    rollout.map((c) => (c.endsWith("gateway-b") ? `${up} --force-recreate gateway-b` : c)),
+  );
+  rmSync(log);
+  writeFileSync(join(host, ".env"), env().replace(/^RELAY_IMAGE=.*$/m, "RELAY_IMAGE=old"));
+  expect(install("gateway-a").status).not.toBe(0);
+  expect(services()).toEqual([`${up} gateway-a`, ...rollout]);
+  expect(env()).toContain("RELAY_IMAGE=old");
 });

@@ -17,18 +17,26 @@ exec 9> "$host/.lock"
 flock 9
 
 # The registry or the network can fail for a moment, and the deployer tries each release once.
-for _ in 1 2 3 4 5; do
-  docker pull --quiet "$version" && break
-  sleep 30
-done
-digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$version")
+pin_image() {
+  for _ in 1 2 3 4 5; do
+    docker pull --quiet "$2" && break
+    sleep 30
+  done
+  digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$2")
+  echo "$1=$2@${digest#*@}" >> "$next/.env"
+}
 
 next=$(mktemp -d)
 old=$(mktemp -d)
 trap 'rm -rf "$next" "$old"' EXIT
 cp Caddyfile compose.yaml egress.sh heal.sh README.md ./*.service ./*.timer "$next"
-grep -v '^RELAY_IMAGE=' "$host/.env" > "$next/.env"
-echo "RELAY_IMAGE=$version@${digest#*@}" >> "$next/.env"
+grep -Ev '^(RELAY|GATEWAY)_IMAGE=' "$host/.env" > "$next/.env"
+pin_image RELAY_IMAGE "$version"
+gateway=$(sed -n 's/^GATEWAY_HOST=//p' "$next/.env")
+if [ -n "$gateway" ]; then
+  sh gateway.sh "$host/gateway-config" "$next" "$gateway"
+  pin_image GATEWAY_IMAGE "ghcr.io/maudecode/feedback-gateway:${tag#v}"
+fi
 cd "$next"
 sh -n egress.sh
 sh -n heal.sh

@@ -60,3 +60,46 @@ Before stopping a relay, Caddy or Docker on purpose, run `systemctl stop feedbac
 - Kill switch: set `WAKE_ENABLED=false` in `.env`, then `docker compose up -d relay-a relay-b`. Unsubscribe and health keep working.
 - The publisher trusts Caddy's local root: `docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt`.
 - Rotation, token purge and rollback follow [Privacy, retention and rotation](../../docs/background-updates.md#privacy-retention-and-rotation).
+
+## Optional Pipeline gateway
+
+Leave `GATEWAY_HOST` unset until authorized cutover. No gateway image, credentials,
+storage or additional listeners are needed in that mode. An enabled install adds two
+separately limited containers from the release's `feedback-gateway` image. Both
+share only their own database and configuration. They have no APNs mounts or worker
+slots. One host and its disk remain a common failure boundary.
+
+1. Mount dedicated persistent local storage at `gateway-data/` (1000, 0700).
+   Use a filesystem with SQLite locking and durable sync, never a network share.
+   Keep this volume across replacements and rollback. Exclude it from snapshots.
+2. In `gateway-config/` (root:1000, 0750), provision files (root:1000, 0440) by
+   reference from the secret store. Put the stable signing secret for each enabled
+   source in `github` or `apple-<numeric app id>`, matching Pipeline exactly.
+   Include only enabled sources. Put distinct random tokens for the two Pipeline
+   replicas in `peer-a` and `peer-b`. Use 32 random bytes encoded as hex per token.
+   Use a single line of printable non-space ASCII per file (16–256 characters,
+   minimum 32 for tokens). No provider API credentials belong here.
+3. Set `GATEWAY_HOST` to a dedicated public DNS name. Grant only the two Pipeline
+   replicas access to TCP 11443 and 12443 on the Tailscale address. Supply the
+   Caddy root and each replica's own token to Pipeline. See the
+   [v1 protocol and fixtures](../gateway/README.md). Keep the host's outbound
+   tailnet policy and existing signal and metrics listeners unchanged.
+4. Run the tagged installer. It pins both image digests, compiles the raw POST
+   allowlist from filenames and validates Caddy before replacement. The same timer
+   heals unhealthy copies serially. Inspect `docker compose ps` and check both
+   connections before directing traffic here. For a credential-only change recreate
+   one gateway at a time with `docker compose up -d --wait --force-recreate gateway-a`
+   and then gateway-b. Coordinate with Pipeline and drain signed work before rotation.
+   Rerun the installer for route changes. To disable, return providers to the old
+   endpoints, drain the queue, unset `GATEWAY_HOST` and rerun the installer.
+
+A 202 follows a committed WAL transaction with full synchronization. The gateways
+refuse new IDs at 10,000 unacknowledged items or below 64 MiB free. Monitor the
+volume and restore space before replaying failed work. Never delete the database
+or its WAL to recover space. Acknowledgement clears the payload and delivery
+headers. The ID and digest remain to suppress duplicates. SQLite checkpoints can
+leave previous pages in the WAL until recycled.
+
+Run `docker compose exec gateway-a node main.ts failures` to list exhausted IDs
+and `docker compose exec gateway-a node main.ts replay ID` to requeue one after
+fixing the cause. Both copies see the change. There is no public replay endpoint.

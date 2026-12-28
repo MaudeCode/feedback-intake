@@ -1,0 +1,23 @@
+  gateway-a: &gateway
+    image: ${GATEWAY_IMAGE:?run install-release}
+    labels: { gateway.sources: "GATEWAY_SOURCES" }
+    restart: unless-stopped
+    stop_grace_period: 15s
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+    logging: { driver: none }
+    volumes:
+      - type: bind
+        source: /srv/feedback-relay/gateway-data
+        target: /data
+        bind: { create_host_path: false }
+      - /srv/feedback-relay/gateway-config:/config:ro
+    networks: { relay: { ipv4_address: 172.30.0.4 } }
+  gateway-b:
+    <<: *gateway
+    networks: { relay: { ipv4_address: 172.30.0.5 } }

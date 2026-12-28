@@ -1,0 +1,32 @@
+[
+  {
+    "secret": "synthetic-github-signing-value",
+    "delivery": {
+      "v": 1,
+      "type": "delivery",
+      "id": "f6d273b560e27bb16f37deb70e7baadc60fae99e390454d6cf501ae87e854f9c",
+      "provider": "github",
+      "route": "/webhooks/github",
+      "headers": {
+        "x-hub-signature-256": "sha256=4d7975de3d34d0b66906de401756307b400b86116a6e7d307506b1269e099b1a",
+        "x-github-event": "push",
+        "x-github-delivery": "90984fca-45bd-4fc8-bac4-dbfd395225dd"
+      },
+      "body": "eyJyZWYiOiAicmVmcy9oZWFkcy90cnVuayJ9Cg=="
+    }
+  },
+  {
+    "secret": "synthetic-apple-signing-value",
+    "delivery": {
+      "v": 1,
+      "type": "delivery",
+      "id": "be0068704b6033cd2b9eb0044028d889a7a6c3de704916d0d20f3281a63fdfe2",
+      "provider": "apple",
+      "route": "/webhooks/apple/42",
+      "headers": {
+        "x-apple-signature": "hmacsha256=3698d27c76c292a5dec72b9503cf55cb89848ed59c78d198e9a70d87c42cd637"
+      },
+      "body": "eyAiZGF0YSI6IHsgImlkIjogImNhZsOpIiB9IH0K"
+    }
+  }
+]

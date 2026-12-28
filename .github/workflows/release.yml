@@ -67,7 +67,7 @@ jobs:
   publish-images:
     strategy:
       matrix:
-        service: [bridge, relay]
+        service: [bridge, relay, gateway]
     # The cluster installs an image as soon as it appears, and the publisher needs its intake first.
     needs: [preflight, freeze, verify, deploy-intake]
     if: ${{ !failure() && !cancelled() }}
@@ -90,7 +90,9 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          "$SERVICE/build-image.sh" "ghcr.io/maudecode/feedback-$SERVICE:$VERSION" "$RUNNER_TEMP/$SERVICE"
+          directory=$SERVICE
+          if [[ "$SERVICE" == gateway ]]; then directory=relay/gateway; fi
+          "$directory/build-image.sh" "ghcr.io/maudecode/feedback-$SERVICE:$VERSION" "$RUNNER_TEMP/$SERVICE"
           trap 'rm -f "$RUNNER_TEMP/auth.json"' EXIT
           printf '%s\n' "$GHCR_TOKEN" | skopeo login --username "$GHCR_USER" --password-stdin --authfile "$RUNNER_TEMP/auth.json" ghcr.io
           skopeo copy --authfile "$RUNNER_TEMP/auth.json" \

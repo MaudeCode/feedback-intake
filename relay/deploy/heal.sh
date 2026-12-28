@@ -32,7 +32,8 @@ if ! curl --silent --output /dev/null --max-time 5 --retry 3 --retry-delay 5 --r
 fi
 
 # One relay at a time, and none after one that fails, so a broken version never takes both.
-for relay in $(docker compose config --services | grep relay); do
+services=$(docker compose config --services)
+for relay in $(echo "$services" | grep -E '^(relay|gateway)-[ab]$'); do
   recreate=
   case $(docker compose ps --format '{{.Health}}' "$relay") in
     unhealthy)
@@ -47,8 +48,8 @@ for relay in $(docker compose config --services | grep relay); do
 done
 docker compose up --detach --wait --wait-timeout 120 --remove-orphans
 # Caddy may have hung since the check above. The next run replaces it.
-output=$(timeout 60 docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile 2>&1) || {
-  echo "Caddy did not load its settings: $output"
+timeout 60 docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || {
+  echo "Caddy did not load its settings"
   exit 1
 }
 
