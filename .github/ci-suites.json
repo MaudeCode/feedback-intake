@@ -36,7 +36,7 @@
     }
   },
   "rules": [
-    { "paths": ["**/*.md", "docs/**"], "suites": [] },
+    { "paths": ["**/*.md", "docs/**", "assets/**"], "suites": [] },
     { "paths": ["tools/build-image.sh", "tools/node-base-image", ".github/actions/skopeo/**"], "suites": ["bridge", "relay"] },
     { "paths": [".github/actions/check-ts-package/**"], "suites": ["bridge", "relay", "intake"] },
     { "paths": ["relay/**", "relay/.dockerignore", "install-release"], "suites": ["relay"] },
