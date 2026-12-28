@@ -1,0 +1,29 @@
+
+# Rendered only when enabled. No peer connection can arrive via the public port.
+GATEWAY_FQDN {
+	GATEWAY_ROUTES
+	handle {
+		respond 404
+	}
+}
+
+(peer) {
+	bind {$TS_IP}
+	tls internal
+	@worker expression `{method} == "GET" && {uri} == "/v1/pipeline"`
+	handle @worker {
+		reverse_proxy {args[0]} {
+			stream_close_delay 30s
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+https://{$SIGNAL_HOST}:11443 {
+	import peer 172.30.0.4:8081
+}
+https://{$SIGNAL_HOST}:12443 {
+	import peer 172.30.0.5:8081
+}
