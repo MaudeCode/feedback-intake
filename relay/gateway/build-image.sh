@@ -19,6 +19,8 @@ cleanup() {
 trap cleanup EXIT
 volume=$(docker volume create)
 network=$(docker network create --internal "gateway-${volume:0:12}")
+# The disposable fixtures are read by the image's non-root UID, which can differ from the runner's.
+umask 022
 mkdir "$tmp/config" "$tmp/trust"
 for name in peer-a peer-b; do openssl rand -hex 32 > "$tmp/config/$name"; done
 jq -r '.[0].secret' "$here/v1.json" > "$tmp/config/github"
@@ -54,4 +56,6 @@ for _ in {1..30}; do
 done
 [[ "$status" == *"404 Not Found"* ]] || { echo "Caddy not ready" >&2; exit 1; }
 docker cp "$proxy:/data/caddy/pki/authorities/local/root.crt" "$tmp/trust/root.crt"
+# docker cp preserves Caddy's owner-only mode even for the public root certificate.
+chmod 0444 "$tmp/trust/root.crt"
 docker exec -e NODE_EXTRA_CA_CERTS=/trust/root.crt "${containers[1]}" node --dns-result-order=ipv4first smoke.ts
