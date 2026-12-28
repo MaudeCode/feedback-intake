@@ -84,11 +84,16 @@ slots. One host and its disk remain a common failure boundary.
    Caddy root and each replica's own token to Pipeline. See the
    [v1 protocol and fixtures](../gateway/README.md). Keep the host's outbound
    tailnet policy and existing signal and metrics listeners unchanged.
-4. Run the tagged installer. It pins both image digests, compiles the raw POST
-   allowlist from filenames and validates Caddy before replacement. The same timer
-   heals unhealthy copies serially. Inspect `docker compose ps` and check both
-   connections before directing traffic here. For a credential-only change recreate
-   one gateway at a time with `docker compose up -d --wait --force-recreate gateway-a`
+4. Run the tagged installer. It pins both image digests, compiles the webhook
+   allowlist from filenames and validates Caddy before replacement. The gateway
+   host also exposes the fixed build operations and the Xenon public changelog.
+   The same timer heals unhealthy copies serially. Inspect `docker compose ps` and check both
+   worker and live connections on each copy before directing traffic here.
+   Verify the published ETag on the public route. The private HTTP health
+   probe `/livez` selects copies with live capacity for builds only. Loss of
+   Pipeline leaves webhook intake and the last public response available.
+   Keep the existing ingress in place until a separate authorized cutover.
+5. For a credential-only change recreate one gateway at a time with `docker compose up -d --wait --force-recreate gateway-a`
    and then gateway-b. Coordinate with Pipeline and drain signed work before rotation.
    Rerun the installer for route changes. To disable, return providers to the old
    endpoints, drain the queue, unset `GATEWAY_HOST` and rerun the installer.

@@ -32,7 +32,7 @@ caddy=$(docker compose -f "$tmp/compose.yaml" config --images | grep /caddy:)
 for i in 0 1; do
   id=$(docker run -d --platform linux/amd64 --network "$network" --read-only \
     -v "$tmp/trust:/trust:ro" -v "$volume:/data" -v "$tmp/config:/config:ro" -v "$here/v1.json:/v1.json:ro" \
-    -v "$here/smoke.ts:/gateway/smoke.ts:ro" "$ref")
+    -v "$here/public.json:/public.json:ro" -v "$here/smoke.ts:/gateway/smoke.ts:ro" "$ref")
   containers+=("$id")
   for _ in {1..60}; do
     state=$(docker inspect --format '{{.State.Running}}:{{.State.Health.Status}}' "$id")

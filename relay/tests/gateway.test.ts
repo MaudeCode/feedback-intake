@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,6 +58,7 @@ async function start() {
       headers: { authorization: "Bearer " + token },
     });
   return {
+    url,
     stop,
     exited,
     connect,
@@ -75,14 +76,24 @@ async function start() {
       await res.arrayBuffer();
       return res.status;
     },
-    async worker(token: string) {
+    async socket(token: string) {
       const client = connect(token);
       await once(client, "open");
-      return async (cmd: object) => {
+      const ask = async (cmd: object) => {
         const reply = once(client, "message");
         client.send(JSON.stringify(cmd));
         return JSON.parse((await reply)[0].data);
       };
+      return { client, ask };
+    },
+    async worker(token: string) {
+      return (await this.socket(token)).ask;
+    },
+    async live(token = tokens[0]) {
+      const { client, ask } = await this.socket(token);
+      const ready = await ask({ v: 1, type: "live" });
+      expect(ready.type).toBe("ready");
+      return { client, ask, ready };
     },
   };
 }
@@ -212,4 +223,215 @@ test("a full SQLite file and shared capacity refuse new work without evicting qu
   expect(await a.send(apple.delivery)).toBe(202);
   expect((await worker(receipt(pending))).type).toBe("ok");
   expect(await b.send(other)).toBe(202);
+});
+
+const feed = JSON.parse(readFileSync(join(import.meta.dirname, "../gateway/public.json"), "utf8"));
+const changelog = "/changelog/v1/xenon";
+const builds = "/api/builds/v1/";
+const auth = { authorization: "Bearer synthetic-runner", "content-type": "application/json" };
+function publication(revision: number, data = feed) {
+  const bytes = Buffer.from(JSON.stringify(data));
+  const etag = '"' + createHash("sha256").update(bytes).digest("hex").slice(0, 32) + '"';
+  return { v: 1, type: "publish", app: "xenon", revision, etag, body: bytes.toString("base64") };
+}
+function reply(id: string, text: string, status = 200) {
+  return JSON.stringify({
+    v: 1,
+    type: "response",
+    id,
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    body: Buffer.from(text).toString("base64"),
+  });
+}
+
+test("live builds preserve only allowed requests and responses while signed work drains", async () => {
+  const a = await start();
+  const base = a.url + builds;
+  expect(await a.send(github.delivery)).toBe(202);
+  const worker = await a.worker(tokens[1]);
+  const lease = await worker(next);
+  expect(lease.id).toBe(github.delivery.id);
+  expect((await fetch(base + "snapshot")).status).toBe(503);
+  const { client } = await a.live();
+  for (const path of [
+    "preview/",
+    "preview?sha=abc",
+    "preview?sha=" + "a".repeat(40) + "&x",
+    "notes?sha=" + "a".repeat(40),
+    "%73napshot",
+    "notes//history",
+    "receipt",
+    "../../metrics",
+  ]) {
+    expect((await fetch(base + path)).status, path).toBe(404);
+  }
+  expect((await fetch(base + "snapshot", { method: "POST" })).status).toBe(404);
+  const sha = "1".repeat(40);
+  const ids = new Set<string>();
+  for (const [method, path, op] of [
+    ["GET", "preview?sha=" + sha, "preview"],
+    ["GET", "preview", "preview"],
+    ["GET", "snapshot", "snapshot"],
+    ["GET", "notes", "notes"],
+    ["GET", "notes/history", "notes/history"],
+    ["POST", "notes", "writeNotes"],
+    ["POST", "reserve", "reserve"],
+    ["POST", "receipt", "receipt"],
+  ]) {
+    const body = method === "POST" ? '{"input":"é"}\n' : undefined;
+    const incoming = once(client, "message");
+    const result = fetch(base + path, { method, headers: { ...auth, cookie: "private" }, body });
+    const cmd = JSON.parse((await incoming)[0].data);
+    expect(cmd).toEqual({
+      v: 1,
+      type: "request",
+      id: expect.any(String),
+      op,
+      headers: auth,
+      body: Buffer.from(body ?? "").toString("base64"),
+      ...(path.includes("?") ? { sha } : {}),
+    });
+    expect(ids.has(cmd.id)).toBe(false);
+    ids.add(cmd.id);
+    const text = JSON.stringify({ op, data: "é".repeat(26000) });
+    client.send(reply(cmd.id, text, 409));
+    const res = await result;
+    expect([
+      res.status,
+      res.headers.get("cache-control"),
+      res.headers.get("content-type"),
+      await res.text(),
+    ]).toEqual([409, "no-store", "application/json", text]);
+  }
+  expect((await worker(receipt(lease))).type).toBe("ok");
+  expect((await worker(next)).type).toBe("empty");
+});
+
+test("live builds never replay a write with a lost response or accept another socket's reply", async () => {
+  const a = await start();
+  const url = a.url + builds + "reserve";
+  const post = () => fetch(url, { method: "POST", headers: auth, body: "{}" });
+  expect((await post()).status).toBe(503);
+  const first = await a.live();
+  const other = await a.live(tokens[1]);
+  const arrived = once(first.client, "message");
+  const pending = post();
+  const lost = JSON.parse((await arrived)[0].data);
+  const retry = once(other.client, "message");
+  first.client.close();
+  expect((await pending).status).toBe(503);
+  const current = post();
+  const cmd = JSON.parse((await retry)[0].data);
+  expect(cmd.id).not.toBe(lost.id);
+  other.client.send(reply(lost.id, "{}"));
+  other.client.send(reply(cmd.id, '{"saved":true}'));
+  expect(await (await current).json()).toEqual({ saved: true });
+  const db = new DatabaseSync(join(root, "queue"), { readOnly: true });
+  try {
+    expect(db.prepare("SELECT * FROM deliveries").all()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+test("public changelog serves only the last complete publication across copies and offline restart", async () => {
+  const a = await start(),
+    b = await start();
+  expect((await fetch(a.url + changelog)).status).toBe(503);
+  for (const suffix of ["/events", "?x", "/", "-private"])
+    expect((await fetch(a.url + changelog + suffix)).status).toBe(404);
+  await once(b.connect("invalid"), "error");
+  const left = await a.live(),
+    right = await b.live(tokens[1]);
+  expect(left.ready.revision).toBe(0);
+  const seed = publication(2);
+  expect((await left.ask(seed)).type).toBe("published");
+  const read = await fetch(b.url + changelog);
+  expect([read.status, read.headers.get("etag"), await read.text()]).toEqual([
+    200,
+    seed.etag,
+    JSON.stringify(feed),
+  ]);
+  const changed = structuredClone(feed);
+  changed.versions[0].active = false;
+  expect((await right.ask(publication(3, changed))).type).toBe("published");
+  expect((await left.ask(seed)).type).toBe("stale");
+  expect((await left.ask(publication(3))).type).toBe("stale");
+  const version = feed.versions[0];
+  for (const bad of [
+    { ...seed, revision: 4, etag: '"bad"' },
+    { ...seed, revision: 4, app: "other" },
+    publication(4, { error: "private" }),
+    publication(4, { schema: 1, versions: [] }),
+    ...[
+      { ...version, history: [] },
+      { ...version, version: "2.0.0" },
+      { ...version, notes: [] },
+      { ...version, sourceId: "private" },
+      { ...version, history: [{ ...version.history[0], channel: "internal" }] },
+      { ...version, notes: [{ ...version.notes[0], testing: "private" }] },
+    ].map((row) => publication(4, { schema: 1, versions: [row] })),
+  ])
+    expect((await left.ask(bad)).type).toBe("invalid");
+  await Promise.all([a.stop(), b.stop()]);
+  const c = await start();
+  const offline = await fetch(c.url + changelog);
+  expect(offline.headers.get("cache-control")).toBe("public, no-cache");
+  expect(await offline.json()).toEqual(changed);
+  const etag = publication(3, changed).etag;
+  expect(
+    (await fetch(c.url + changelog, { headers: { "if-none-match": '"old", W/' + etag } })).status,
+  ).toBe(304);
+  expect((await c.live()).ready).toMatchObject({ revision: 3, etag });
+});
+
+test("build deadlines and response limits fail closed without stranding the next caller", async () => {
+  const a = await start();
+  const url = a.url + builds + "snapshot";
+  await a.control("clock");
+  expect((await fetch(url)).status).toBe(503);
+  for (const failure of ["timeout", "oversize", "redirect"]) {
+    const { client } = await a.live();
+    const request = once(client, "message");
+    const result = fetch(url);
+    const { id } = JSON.parse((await request)[0].data);
+    if (failure === "timeout") await a.control("expire");
+    else if (failure === "oversize") client.send(reply(id, "x".repeat(1024 * 1024 + 1)));
+    else client.send(reply(id, "{}", 302));
+    expect((await result).status).toBe(503);
+  }
+  const { client } = await a.live();
+  const request = once(client, "message");
+  const result = fetch(url);
+  const { id } = JSON.parse((await request)[0].data);
+  client.send(reply(id, '{"error":"Unauthorized"}', 401));
+  expect((await result).status).toBe(401);
+});
+
+test("live builds bypass a saturated peer and bind concurrent replies to their issuing sockets", async () => {
+  const a = await start();
+  const url = a.url + builds + "snapshot";
+  expect((await fetch(url)).status).toBe(503);
+  const first = await a.live();
+  const held = [];
+  for (let i = 0; i < 8; i++) {
+    const next = once(first.client, "message");
+    const result = fetch(url);
+    const { id } = JSON.parse((await next)[0].data);
+    held.push({ id, result });
+  }
+  expect((await fetch(a.url + "/livez")).status).toBe(503);
+  const other = await a.live(tokens[1]);
+  const next = once(other.client, "message");
+  const result = fetch(url);
+  const { id } = JSON.parse((await next)[0].data);
+  other.client.send(reply(held[0].id, "{}"));
+  other.client.send(reply(id, "{}", 403));
+  expect((await result).status).toBe(403);
+  for (const item of held.reverse()) {
+    first.client.send(reply(item.id, JSON.stringify(item.id)));
+    expect(await (await item.result).json()).toBe(item.id);
+  }
+  expect((await fetch(a.url + "/livez")).status).toBe(200);
 });

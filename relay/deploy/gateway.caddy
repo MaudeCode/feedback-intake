@@ -1,6 +1,37 @@
 
 # Rendered only when enabled. No peer connection can arrive via the public port.
 GATEWAY_FQDN {
+	@upgrade header Upgrade *
+	handle @upgrade {
+		respond 404
+	}
+	@feed expression `{method} == "GET" && {uri} == "/changelog/v1/xenon"`
+	handle @feed {
+		import relay 1KiB 172.30.0.4:8080 172.30.0.5:8080
+	}
+	@build expression `({method} == "GET" && {uri}.matches("^/api/builds/v1/(preview([?]sha=[0-9a-f]{40})?|snapshot|notes|notes/history)$")) || ({method} == "POST" && {uri} in ["/api/builds/v1/reserve","/api/builds/v1/receipt","/api/builds/v1/notes"])`
+	handle @build {
+		request_body {
+			max_size 1MiB
+		}
+		# A copy can still serve webhooks and cached reads with no live peer.
+		# Never retry a runner write after handing it to a gateway.
+		reverse_proxy 172.30.0.4:8080 172.30.0.5:8080 {
+			health_uri /livez
+			health_interval 1s
+			health_timeout 1s
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Via
+			transport http {
+				max_conns_per_host 32
+				dial_timeout 500ms
+				response_header_timeout 12s
+				keepalive off
+			}
+		}
+	}
 	GATEWAY_ROUTES
 	handle {
 		respond 404

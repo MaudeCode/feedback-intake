@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
+import { app, publication } from "./changelog.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 export type Delivery = {
@@ -23,6 +24,9 @@ export function openQueue(db: DatabaseSync, now: () => number, capacity: number)
     PRAGMA synchronous=FULL;
     PRAGMA temp_store=MEMORY;
     PRAGMA secure_delete=ON;
+    CREATE TABLE IF NOT EXISTS changelogs (
+      app TEXT PRIMARY KEY, revision INTEGER NOT NULL, etag TEXT NOT NULL, body TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS deliveries (
       id TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT,
       due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -42,10 +46,40 @@ export function openQueue(db: DatabaseSync, now: () => number, capacity: number)
     }
   }
 
+  function changelog() {
+    return db.prepare("SELECT revision,etag,body FROM changelogs WHERE app=?").get(app) as
+      | { revision: number; etag: string; body: string }
+      | undefined;
+  }
+
   const pending = "payload IS NOT NULL";
   const available = `${pending} AND attempts < ${attempts} AND due <= ?`;
   const failed = `${pending} AND attempts >= ${attempts} AND (lease IS NULL OR expires <= ?)`;
   return {
+    changelog,
+    publish(cmd: Record<string, unknown>) {
+      const next = publication(cmd);
+      if (!next) return { type: "invalid" };
+      return transaction(() => {
+        const current = changelog();
+        if (current && next.revision <= current.revision) {
+          const same = next.revision === current.revision && next.body === current.body;
+          return {
+            type: same ? "published" : "stale",
+            revision: current.revision,
+            etag: current.etag,
+          };
+        }
+        if (current && !next.retains(current.body)) return { type: "invalid" };
+        db.prepare("INSERT OR REPLACE INTO changelogs(app,revision,etag,body) VALUES(?,?,?,?)").run(
+          app,
+          next.revision,
+          next.etag,
+          next.body,
+        );
+        return { type: "published", revision: next.revision, etag: next.etag };
+      });
+    },
     accept(delivery: Delivery, digest: string) {
       return transaction(() => {
         const prior = db.prepare("SELECT digest FROM deliveries WHERE id=?").get(delivery.id);

@@ -1,4 +1,5 @@
 // Real gateway on disposable ports, with a controlled clock and SQLite faults local to this connection.
+import { mock } from "node:test";
 import { once } from "node:events";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,6 +18,8 @@ const listen = async (http: typeof server) => {
 };
 process.on("message", (command: string | number) => {
   if (typeof command === "number") now = command;
+  else if (command === "clock") mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  else if (command === "expire") mock.timers.tick(10000);
   else if (command === "crash") {
     db.function("crash", () => process.exit(86));
     db.exec("CREATE TEMP TRIGGER crash AFTER INSERT ON deliveries BEGIN SELECT crash(); END");

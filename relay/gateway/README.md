@@ -1,7 +1,7 @@
 # Pipeline gateway v1
 
 Pipeline opens outbound WebSockets to both listeners on the host's Tailscale address.
-Each replica uses its own bearer token on both connections. Verify the server name
+Each replica uses its own bearer token on all its connections. Verify the server name
 against the private Caddy CA, do not follow redirects, and never log handshake
 headers or messages. TLS terminates on the same host as the two containers.
 
@@ -20,7 +20,7 @@ to Pipeline. The installation and replay procedure is in [the host guide](../dep
 Use [v1.json](v1.json) as the cross-repository fixture. Each entry contains a synthetic
 signing secret and the exact expected delivery except for its fresh `lease` UUID.
 Base64-decode `body` and POST those bytes with the supplied headers and
-`Content-Type: application/json`. Preserve whitespace and UTF-8. Only these routes exist.
+`Content-Type: application/json`. Preserve whitespace and UTF-8. Only these webhook routes exist.
 
 | Route                              | Limit  | Required delivery headers                                              | Identity input                |
 | ---------------------------------- | ------ | ---------------------------------------------------------------------- | ----------------------------- |
@@ -35,7 +35,7 @@ outcomes with the same identity. Both handlers must verify the original signatur
 and deduplicate by the same ID across direct and relayed processing.
 
 Each message is one UTF-8 JSON text message. Control messages have a 1 KiB maximum,
-deliveries 2 MiB including base64. Use one outstanding request per connection.
+deliveries 2 MiB including base64. Use one outstanding delivery per worker connection.
 
 1. Send `{"v":1,"type":"next"}`. On `{"v":1,"type":"empty"}` back off with jitter.
    A `delivery` includes `v`, `type`, `id`, `provider`, `route`, `headers`, `body` and `lease`.
@@ -48,13 +48,20 @@ deliveries 2 MiB including base64. Use one outstanding request per connection.
    after refusal or expiry. After eight unsuccessful claims the item requires replay.
    Unsupported commands, fields and versions close the connection.
 
-## Reserved live messages
+## Live builds
 
-These messages describe the handoff for the build API follow-up. They are disabled
-and rejected in this release. They never enter the delivery queue. Use a separate
-connection and limit each JSON message to 2 MiB, decoded body to 1 MiB and
-headers to 16 KiB. The gateway assigns a fresh UUID and a 10-second deadline,
-accepting a single matching response on that socket before the deadline.
+Open a separate authenticated connection to each copy at the same endpoint.
+When ready to serve, send `{"v":1,"type":"live"}` as the first message. Expect
+`{"v":1,"type":"ready","app":"xenon","revision":0,"etag":null}` before the
+first publication or the current revision and quoted ETag on reconnect. Close
+the socket when unable to serve. Never mix delivery and live commands.
+
+A copy rotates among writable live sockets with fewer than eight outstanding
+requests. Messages may interleave with publication receipts. Each request gets
+a fresh UUID and a 10-second response deadline. Reply once on the same socket,
+in any order. Unknown and late replies cannot complete another request. Limit
+each JSON message to 2 MiB, the decoded body to 1 MiB and headers to 16 KiB.
+Use canonical base64. The gateway never queues, persists or caches builds.
 
 ```json
 {"v":1,"type":"request","id":"00000000-0000-4000-8000-000000000001","op":"snapshot","headers":{"authorization":"Bearer synthetic"},"body":""}
@@ -66,5 +73,48 @@ Body encoding is the same as for deliveries. Operations map only to fixed
 and `notes/history`. POST operations are `reserve`, `receipt` and `writeNotes`
 (the last maps to `notes`). Only preview accepts an optional `sha` field
 (40 lowercase hex digits). Request headers are authorization and content-type.
-Response headers are content-type and cache-control. No URL, destination, arbitrary
+Pipeline authenticates the original request, including absent or invalid tokens.
+Return its status, JSON bytes and only content-type and cache-control (no-store).
+The gateway enforces no-store even when absent. No URL, destination, arbitrary
 path, redirect or credential selection is accepted.
+
+The gateway skips disconnected or saturated peers before send. It returns
+503 if no peer can serve, the deadline expires or a reply is invalid or lost. Once sent, even a write with no
+reply may have committed. Only the original workflow should retry with the
+same inputs and run identity. Pipeline owns reservation and receipt idempotency.
+
+## Public changelog
+
+On a verified public change, or when the gateway is behind, send one complete
+anonymous GET /changelog/v1/xenon response on a live socket. Use the compact
+UTF-8 JSON serialization of [public.json](public.json) as a synthetic example.
+Never send private notes, internal builds, error responses or an empty feed.
+
+```json
+{
+  "v": 1,
+  "type": "publish",
+  "app": "xenon",
+  "revision": 1,
+  "etag": "\"<digest>\"",
+  "body": "<base64>"
+}
+```
+
+Use the first 32 lowercase hex digits of SHA-256 of the exact bytes, enclosed
+in double quotes, for the ETag. Allocate increasing positive safe integer
+revisions from one durable sequence across replicas, including changes to
+beta availability. Allow one publication in flight per connection.
+
+Both copies share a single row per enabled app. Only Xenon is enabled.
+A full validated snapshot must retain prior history and the cumulative notes
+of an unchanged selection. A committed update or identical retry receives
+`published` with revision and etag. An older or conflicting revision receives
+`stale` with the current values. An invalid snapshot receives `invalid`.
+After disconnect, compare the ready message and confirm the public ETag
+before announcing publication. Never replace a newer revision with local data.
+
+Before seeding, GET returns 503. Offline and after restart it returns the last
+committed bytes with `Content-Type: application/json`, `Cache-Control: public, no-cache`
+and the original ETag.
+A matching If-None-Match returns 304. No public write or event stream exists.
