@@ -24,11 +24,19 @@ function frame(op: number, body: Buffer) {
   return Buffer.concat([prefix, body]);
 }
 
-function serve(socket: Duplex, head: Buffer, queue: Queue, live: ReturnType<typeof livePool>) {
+function serve(
+  socket: Duplex,
+  head: Buffer,
+  queue: Queue,
+  live: ReturnType<typeof livePool>,
+  workers: Map<Duplex, string>,
+  identity: string,
+) {
   let input: Buffer = Buffer.alloc(0);
   let incomplete: Buffer | undefined;
   let partial: Buffer[] = [];
   let length = 0;
+  let monitor = false;
   let worker = false;
   let respond: ReturnType<typeof live.attach> | undefined;
   function send(cmd: object) {
@@ -47,6 +55,42 @@ function serve(socket: Duplex, head: Buffer, queue: Queue, live: ReturnType<type
       if (cmd.type === "publish") return queue.publish(cmd);
       throw new Error();
     }
+    if (!worker && (cmd.type === "health" || cmd.type === "replay")) {
+      monitor = true;
+      const { scope, id, generation, after } = cmd;
+      if (
+        scope !== null &&
+        (!scope ||
+          Object.keys(scope).length !== 2 ||
+          typeof scope.repository !== "string" ||
+          !/^[a-zA-Z0-9_.-]{1,100}\/[a-zA-Z0-9_.-]{1,100}$/.test(scope.repository) ||
+          (scope.appId !== null &&
+            (typeof scope.appId !== "string" || !/^[0-9]{1,32}$/.test(scope.appId))))
+      )
+        throw new Error();
+      const validId = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+      if (
+        cmd.type === "health" &&
+        Object.keys(cmd).length === 4 &&
+        (after === null || validId(after))
+      ) {
+        return {
+          type: "health",
+          peers: [...new Set(workers.values())].sort(),
+          ...queue.health(scope, after),
+        };
+      }
+      if (
+        cmd.type === "replay" &&
+        Object.keys(cmd).length === 5 &&
+        validId(id) &&
+        Number.isSafeInteger(generation) &&
+        generation >= 0
+      )
+        return { type: queue.replay(id, generation, scope) ? "queued" : "stale", id };
+      throw new Error();
+    }
+    if (monitor) throw new Error();
     if (!worker && cmd.type === "live" && Object.keys(cmd).length === 2) {
       const current = queue.changelog();
       respond = live.attach(socket, send);
@@ -60,6 +104,7 @@ function serve(socket: Duplex, head: Buffer, queue: Queue, live: ReturnType<type
     worker = true;
     if (cmd.type === "next" && !work && Object.keys(cmd).length === 2) {
       const item = queue.claim();
+      workers.set(socket, identity);
       if (item.type === "delivery") work = { id: item.id, lease: item.lease };
       return item;
     }
@@ -148,6 +193,7 @@ function serve(socket: Duplex, head: Buffer, queue: Queue, live: ReturnType<type
 
 export function peerServer(keys: Buffer[], queue: Queue) {
   const live = livePool();
+  const workers = new Map<Duplex, string>();
   const peers = new Set<Duplex>();
   const server = createServer({ maxHeaderSize: 4096 }, (_, res) => res.writeHead(404).end());
   server.maxConnections = 16;
@@ -157,6 +203,7 @@ export function peerServer(keys: Buffer[], queue: Queue) {
     socket.on("end", () => socket.end());
     const auth = Buffer.from(req.headers.authorization ?? "");
     const key = req.headers["sec-websocket-key"];
+    const index = keys.findIndex((k) => k.length === auth.length && timingSafeEqual(k, auth));
     if (
       req.method !== "GET" ||
       req.headersDistinct.authorization?.length !== 1 ||
@@ -165,7 +212,7 @@ export function peerServer(keys: Buffer[], queue: Queue) {
       req.headers["sec-websocket-version"] !== "13" ||
       !key ||
       !/^[A-Za-z0-9+/]{22}==$/.test(key) ||
-      !keys.some((k) => k.length === auth.length && timingSafeEqual(k, auth))
+      index < 0
     )
       return void socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     const accept = createHash("sha1")
@@ -178,7 +225,8 @@ export function peerServer(keys: Buffer[], queue: Queue) {
     );
     peers.add(socket);
     socket.on("close", () => peers.delete(socket));
-    serve(socket, head, queue, live);
+    socket.on("close", () => workers.delete(socket));
+    serve(socket, head, queue, live, workers, index === 0 ? "peer-a" : "peer-b");
   });
   return {
     server,

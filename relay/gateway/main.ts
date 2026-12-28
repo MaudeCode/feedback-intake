@@ -13,7 +13,7 @@ function configuration(dir: string) {
   const routes = new Map<string, string>();
   const keys = new Set<string>();
   const peers: Buffer[] = [];
-  for (const name of readdirSync(dir)) {
+  for (const name of readdirSync(dir).sort()) {
     const secret = readFileSync(join(dir, name), "utf8").trimEnd();
     const peer = name === "peer-a" || name === "peer-b";
     if (keys.has(secret) || !/^[!-~]{16,256}$/.test(secret) || (peer && secret.length < 32))

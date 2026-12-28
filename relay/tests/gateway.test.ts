@@ -435,3 +435,54 @@ test("live builds bypass a saturated peer and bind concurrent replies to their i
   }
   expect((await fetch(a.url + "/livez")).status).toBe(200);
 });
+
+test("private health scopes retained failures and replays the observed generation only once", async () => {
+  const a = await start(),
+    b = await start();
+  const { id } = apple.delivery;
+  expect(await a.send(apple.delivery)).toBe(202);
+  const worker = await b.worker(tokens[1]);
+  let time = 0;
+  for (let n = 0; n < 8; n++) {
+    const item = await worker(next);
+    expect((await worker(receipt(item, "retry"))).type).toBe("ok");
+    time += 1000 * 2 ** n;
+    await b.control(time);
+  }
+  const { client, ask } = await b.socket(tokens[0]);
+  const scope = { repository: "org/app", appId: "42" };
+  const health = { v: 1, type: "health", scope, after: null };
+  const observed = await Promise.race([
+    ask(health),
+    once(client, "close").then(() => "disconnected"),
+  ]);
+  expect(observed).toEqual({
+    v: 1,
+    type: "health",
+    peers: ["peer-b"],
+    depth: 1,
+    oldest: 0,
+    retrying: 0,
+    failed: 1,
+    lastSuccess: null,
+    pressure: false,
+    failures: [{ id, generation: 0, source: "apple:42", reason: "refused" }],
+    more: false,
+  });
+  const other = await a.worker(tokens[1]);
+  const wrong = { repository: "org/other", appId: null };
+  expect(await other({ ...health, scope: wrong })).toMatchObject({
+    depth: 0,
+    failed: 0,
+    oldest: null,
+    failures: [],
+  });
+  const replay = { v: 1, type: "replay", scope, id, generation: 0 };
+  expect((await other({ ...replay, scope: wrong })).type).toBe("stale");
+  const results = await Promise.all([ask(replay), other(replay)]);
+  expect(results.map((r) => r.type).sort()).toEqual(["queued", "stale"]);
+  const item = await worker(next);
+  expect(item).toEqual({ ...apple.delivery, lease: expect.any(String) });
+  expect((await worker(receipt(item))).type).toBe("ok");
+  expect(await other(health)).toMatchObject({ depth: 0, lastSuccess: time });
+});

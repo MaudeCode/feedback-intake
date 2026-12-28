@@ -118,3 +118,32 @@ Before seeding, GET returns 503. Offline and after restart it returns the last
 committed bytes with `Content-Type: application/json`, `Cache-Control: public, no-cache`
 and the original ETag.
 A matching If-None-Match returns 304. No public write or event stream exists.
+
+## Private delivery diagnostics
+
+Use a separate authenticated socket on each private listener. Only these commands
+can share that socket. The 1 KiB request limit still applies. A health response
+is bounded to 50 failures and the 2 MiB message limit. Both listeners read the
+same queue. Use one snapshot for counts and both peer lists for connectivity.
+
+```json
+{"v":1,"type":"health","scope":{"repository":"org/app","appId":"42"},"after":null}
+{"v":1,"type":"health","peers":["peer-a"],"depth":1,"oldest":123,"retrying":0,"failed":1,"lastSuccess":null,"pressure":false,"failures":[{"id":"<64 lowercase hex digits>","generation":0,"source":"apple:42","reason":"refused"}],"more":false}
+{"v":1,"type":"replay","scope":{"repository":"org/app","appId":"42"},"id":"<64 lowercase hex digits>","generation":0}
+{"v":1,"type":"queued","id":"<64 lowercase hex digits>"}
+```
+
+Pipeline authorizes the repository and supplies its configured Apple app ID
+or null. GitHub sources use the signed repository name in lowercase. Null scope
+is for operators only and includes unknown sources, legacy rows and the admission
+pressure flag. Older rows can lack an arrival timestamp and source. Times are
+Unix milliseconds. Depth includes leases, retries and failures. Only open sockets
+that have pulled work count as peers. Last success retains the latest acknowledgement
+per source for seven days, pruned on acknowledgement. An acknowledgement clears
+source and arrival metadata. No body, header or credential is returned.
+
+When more is true, pass the last failure ID as after. A refused attempt or
+expired lease at the retry limit needs investigation. Replay checks scope,
+failure state and generation in one update. A mismatch returns stale with the
+requested ID. Every successful replay, including the host CLI, increments the
+generation. After an uncertain result read health again before acting.
