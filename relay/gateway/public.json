@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "versions": [
+    {
+      "version": "1.0.0",
+      "number": "7",
+      "channel": "beta",
+      "releasedAt": "2026-01-01T00:00:00.000Z",
+      "notes": [
+        {
+          "anchor": "0123456789abcdef0123456789abcdef",
+          "text": "Read offline",
+          "highlights": ["offline"]
+        }
+      ],
+      "active": true,
+      "history": [
+        {
+          "number": "7",
+          "channel": "beta",
+          "releasedAt": "2026-01-01T00:00:00.000Z",
+          "delta": [
+            {
+              "anchor": "0123456789abcdef0123456789abcdef",
+              "text": "Read offline",
+              "highlights": ["offline"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

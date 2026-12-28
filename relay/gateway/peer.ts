@@ -2,13 +2,14 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { isUtf8 } from "node:buffer";
 import type { Duplex } from "node:stream";
+import { app } from "./changelog.ts";
+import { livePool, messageLimit } from "./live.ts";
 import type { openQueue } from "./queue.ts";
 
 type Queue = ReturnType<typeof openQueue>;
 const maxControl = 1024;
 
-// RFC 6455, no extensions. Pipeline sends only small JSON control messages. Support
-// fragmentation and interleaved ping/pong, and cap both the reassembled input and output.
+// RFC 6455 without extensions. Bound fragmented messages across interleaved ping/pong.
 function frame(op: number, body: Buffer) {
   const prefix = Buffer.alloc(body.length < 126 ? 2 : body.length <= 65535 ? 4 : 10);
   prefix[0] = 0x80 | op;
@@ -23,14 +24,40 @@ function frame(op: number, body: Buffer) {
   return Buffer.concat([prefix, body]);
 }
 
-function serve(socket: Duplex, head: Buffer, queue: Queue) {
-  let input = Buffer.alloc(0);
-  let partial: Buffer | undefined;
+function serve(socket: Duplex, head: Buffer, queue: Queue, live: ReturnType<typeof livePool>) {
+  let input: Buffer = Buffer.alloc(0);
+  let incomplete: Buffer | undefined;
+  let partial: Buffer[] = [];
+  let length = 0;
+  let worker = false;
+  let respond: ReturnType<typeof live.attach> | undefined;
+  function send(cmd: object) {
+    const data = Buffer.from(JSON.stringify({ v: 1, ...cmd }));
+    if (data.length > messageLimit || socket.writableLength + data.length > messageLimit)
+      throw new Error();
+    socket.write(frame(1, data));
+  }
   let work: { id: string; lease: string } | undefined;
   function message(body: Buffer) {
     if (!isUtf8(body)) throw new Error();
     const cmd = JSON.parse(body.toString());
     if (cmd?.v !== 1) throw new Error();
+    if (respond) {
+      if (cmd.type === "response") return respond(cmd);
+      if (cmd.type === "publish") return queue.publish(cmd);
+      throw new Error();
+    }
+    if (!worker && cmd.type === "live" && Object.keys(cmd).length === 2) {
+      const current = queue.changelog();
+      respond = live.attach(socket, send);
+      return {
+        type: "ready",
+        app,
+        revision: current?.revision ?? 0,
+        etag: current?.etag ?? null,
+      };
+    }
+    worker = true;
     if (cmd.type === "next" && !work && Object.keys(cmd).length === 2) {
       const item = queue.claim();
       if (item.type === "delivery") work = { id: item.id, lease: item.lease };
@@ -52,21 +79,41 @@ function serve(socket: Duplex, head: Buffer, queue: Queue) {
 
   function receive(data: Buffer) {
     try {
-      input = Buffer.concat([input, data]);
+      // Once the frame length is known, fill it in place. Recopying a large
+      // accumulated response on each network read makes small chunks expensive.
+      if (incomplete) {
+        const size = input.length + data.copy(incomplete, input.length);
+        data = data.subarray(size - input.length);
+        input = incomplete.subarray(0, size);
+        if (size < incomplete.length) return;
+        incomplete = undefined;
+      }
+      if (data.length) input = input.length ? Buffer.concat([input, data]) : data;
       while (input.length >= 2) {
         const op = input[0] & 15;
         const fin = !!(input[0] & 128);
         if (input[0] & 112 || !(input[1] & 128)) throw new Error();
         let size = input[1] & 127,
           start = 2;
-        if (size === 127 || (op >= 8 && (!fin || size > 125))) throw new Error();
+        if (op >= 8 && (!fin || size > 125)) throw new Error();
+        if (size === 127) {
+          if (input.length < 10) return;
+          size = Number(input.readBigUInt64BE(2));
+          if (size <= 65535) throw new Error();
+          start = 10;
+        }
         if (size === 126) {
           if (input.length < 4) return;
           size = input.readUInt16BE(2);
-          if (size < 126 || size > maxControl) throw new Error();
+          if (size < 126) throw new Error();
           start = 4;
         }
-        if (input.length < start + 4 + size) return;
+        if (op < 8 && size + length > (respond ? messageLimit : maxControl)) throw new Error();
+        if (input.length < start + 4 + size) {
+          incomplete = Buffer.allocUnsafe(start + 4 + size);
+          input.copy(incomplete);
+          return;
+        }
         const body = input.subarray(start + 4, start + 4 + size);
         for (let i = 0; i < size; i++) body[i] ^= input[start + (i % 4)];
         input = input.subarray(start + 4 + size);
@@ -77,14 +124,19 @@ function serve(socket: Duplex, head: Buffer, queue: Queue) {
         }
         if (op === 9) socket.write(frame(10, body));
         else if (op !== 10) {
-          if (op !== (partial ? 0 : 1)) throw new Error();
-          const full: Buffer = partial ? Buffer.concat([partial, body]) : body;
-          if (full.length > maxControl) throw new Error();
-          partial = fin ? undefined : full;
-          if (fin) socket.write(frame(1, Buffer.from(JSON.stringify({ v: 1, ...message(full) }))));
+          if (op !== (partial.length ? 0 : 1) || partial.length >= 1024) throw new Error();
+          partial.push(body);
+          length += size;
+          if (fin) {
+            const reply = message(partial.length === 1 ? body : Buffer.concat(partial, length));
+            partial = [];
+            length = 0;
+            if (reply) send(reply);
+          }
         }
-        if (socket.writableLength > 2 * 1024 * 1024) throw new Error();
+        if (socket.writableLength > messageLimit) throw new Error();
       }
+      if (!input.length) input = Buffer.alloc(0);
     } catch {
       // Refuse malformed messages and leave any uncommitted lease to expire.
       socket.destroy();
@@ -95,6 +147,7 @@ function serve(socket: Duplex, head: Buffer, queue: Queue) {
 }
 
 export function peerServer(keys: Buffer[], queue: Queue) {
+  const live = livePool();
   const peers = new Set<Duplex>();
   const server = createServer({ maxHeaderSize: 4096 }, (_, res) => res.writeHead(404).end());
   server.maxConnections = 16;
@@ -106,6 +159,7 @@ export function peerServer(keys: Buffer[], queue: Queue) {
     const key = req.headers["sec-websocket-key"];
     if (
       req.method !== "GET" ||
+      req.headersDistinct.authorization?.length !== 1 ||
       req.url !== "/v1/pipeline" ||
       req.headers.upgrade?.toLowerCase() !== "websocket" ||
       req.headers["sec-websocket-version"] !== "13" ||
@@ -124,10 +178,11 @@ export function peerServer(keys: Buffer[], queue: Queue) {
     );
     peers.add(socket);
     socket.on("close", () => peers.delete(socket));
-    serve(socket, head, queue);
+    serve(socket, head, queue, live);
   });
   return {
     server,
+    live,
     disconnect: () => {
       for (const peer of peers) peer.destroy();
     },
