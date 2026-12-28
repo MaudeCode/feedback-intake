@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" alt="Feedback Intake icon" width="84" />
+
 # feedback-intake
 
 Centralized user feedback infrastructure for MaudeCode and kil.dev iOS and web applications:
