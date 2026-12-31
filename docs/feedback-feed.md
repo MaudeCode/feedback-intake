@@ -254,8 +254,8 @@ new release evidence to an unchanged outcome without fetching it again when
 the cursor shows no change. If the outcome is too large to cache, the next
 run fetches it again.
 
-The publisher seals only `expiresAt` and `events` in the padded envelope
-clients receive. Each event contains `stage`, optional `reason` and
+The publisher seals `expiresAt`, `events` and an optional Xenon
+[Contributor grant](#xenon-contributor-grants) in the padded envelope. Each event contains `stage`, optional `reason` and
 `channels`. No target ID or build SHA enters the sealed payload.
 
 Revocation deletes the row and expiry excludes it immediately at origin. The ordinary
@@ -293,3 +293,78 @@ Distribute the next pin before rotating the key and key ID together. Retain
 the old pin until every receipt sealed under it has expired or been resealed. Never rewind the generation counter.
 Stop the service and remove its publisher token to disable writes. Disable
 following to stop origin reads and new enrollment. Keep revocation available.
+
+## Xenon Contributor grants
+
+An available update alone never proves credit. Only the Xenon publisher can
+issue a grant. Intake's private scan supplies `submittedAt` in Unix milliseconds
+from the follow's Convex `_creationTime`. Admission creates the report and follow
+in one transaction. The timestamp survives report cleanup and ignores the
+client's `issuedAt`. Only live, acknowledged follows enter the scan. The commit
+rechecks that set, including expiry and revocation.
+
+A promoted or confirmed duplicate report needs a done target, a unique verified
+fix as above and no conflicting `finished` record. Each private change may
+include `landedAt`, the UTC ISO instant from the first-parent commit's committer
+time. All fragments of that merge must agree. Submission must strictly precede
+landing. Only verified channels whose available build was published at or
+after landing and by observation qualify. Missing or contradictory evidence
+earns nothing. Never substitute the ticket date, author date or first observation.
+
+Reconciliation repeats this decision for every active receipt, even when the
+outcome cursor has not moved. Earlier reports with surviving evidence qualify
+on the next run. No expired receipt or missing history is reconstructed.
+The private state keeps a signer identity and channel marker. A changed
+marker reseals the bucket without adding events, resetting expiry or triggering
+a wake. Unchanged inputs produce no extra commit. A correction or lost signer
+removes the grant from the next snapshot. It cannot recall proof already saved.
+
+### Wire format and verification
+
+The optional top-level `contributor` string is inside the authenticated v1
+payload. The exact ASCII bytes signed by Ed25519 are
+
+```text
+feedback-reward/v1:xenon:contributor:<keyId>:<subject>:<channels>
+```
+
+Append a colon and the standard padded Base64 signature (64 bytes before
+encoding). No whitespace or final newline. The key ID has 1–32 ASCII letters,
+digits, underscores or hyphens. The subject is standard padded Base64 of
+SHA-256 over UTF-8 `feedback-contributor/v1`, one LF byte and the receipt's
+65-byte uncompressed public point. Channels are exactly `testflight`, `store`
+or `testflight,store`. The award carries no report, target, build, account,
+contact or device identifier. Deduplicate by subject across reseals, channel
+additions and pin rotations. Never log, display, export or accept pasted proof.
+There is no redemption route.
+
+Call `matchAsync(_:publishers:contributorPins:now:)` or its synchronous overload
+with separately provisioned raw 32-byte Ed25519 public keys by ID. The reader
+requires a fresh authenticated Xenon snapshot, a matching local receipt subject
+and signed channels present on its current available event. A missing, invalid
+or unknown grant leaves the ordinary events usable. Existing readers ignore
+the extra field. Check the installation channel and that the report is still
+followed after suspension before saving proof and advancing the revision.
+Use `FeedbackContributorGrant(restoring:pins:)` only to reverify proof already
+imported into trusted storage. Restoration needs no receipt or network access.
+
+### Synthetic verification and later rollout
+
+Run `pnpm --filter @maudecode/feedback-intake exec vitest run tests/publisher-worker.test.ts -t Contributor`
+and `swift test --filter testContributor`. The publisher tests generate disposable
+Ed25519 pairs in memory. The `reward` vector in [feed-v1.json](../intake/tests/feed-v1.json)
+is a TypeScript publisher envelope for the first synthetic receipt, with both
+release channels and public pins only. Its signing key was discarded.
+
+For a separately approved rollout, first deploy the private intake scan and
+verify the evidence producer preserves `landedAt`. Ship the verifier and pins
+before enabling signing. Provision a dedicated Ed25519 pair outside the
+repository. Mount the optional `contributor` object with a new `keyId` and
+PKCS#8 PEM `privatePem` only in Xenon's publisher config. Keep it separate
+from the publisher's P-256 key. Reload the publisher and verify a controlled
+early and late report, ordinary status, unchanged padding and no extra wake.
+Absence, a wrong key type or unreadable PEM disables issuance. To roll back,
+remove that object and reload. For rotation, ship the next public pin first,
+then switch both signing fields together. Retain trusted previous public pins
+for durable awards beyond feed expiry. Remove a compromised pin explicitly
+and treat its proofs as untrusted.

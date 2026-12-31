@@ -249,6 +249,15 @@ public struct FeedbackUpdateReader: Sendable {
         self.revision = revision
     }
 
+    var contributorSubject: Data? {
+        guard appId == "xenon" else { return nil }
+        return (Data("feedback-contributor/v1\n".utf8) + key.publicKey.x963Representation).feedbackSHA256
+    }
+
+    static func validKeyID(_ id: String) -> Bool {
+        id.wholeMatch(of: /[A-Za-z0-9_-]{1,32}/) != nil
+    }
+
     typealias Publisher = (key: P256.KeyAgreement.PublicKey, info: Data)
 
     func preparedPublishers(_ publishers: [String: Data]) -> [String: Publisher] {
@@ -268,10 +277,7 @@ public struct FeedbackUpdateReader: Sendable {
 
     mutating func open(_ envelope: Envelope, publishers: [String: Publisher]) throws -> Data {
         guard envelope.version == 1, envelope.enc.count == 65,
-              (1...32).contains(envelope.keyId.utf8.count),
-              envelope.keyId.utf8.allSatisfy({ byte in
-                  (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
-              }),
+              Self.validKeyID(envelope.keyId),
               let publisher = publishers[envelope.keyId] else { throw FeedbackRefusal.invalid }
         var recipient = try HPKE.Recipient(
             privateKey: key, ciphersuite: .P256_SHA256_AES_GCM_256, info: publisher.info, encapsulatedKey: envelope.enc,

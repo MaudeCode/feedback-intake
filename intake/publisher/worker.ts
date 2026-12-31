@@ -1,6 +1,7 @@
-import { createHmac, createPrivateKey, createPublicKey } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import {
   appIdPattern,
+  keyIdPattern,
   maxCursorLength,
   maximumDepth,
   maxSignalBuckets,
@@ -31,6 +32,7 @@ export type Config = {
   feedbackToken: string;
   keyId: string;
   privatePem: string;
+  contributor?: { keyId: string; privatePem: string };
   relay: string;
   topic: string;
   signalKey: string;
@@ -72,6 +74,34 @@ async function publisherKey(pem: string) {
       [],
     ),
   };
+}
+
+// A separate, deterministic Ed25519 signature survives deletion of the HPKE receipt.
+// Keep only the pin identity and eligible channels in private reconciliation state.
+function contributorSigner({ appSlug, contributor }: Config) {
+  if (appSlug !== "xenon" || !contributor) return;
+  const { keyId, privatePem } = contributor;
+  if (typeof keyId !== "string" || !keyIdPattern.test(keyId) || typeof privatePem !== "string")
+    return;
+  try {
+    const key = createPrivateKey(privatePem);
+    if (key.asymmetricKeyType !== "ed25519") return;
+    const pin = createPublicKey(key).export({ format: "jwk" }).x;
+    return {
+      id: keyId + ":" + pin,
+      grant(publicKey: string, channels: string) {
+        const subject = createHash("sha256")
+          .update("feedback-contributor/v1\n")
+          .update(Buffer.from(publicKey, "base64url"))
+          .digest("base64");
+        const message = `feedback-reward/v1:xenon:contributor:${keyId}:${subject}:${channels}`;
+        return message + ":" + sign(null, Buffer.from(message), key).toString("base64");
+      },
+    };
+  } catch {
+    // A missing or malformed optional key must not interrupt normal status updates.
+    return;
+  }
 }
 
 export async function publish(
@@ -149,6 +179,7 @@ export async function publish(
     throw new Error("Invalid evidence");
 
   const indexed = indexEvidence(evidence);
+  const signer = contributorSigner(c);
   const { depth } = head;
   const wakes = new Set<string>();
   let awaiting = 0;
@@ -168,7 +199,7 @@ export async function publish(
         throw new Error("Unexpected inbox");
       // Reuse an outcome only when every receipt of this report kept the same one.
       const history = parseHistory(state);
-      const kept = history?.outcome;
+      const kept = history?.outcome?.reportId === inbox.ticketId ? history.outcome : undefined;
       const prior = outcomes.get(inbox.ticketId);
       const same = prior === undefined || JSON.stringify(prior) === JSON.stringify(kept);
       outcomes.set(inbox.ticketId, kept && same ? kept : null);
@@ -269,12 +300,18 @@ export async function publish(
         state,
         events,
         alert: alerts,
+        eligible,
         validUntil,
-      } = reconcile(receipt.history, outcomes.get(inbox.ticketId)!, indexed);
+      } = reconcile(
+        receipt.history,
+        outcomes.get(inbox.ticketId)!,
+        indexed,
+        signer && { submittedAt: receipt.submittedAt, signer: signer.id },
+      );
       changes ||= state !== receipt.state;
       alert ||= !!alerts;
       renew ||= receipt.keyId !== c.keyId || receipt.validUntil !== validUntil;
-      return { inbox, publicKey, expiresAt, state, validUntil, events };
+      return { inbox, publicKey, expiresAt, state, validUntil, events, eligible };
     });
     return { entries, alert, stale: changes || renew };
   }
@@ -292,8 +329,11 @@ export async function publish(
       const [dummies, sealed] = await Promise.all([
         Promise.all(Array.from({ length: slots }, () => dummyFeedbackUpdate(c.keyId))),
         Promise.all(
-          entries.map(async ({ events, ...entry }) => {
-            const payload = Buffer.from(JSON.stringify({ expiresAt: entry.validUntil, events }));
+          entries.map(async ({ events, eligible, ...entry }) => {
+            const contributor = eligible ? signer?.grant(entry.publicKey, eligible) : undefined;
+            const payload = Buffer.from(
+              JSON.stringify({ expiresAt: entry.validUntil, events, contributor }),
+            );
             const envelope = await sealFeedbackUpdate(
               { ...entry, appSlug },
               sender,

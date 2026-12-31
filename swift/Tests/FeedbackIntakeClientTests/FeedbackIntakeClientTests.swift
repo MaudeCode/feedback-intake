@@ -1133,13 +1133,23 @@ extension FeedbackIntakeClientTests {
         let pin: Data
         let keys: [Data]
         let prefixes: [String]
+        struct Reward: Decodable {
+            let publisher: Data
+            let pin: Data
+        }
+        let reward: Reward
     }
 
-    private func feedFixture() throws -> (FeedVector, [[String: Any]]) {
+    private func feedFixture(reward: Bool = false) throws -> (FeedVector, [[String: Any]]) {
         let data = try Data(contentsOf: repositoryRoot.appending(path: "intake/tests/feed-v1.json"))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let vector = try JSONDecoder().decode(FeedVector.self, from: data)
+        if reward {
+            let award = try XCTUnwrap(object["reward"] as? [String: Any])
+            return (vector, [try XCTUnwrap(award["envelope"] as? [String: Any])])
+        }
         let snapshot = try XCTUnwrap(object["snapshot"] as? [String: Any])
-        return (try JSONDecoder().decode(FeedVector.self, from: data), try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]]))
+        return (vector, try XCTUnwrap(snapshot["envelopes"] as? [[String: Any]]))
     }
 }
 
@@ -1343,18 +1353,85 @@ extension FeedbackIntakeClientTests {
 extension FeedbackIntakeClientTests {
     private func sealedEnvelope(
         publisher: P256.KeyAgreement.PrivateKey, recipient: P256.KeyAgreement.PublicKey,
-        keyId: String = "first", revision: UInt32 = 1, payload: Data, padForBucket: Bool = false
+        appId: String = "xenon", keyId: String = "first", revision: UInt32 = 1, payload: Data, padForBucket: Bool = false
     ) throws -> [String: Any] {
         var message = Data(#"{"revision":\#(revision),"payload":"\#(payload.base64EncodedString())"}"#.utf8)
         if padForBucket { message.append(Data(repeating: 0x20, count: 3056 - message.count)) }
         var sender = try HPKE.Sender(
             recipientKey: recipient, ciphersuite: .P256_SHA256_AES_GCM_256,
-            info: Data("feedback-update/v1\nxenon\n\(keyId)".utf8), authenticatedBy: publisher
+            info: Data("feedback-update/v1\n\(appId)\n\(keyId)".utf8), authenticatedBy: publisher
         )
         return [
             "version": 1, "keyId": keyId, "enc": sender.encapsulatedKey.base64EncodedString(),
             "ciphertext": try sender.seal(message).base64EncodedString(),
         ]
+    }
+
+    private func singleBucket(_ envelope: [String: Any], reader: FeedbackUpdateReader) async throws -> FeedbackBuckets {
+        let page = try bucketPage("", envelopes: Array(repeating: envelope, count: 64))
+        let (client, _) = makeClient(transport: RecordedTransport([
+            { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
+        ]))
+        return try await client.feedbackBuckets(for: [reader])
+    }
+
+    func testContributorSnapshotRemainsReadableWithoutRewardSupport() async throws {
+        let (vector, envelopes) = try feedFixture(reward: true)
+        var reader = try FeedbackUpdateReader(privateKey: vector.keys[0], appId: "xenon", after: 0)
+        let buckets = try await singleBucket(envelopes[0], reader: reader)
+        let events = try XCTUnwrap(reader.match(buckets, publishers: ["first": vector.reward.publisher],
+                                                now: Date(timeIntervalSince1970: 1_800_000_000)))
+        XCTAssertEqual(events.last?.channels.map(\.channel), [.testflight, .store])
+        XCTAssertEqual(reader.revision, 1)
+    }
+
+    func testContributorImportsPublisherProofOnceAndRestoresWithoutTheReceipt() async throws {
+        let (vector, envelopes) = try feedFixture(reward: true)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var reader = try FeedbackUpdateReader(privateKey: vector.keys[0], appId: "xenon", after: 0)
+        let buckets = try await singleBucket(envelopes[0], reader: reader)
+        let pins = ["next": vector.reward.pin]
+        let publishers = ["first": vector.reward.publisher]
+        let result = await reader.matchAsync(buckets, publishers: publishers, contributorPins: pins, now: now)
+        let grant = try XCTUnwrap(result?.contributor)
+        XCTAssertEqual(grant.channels, [.testflight, .store])
+        XCTAssertNil(reader.match(buckets, publishers: publishers, contributorPins: pins, now: now))
+        XCTAssertEqual(FeedbackContributorGrant(restoring: grant.proof, pins: pins), grant)
+        XCTAssertNil(FeedbackContributorGrant(restoring: grant.proof, pins: ["next": Data(repeating: 1, count: 32)]))
+        for field in ["feedback-reward/v1", "xenon", "contributor", "testflight,store"] {
+            let changed = grant.proof.replacingOccurrences(of: field, with: "store")
+            XCTAssertNil(FeedbackContributorGrant(restoring: changed, pins: pins))
+        }
+    }
+
+    func testContributorRejectsForeignOrMalformedProofWithoutLosingStatus() async throws {
+        let (vector, envelopes) = try feedFixture(reward: true)
+        var original = try FeedbackUpdateReader(privateKey: vector.keys[0], appId: "xenon", after: 0)
+        let payload = try original.open(JSONSerialization.data(withJSONObject: envelopes[0]),
+                                        publishers: ["first": vector.reward.publisher])
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let proof = try XCTUnwrap(snapshot["contributor"] as? String)
+        let publisher = P256.KeyAgreement.PrivateKey()
+        let wrong = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        for (index, app, award, pin) in [
+            (1, "xenon", proof as Any, vector.reward.pin),
+            (0, "other", proof, vector.reward.pin),
+            (0, "xenon", proof, wrong),
+            (0, "xenon", proof.replacingOccurrences(of: "testflight,store", with: "store"), vector.reward.pin),
+            (0, "xenon", 42, vector.reward.pin),
+        ] {
+            let recipient = try P256.KeyAgreement.PrivateKey(rawRepresentation: vector.keys[index])
+            snapshot["contributor"] = award
+            let envelope = try sealedEnvelope(publisher: publisher, recipient: recipient.publicKey, appId: app,
+                                              payload: JSONSerialization.data(withJSONObject: snapshot), padForBucket: true)
+            var reader = try FeedbackUpdateReader(privateKey: vector.keys[index], appId: app, after: 0)
+            let buckets = try await singleBucket(envelope, reader: reader)
+            let result = try XCTUnwrap(reader.match(buckets, publishers: ["first": publisher.publicKey.x963Representation],
+                                                     contributorPins: ["next": pin], now: Date(timeIntervalSince1970: 1_800_000_000)))
+            XCTAssertEqual(result.events.last?.stage, .available)
+            XCTAssertNil(result.contributor)
+            XCTAssertEqual(reader.revision, 1)
+        }
     }
 
     func testUpdateReaderEnforcesWireAndAuthenticatedMessageBounds() throws {
@@ -1400,12 +1477,8 @@ extension FeedbackIntakeClientTests {
             let snapshot = Data(#"{"expiresAt":1800000001000,"events":[\#(event)]}"#.utf8)
             let envelope = try sealedEnvelope(publisher: publisher, recipient: recipient.publicKey,
                                               payload: snapshot, padForBucket: true)
-            let page = try bucketPage("", envelopes: Array(repeating: envelope, count: 64))
-            let (client, _) = makeClient(transport: RecordedTransport([
-                { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
-            ]))
             var reader = try FeedbackUpdateReader(privateKey: recipient.rawRepresentation, appId: "xenon", after: 0)
-            let buckets = try await client.feedbackBuckets(for: [reader])
+            let buckets = try await singleBucket(envelope, reader: reader)
             let events = reader.match(
                 buckets, publishers: ["first": publisher.publicKey.x963Representation], now: Date(timeIntervalSince1970: 1_800_000_000)
             )

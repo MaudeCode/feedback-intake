@@ -35,6 +35,7 @@ const snapshot = v.object({
   receipts: v.array(
     v.object({
       ...identity,
+      submittedAt: v.number(),
       state: v.optional(v.string()),
       validUntil: v.optional(v.number()),
       keyId: v.optional(v.string()),
@@ -65,17 +66,20 @@ export const scan = internalQuery({
       alert: (stored?.alerted ?? 0) > (head?.signalled ?? 0),
       depth,
       awaiting: rows.filter((r) => !r.inbox).length,
-      receipts: rows.flatMap(({ publicKey, inbox, expiresAt, bucketPublication: p }) =>
-        inbox
-          ? [
-              {
-                publicKey,
-                inbox,
-                expiresAt,
-                ...(p && { state: p.state, validUntil: p.validUntil, keyId: p.envelope.keyId }),
-              },
-            ]
-          : [],
+      receipts: rows.flatMap(
+        ({ _creationTime, publicKey, inbox, expiresAt, bucketPublication: p }) =>
+          inbox
+            ? [
+                {
+                  // The follow and report were admitted in one mutation. The report may be gone.
+                  submittedAt: _creationTime,
+                  publicKey,
+                  inbox,
+                  expiresAt,
+                  ...(p && { state: p.state, validUntil: p.validUntil, keyId: p.envelope.keyId }),
+                },
+              ]
+            : [],
       ),
     };
   },
