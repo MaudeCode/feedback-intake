@@ -1,8 +1,8 @@
-import type { Evidence, Outcome } from "../publisher/milestones";
+import { reconcile, type Evidence, type Outcome } from "../publisher/milestones";
 import * as updates from "../publisher/updates";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
-import { generateKeyPairSync, randomUUID, type ECDH } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, verify, type ECDH } from "node:crypto";
 import { internal } from "../convex/_generated/api";
 import { makeReport, now } from "./intakeFixture";
 import { followRequest, day } from "./followFixture";
@@ -232,6 +232,173 @@ describe("publisher worker", () => {
         },
       ]);
     }
+  });
+
+  async function rewardFeed(count = 1) {
+    const feed = await publisherSetup(count);
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const signer = {
+      keyId: "r".repeat(32),
+      privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    const { evidence, build, backend, devices, pin } = feed;
+    vi.setSystemTime((evidence.observedAt = now + day));
+    build.publishedAt = new Date(now + 5000).toISOString();
+    const snapshots = async () => {
+      const rows = await backend.run((ctx) => ctx.db.query("feedbackFollows").collect());
+      return Promise.all(
+        devices.map(({ key, follow }) => {
+          const row = rows.find((r) => r.publicKey === follow.publicKey)!;
+          return openUpdate(key, pin, row.bucketPublication!.envelope);
+        }),
+      );
+    };
+    return { ...feed, signer, publicKey, snapshots };
+  }
+
+  it("backfills Contributor for early promotions and duplicates without extending or waking", async () => {
+    const { config, signer, publicKey, evidence, run, signals, reads, devices, snapshots, page } =
+      await rewardFeed(2);
+    Object.assign(config, { contributor: signer });
+    await run();
+    const before = await snapshots();
+    expect(before.map((s) => s.payload.contributor)).toEqual([undefined, undefined]);
+    evidence.changes[0].landedAt = new Date(now + 1000).toISOString();
+    vi.setSystemTime(++evidence.observedAt);
+    await run();
+    for (const [i, { payload }] of (await snapshots()).entries()) {
+      expect(payload.contributor).toBeTypeOf("string");
+      const subject = createHash("sha256")
+        .update("feedback-contributor/v1\n")
+        .update(devices[i].key.getPublicKey())
+        .digest("base64");
+      const message = `feedback-reward/v1:xenon:contributor:${signer.keyId}:${subject}:testflight`;
+      const signature = payload.contributor.slice(message.length + 1);
+      expect(payload).toEqual({ ...before[i].payload, contributor: message + ":" + signature });
+      expect(verify(null, Buffer.from(message), publicKey, Buffer.from(signature, "base64"))).toBe(
+        true,
+      );
+    }
+    const unchanged = await page();
+    await run();
+    expect(await page()).toEqual(unchanged);
+    expect(reads).toHaveLength(2);
+    expect(signals).toEqual([wakeAll(1)]);
+  });
+
+  it("denies Contributor without both early submission and a uniquely shipped fix", async () => {
+    const { evidence, outcomes, build } = await rewardFeed();
+    const [done] = outcomes.values();
+    const [change] = evidence.changes;
+    const landed = now + 1000;
+    change.landedAt = new Date(landed).toISOString();
+    const credit = (outcome: Outcome | null, patch: Partial<Evidence> = {}, submittedAt = now) =>
+      reconcile(undefined, outcome, { ...evidence, ...patch }, { submittedAt, signer: "next" })
+        .eligible;
+    expect(credit(done)).toBe("testflight");
+    for (const at of [landed, landed + 1, NaN, 0]) expect(credit(done, {}, at)).toBe("");
+    for (const outcome of [
+      null,
+      { ...done, disposition: "withdrawn" },
+      { ...done, disposition: "closed", reason: "no_action" },
+      { ...done, progress: "open" },
+      { ...done, progress: "in_progress" },
+      { ...done, targetId: randomUUID() },
+    ])
+      expect(credit(outcome)).toBe("");
+    for (const patch of [
+      { appSlug: "other" },
+      { consistent: false },
+      { links: [] },
+      { links: [], finished: [done.targetId!] },
+      { finished: [done.targetId!] },
+      { links: [...evidence.links, ...evidence.links] },
+      { changes: [change, { ...change, anchors: [], landedAt: undefined }] },
+      { changes: [{ ...change, state: "removed" }] },
+      { changes: [{ ...change, landedAt: "not a date" }] },
+      { changes: [{ ...change, builds: [{ ...build, available: false }] }] },
+      { changes: [{ ...change, builds: [{ ...build, hostedAnchors: [] }] }] },
+      { changes: [{ ...change, builds: [build, build] }] },
+      {
+        changes: [
+          {
+            ...change,
+            builds: [
+              { ...build, publishedAt: new Date(evidence.observedAt).toISOString().slice(0, 10) },
+            ],
+          },
+        ],
+      },
+    ])
+      expect(credit(done, patch)).toBe("");
+    change.builds.push({ ...build, channel: "store" });
+    build.publishedAt = new Date(landed - 1).toISOString();
+    expect(credit(done)).toBe("store");
+  });
+
+  it("uses server admission for Contributor even when a late duplicate claims an early clock", async () => {
+    // followRequest always claims 'now'. The server admits both reports after the fix.
+    vi.setSystemTime(now + 2000);
+    const { config, signer, evidence, snapshots, run } = await rewardFeed(2);
+    Object.assign(config, { contributor: signer });
+    const [fix] = evidence.changes;
+    fix.landedAt = new Date(now + 1000).toISOString();
+    await run();
+    const [, late] = await snapshots();
+    expect(late.payload.events.at(-1).stage).toBe("available");
+    expect(late.payload.contributor).toBeUndefined();
+    fix.landedAt = new Date(now + 3000).toISOString();
+    await run();
+    const [, early] = await snapshots();
+    expect(early.payload.contributor).toContain(":testflight:");
+  });
+
+  it("keeps ordinary updates during signer loss and rotates grants without a wake", async () => {
+    const { run, config, signer, evidence, snapshots, signals } = await rewardFeed();
+    evidence.changes[0].landedAt = new Date(now + 1000).toISOString();
+    const synced = async () => {
+      await run();
+      const [{ payload }] = await snapshots();
+      expect(payload.events.at(-1).stage).toBe("available");
+      return payload.contributor;
+    };
+    expect(await synced()).toBeUndefined();
+    Object.assign(config, { contributor: signer });
+    expect(await synced()).toContain(":" + signer.keyId + ":");
+    signer.keyId = "next";
+    expect(await synced()).toContain(":next:");
+    signer.privatePem = config.privatePem;
+    expect(await synced()).toBeUndefined();
+    signer.privatePem = "malformed";
+    expect(await synced()).toBeUndefined();
+    expect(signals).toEqual([wakeAll(1)]);
+  });
+
+  it("fits Contributor and four maximum two-channel events in a padded bucket", async () => {
+    const { backend, run, signer, config, build, evidence, snapshots } = await rewardFeed();
+    const [change] = evidence.changes;
+    change.landedAt = new Date(now + 1000).toISOString();
+    build.version = "12345678.12345678.12345678";
+    build.number = "123456789012.12345678.12345678";
+    change.builds.push({ ...build, channel: "store" });
+    await run();
+    await backend.run(async ({ db }) => {
+      const row = await db.query("feedbackFollows").unique();
+      const publication = row!.bucketPublication!;
+      const history = JSON.parse(publication.state);
+      history.events = Array(4).fill(history.events.at(-1));
+      await db.patch(row!._id, {
+        bucketPublication: { ...publication, state: JSON.stringify(history) },
+      });
+      const head = await db.query("feedbackFeeds").unique();
+      await db.patch(head!._id, { generation: 0xfffffffe });
+    });
+    Object.assign(config, { contributor: signer });
+    await run();
+    const [{ revision, payload }] = await snapshots();
+    expect(revision).toBe(0xffffffff);
+    expect(payload.events).toHaveLength(4);
+    expect(payload.contributor).toContain(":testflight,store:");
   });
 
   it("reseals every slot under a rotated publisher key without waking devices", async () => {

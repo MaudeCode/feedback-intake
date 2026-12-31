@@ -37,6 +37,38 @@ public struct FeedbackMilestone: Codable, Equatable, Sendable {
     }
 }
 
+/// A Xenon Contributor award verified with a dedicated Ed25519 pin.
+/// Persist only the proof. The subject identifies a single receipt across rebuilds and pin changes.
+public struct FeedbackContributorGrant: Sendable, Equatable {
+    public let proof: String
+    public let subject: Data
+    public let channels: [FeedbackMilestone.Release.Channel]
+
+    /// Reverify previously imported proof from trusted local storage, even after forgetting the report.
+    /// For first import use the receipt reader's authenticated match with contributor pins.
+    public init?(restoring proof: String, pins: [String: Data]) {
+        guard proof.utf8.count <= 256 else { return nil }
+        let fields = proof.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 7, fields[0] == "feedback-reward/v1", fields[1] == "xenon",
+              fields[2] == "contributor", FeedbackUpdateReader.validKeyID(fields[3]),
+              let pin = pins[fields[3]], let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pin),
+              let subject = Data(base64Encoded: fields[4]), subject.count == 32,
+              subject.base64EncodedString() == fields[4],
+              let signature = Data(base64Encoded: fields[6]), signature.count == 64,
+              signature.base64EncodedString() == fields[6],
+              key.isValidSignature(signature, for: Data(fields.dropLast().joined(separator: ":").utf8))
+        else { return nil }
+        switch fields[5] {
+        case "testflight": channels = [.testflight]
+        case "store": channels = [.store]
+        case "testflight,store": channels = [.testflight, .store]
+        default: return nil
+        }
+        self.proof = proof
+        self.subject = subject
+    }
+}
+
 /// The current bucket depth and the buckets fetched for local readers. Keep it and pass it
 /// back as `previous` on the next refresh, so unchanged buckets revalidate with 304.
 public struct FeedbackBuckets: Sendable {
@@ -112,6 +144,15 @@ extension FeedbackUpdateReader {
     /// An authenticated snapshot replaces the previous history, including corrections.
     /// Persist revision and history together. Unmatched, stale or invalid input changes neither.
     public mutating func match(_ buckets: FeedbackBuckets, publishers: [String: Data], now: Date = Date()) -> [FeedbackMilestone]? {
+        match(buckets, publishers: publishers, contributorPins: [:], now: now)?.events
+    }
+
+    /// First import requires this receipt and a fresh snapshot. Missing or invalid awards
+    /// never suppress a valid status update. Pins are raw Ed25519 public keys by key ID.
+    public mutating func match(
+        _ buckets: FeedbackBuckets, publishers: [String: Data], contributorPins: [String: Data], now: Date = Date()
+    ) -> (events: [FeedbackMilestone], contributor: FeedbackContributorGrant?)? {
+        struct Reward: Decodable { let contributor: String }
         struct Snapshot: Decodable {
             let expiresAt: Int64
             let events: [FeedbackMilestone]
@@ -125,9 +166,22 @@ extension FeedbackUpdateReader {
                   Double(snapshot.expiresAt) > now.timeIntervalSince1970 * 1000,
                   (1...4).contains(snapshot.events.count), snapshot.events.allSatisfy(\.valid) else { continue }
             self = candidate
-            return snapshot.events
+            if !contributorPins.isEmpty, let subject = contributorSubject,
+               let reward = try? JSONDecoder().decode(Reward.self, from: data),
+               let grant = FeedbackContributorGrant(restoring: reward.contributor, pins: contributorPins),
+               grant.subject == subject, let latest = snapshot.events.last, latest.stage == .available,
+               Set(grant.channels).isSubset(of: latest.channels.map(\.channel)) {
+                return (snapshot.events, grant)
+            }
+            return (snapshot.events, nil)
         }
         return nil
+    }
+
+    public mutating func matchAsync(
+        _ buckets: FeedbackBuckets, publishers: [String: Data], contributorPins: [String: Data], now: Date = Date()
+    ) async -> (events: [FeedbackMilestone], contributor: FeedbackContributorGrant?)? {
+        match(buckets, publishers: publishers, contributorPins: contributorPins, now: now)
     }
 
     /// Match away from the caller's actor, advancing the revision only for a valid snapshot.

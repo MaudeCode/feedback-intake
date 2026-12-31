@@ -31,6 +31,7 @@ export type Evidence = {
   changes: {
     commit: string;
     pr: number | null;
+    landedAt?: string;
     fragment?: string;
     state: string;
     anchors: string[];
@@ -70,7 +71,13 @@ type Channel = Pick<Build, "channel" | "version"> & { build: string; note?: stri
 type Event = { stage: Stage; reason?: string; channels: Channel[] };
 // `outcome` is the lifecycle this history last reconciled, so a run reads only changed ones.
 // `closedAt` is when the current stage settled the report, kept only while it does.
-type History = { revision: number; events: Event[]; outcome?: Outcome; closedAt?: number };
+type History = {
+  revision: number;
+  events: Event[];
+  outcome?: Outcome;
+  closedAt?: number;
+  contributor?: string;
+};
 const sha = /^[a-f0-9]{40}$/u;
 const note = /^note-[a-f0-9]{32}$/u;
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -84,7 +91,7 @@ export function indexEvidence(e: Evidence) {
   for (const change of e.changes)
     for (const build of change.builds) if (build.available) liveChannels.add(build.channel);
 
-  const linksByTargetId = new Map<string, Channel[] | null>();
+  const linksByTargetId = new Map<string, ReturnType<typeof releases>>();
   for (const [id, links] of Map.groupBy(e.links, (link) => link.targetId)) {
     const link = links[0];
     const merge = changesByCommit.get(link.commit) ?? [];
@@ -96,6 +103,7 @@ export function indexEvidence(e: Evidence) {
     linksByTargetId.set(id, matches ? releases(e, link, merge) : null);
   }
   return {
+    appSlug: e.appSlug,
     observedAt: e.observedAt,
     linksByTargetId,
     finishedSet: new Set(e.finished),
@@ -105,11 +113,21 @@ export function indexEvidence(e: Evidence) {
 
 type IndexedEvidence = ReturnType<typeof indexEvidence>;
 
-function releases(
-  e: Evidence,
-  link: Evidence["links"][number],
-  merge: Evidence["changes"],
-): Channel[] | null {
+// Date.parse also accepts partial dates and normalizes impossible calendar days.
+// A grant needs an actual instant. Publication can carry an explicit UTC offset.
+function instant(value: string | null | undefined) {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(value)
+  )
+    return NaN;
+  const day = value.slice(0, 10);
+  const midnight = new Date(day);
+  if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(day)) return NaN;
+  return Date.parse(value);
+}
+
+function releases(e: Evidence, link: Evidence["links"][number], merge: Evidence["changes"]) {
   const { pr, commit, fragment, anchor } = link;
   if (!Number.isSafeInteger(pr) || pr <= 0 || !sha.test(commit) || !sha.test(e.main)) return null;
   // One merge has a record per changelog fragment; the link's fragment, or without one its note,
@@ -128,8 +146,19 @@ function releases(
       : change.state !== "present" || !change.anchors.includes(anchor))
   )
     return null;
-  const channels: Channel[] = [];
-  if (e.consistent !== true || (anchor !== null && !note.test(anchor))) return channels;
+  // Older producers can still prove availability. Credit additionally needs the exact
+  // first-parent instant, consistent across all fragments of this merge.
+  const { landedAt } = change;
+  const landing = typeof landedAt === "string" && landedAt.endsWith("Z") ? instant(landedAt) : NaN;
+  const fix = {
+    channels: [] as Channel[],
+    eligible: [] as Build["channel"][],
+    landing:
+      landing > 0 && landing <= e.observedAt && merge.every((c) => c.landedAt === landedAt)
+        ? landing
+        : NaN,
+  };
+  if (e.consistent !== true || (anchor !== null && !note.test(anchor))) return fix;
   for (const channel of ["testflight", "store"] as const) {
     const live = change.builds.filter((b) => b.channel === channel && b.available === true);
     if (live.length !== 1) continue;
@@ -154,9 +183,10 @@ function releases(
       if (named) release.note = anchor;
       else if (fragment === undefined || !unlisted) continue;
     }
-    channels.push(release);
+    fix.channels.push(release);
+    if (instant(b.publishedAt) >= fix.landing) fix.eligible.push(channel);
   }
-  return channels;
+  return fix;
 }
 
 function milestone(outcome: Outcome | null, e: IndexedEvidence): Event {
@@ -180,10 +210,11 @@ function milestone(outcome: Outcome | null, e: IndexedEvidence): Event {
   if (progress === "in_progress") return simple("inProgress");
   if (progress !== "open" && progress !== "done") return accepted;
   if (progress === "done") {
-    const channels = e.linksByTargetId.get(targetId);
-    if (channels) return { stage: channels.length ? "available" : "fixReady", channels };
+    const fix = e.linksByTargetId.get(targetId);
+    if (fix)
+      return { stage: fix.channels.length ? "available" : "fixReady", channels: fix.channels };
     // A link means an app change, so its target waits for a release instead.
-    if (channels === undefined && e.finishedSet.has(targetId)) return simple("resolved");
+    if (fix === undefined && e.finishedSet.has(targetId)) return simple("resolved");
   }
   return simple(disposition === "promoted" ? "ticketCreated" : "confirmedExisting");
 }
@@ -203,6 +234,7 @@ export function reconcile(
   previous: string | History | undefined,
   outcome: Outcome | null,
   evidence: Evidence | IndexedEvidence,
+  reward?: { submittedAt: number; signer: string },
 ) {
   const e = "linksByTargetId" in evidence ? evidence : indexEvidence(evidence);
   const history: History = (typeof previous === "string" ? parseHistory(previous) : previous) ?? {
@@ -235,6 +267,24 @@ export function reconcile(
   else if (reached) history.events.push(current);
   // Current state always wins. Keep the latest four observations to recover missed changes.
   history.events = history.events.slice(-4);
+  // Re-evaluate even on a cursor hit. A grant change reseals the bucket but never
+  // appends a milestone, changes retention or causes a wake.
+  const target = outcome?.targetId;
+  const fix =
+    current.stage === "available" && target && !e.finishedSet.has(target)
+      ? e.linksByTargetId.get(target)
+      : null;
+  const eligible =
+    e.appSlug === "xenon" &&
+    fix &&
+    reward &&
+    Number.isFinite(reward.submittedAt) &&
+    reward.submittedAt > 0 &&
+    reward.submittedAt < fix.landing
+      ? fix.eligible.join(",")
+      : "";
+  if (eligible && reward) history.contributor = reward.signer + ":" + eligible;
+  else delete history.contributor;
   let state = JSON.stringify(history);
   // Intake stores at most 2000 characters; an oversized outcome is read again each run.
   if (state.length > 1800) {
@@ -244,5 +294,5 @@ export function reconcile(
   const alert = reached && wakes.has(current.stage);
   // Intake stores the same value for a receipt whose report has not been published yet.
   const validUntil = history.closedAt === undefined ? neverExpires : history.closedAt + retention;
-  return { state, events: history.events, alert, validUntil };
+  return { state, events: history.events, alert, validUntil, eligible };
 }
