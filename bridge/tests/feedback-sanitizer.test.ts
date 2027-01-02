@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 import sharp from "sharp";
 import { expect, it, vi } from "vitest";
 
+import { maxOutputBytes } from "../attachments.ts";
 import { createSanitizerServer, forbidden, maxInputBytes } from "../sanitizer.ts";
 import { listen } from "./httpServer.ts";
 import {
@@ -154,6 +155,32 @@ it("re-encodes images without EXIF, GPS, or XMP and fits them inside 2560x2560",
     width: 2560,
     height: 853,
   });
+});
+
+it.each(["png", "jpeg"] as const)("keeps a whole-page %s at its full size", async (format) => {
+  const page = await image(390, 8000).toFormat(format).toBuffer();
+  const result = await kept(page, `image/${format}`);
+  expect(await sharp(result.body).metadata()).toMatchObject({ format, width: 390, height: 8000 });
+});
+
+it("bounds a rotated whole-page capture to 16,777,216 upright pixels", async () => {
+  const page = await image(12_000, 3000).withMetadata({ orientation: 6 }).jpeg().toBuffer();
+  const result = await kept(page, "image/jpeg");
+  expect(await sharp(result.body).metadata()).toMatchObject({ width: 2048, height: 8192 });
+});
+
+// Each input fits maxInputBytes, but re-encoding it at full size does not fit maxOutputBytes.
+const noise = (height: number, channels: 1 | 3) =>
+  sharp(randomBytes(512 * height * channels), { raw: { width: 512, height, channels } });
+
+it.each([
+  ["png", "as a full-size JPEG", noise(12_000, 1).toColourspace("b-w").png(), 12_000],
+  ["jpeg", "at a reduced size", noise(32_768, 3).jpeg({ quality: 70 }), 24_576],
+] as const)("keeps a noisy whole-page %s %s", async (format, _, page, height) => {
+  const result = await kept(await page.toBuffer(), `image/${format}`);
+  expect(result.type).toBe("image/jpeg");
+  expect(result.body.length).toBeLessThanOrEqual(maxOutputBytes);
+  expect(await sharp(result.body).metadata()).toMatchObject({ format: "jpeg", height });
 });
 
 it("drops unsafe or unusable attachments with a fixed reason", async () => {

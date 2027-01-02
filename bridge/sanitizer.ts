@@ -59,32 +59,55 @@ const demuxers: Record<string, string> = {
   "video/webm": "matroska",
 };
 
+const maxImageSide = 2560;
+// An image more than 3 times as long as it is wide is a whole-page screenshot, unreadable once its long side is cut to
+// maxImageSide. Only its area is limited, which also keeps its short side under maxImageSide.
+const maxPagePixels = 16_777_216;
+// libjpeg writes nothing longer.
+const maxJpegSide = 65_500;
+
 // Re-encodes an untrusted image: applies orientation, bounds its size, and drops EXIF, GPS, XMP,
-// ICC and comments, which sharp never copies unless asked.
+// ICC and comments, which sharp never copies unless asked. A page too large to deliver becomes a JPEG, then shrinks
+// until it fits, at worst to the size any other image gets.
 async function sanitizeImage(input: Buffer, contentType: string): Promise<Sanitized> {
   const options = { limitInputPixels: maxInputPixels, failOn: "error" } as const;
-  let pixels: number;
-  let needsResize: boolean;
+  let width: number;
+  let height: number;
   try {
-    const { width, height, format } = await sharp(input, { limitInputPixels: false }).metadata();
+    const { autoOrient, format } = await sharp(input, { limitInputPixels: false }).metadata();
     if (format !== imageFormats[contentType]) throw new Error();
-    pixels = width * height;
-    needsResize = width > 2560 || height > 2560;
+    ({ width, height } = autoOrient);
   } catch {
     throw new Dropped("failed validation");
   }
+  const pixels = width * height;
   checkPixels(pixels);
-  const png = contentType === "image/png";
-  let data: Buffer;
-  try {
-    const pipeline = sharp(input, options).rotate();
-    if (needsResize) pipeline.resize(2560, 2560, { fit: "inside", withoutEnlargement: true });
-    data = await (png ? pipeline.png() : pipeline.jpeg({ quality: 85 })).toBuffer();
-  } catch {
-    throw new Dropped("failed validation");
+  const long = Math.max(width, height);
+  const page = long > 3 * Math.min(width, height);
+  const minScale = Math.min(1, maxImageSide / long);
+  let scale = Math.min(1, Math.sqrt(maxPagePixels / pixels));
+  let png = contentType === "image/png";
+  for (;;) {
+    const scaled = (side: number) => (page ? Math.max(1, Math.floor(side * scale)) : maxImageSide);
+    let data: Buffer;
+    try {
+      const pipeline = sharp(input, options)
+        .rotate()
+        .resize(scaled(width), scaled(height), { fit: "inside", withoutEnlargement: true });
+      data = await (png ? pipeline.png() : pipeline.jpeg({ quality: 85 })).toBuffer();
+    } catch {
+      throw new Dropped("failed validation");
+    }
+    if (data.length <= maxOutputBytes)
+      return { contentType: png ? "image/png" : "image/jpeg", data };
+    if (!page || (!png && scale <= minScale)) throw new Dropped("too large");
+    if (png) {
+      png = false;
+      scale = Math.min(scale, maxJpegSide / long);
+    } else {
+      scale = Math.max(minScale, scale * 0.75);
+    }
   }
-  if (data.length > maxOutputBytes) throw new Dropped("too large");
-  return { contentType: png ? "image/png" : "image/jpeg", data };
 }
 
 // sharp's bundled libvips cannot decode HEVC, so ffmpeg turns a HEIC (an iPhone tile grid, with its
