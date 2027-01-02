@@ -158,7 +158,13 @@ final class FeedbackTokenTests: XCTestCase {
     }
 
     func testAnotherIssuerKeyIsRefusedBeforeAnythingIsSent() async throws {
-        let other = try TokenIntake.SigningKey(keySize: .bits2048, parameters: .RSABSSA_SHA384_PSS_Deterministic)
+        // A key signs only numbers below its modulus, and a blinded message can be anything below the pinned one.
+        // The modulus is followed by the five bytes of the public exponent.
+        let pinnedModulus = vector.issuerPublicKey.suffix(261).prefix(256)
+        var other: TokenIntake.SigningKey
+        repeat {
+            other = try .init(keySize: .bits2048, parameters: .RSABSSA_SHA384_PSS_Deterministic)
+        } while (try? other.blindSignature(for: pinnedModulus)) == nil
         let intake = TokenIntake(signingKey: other)
         let client = intake.client
         let outcome = await deliver("one", client, try attestor(client))
