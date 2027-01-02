@@ -11,12 +11,12 @@ export function attachmentsDisabled(): boolean {
   return process.env.FEEDBACK_ATTACHMENTS_DISABLED?.trim() === "1";
 }
 
-function byteBudgets(appSlug: string, keyId?: string): Budget[] {
+function byteBudgets(appSlug: string, sender?: string): Budget[] {
   return [
-    ...(keyId
+    ...(sender
       ? [
           {
-            key: `feedback-bytes:${appSlug}:key:${keyId}`,
+            key: `feedback-bytes:${appSlug}:${sender}`,
             windowMs: day,
             limit: 50 * megabyte,
           },
@@ -28,13 +28,14 @@ function byteBudgets(appSlug: string, keyId?: string): Budget[] {
 }
 
 // Charge in manifest order against the same transaction snapshot for both intake paths.
+// `sender` names what one report is counted against: its spent token, or an older client's key.
 export async function openMediaBudget(
   ctx: MutationCtx,
   now: number,
   appSlug: string,
-  keyId?: string,
+  sender?: string,
 ) {
-  const budget = await openBudget(ctx, now, byteBudgets(appSlug, keyId));
+  const budget = await openBudget(ctx, now, byteBudgets(appSlug, sender));
   let committed = await storedBytes(ctx);
   return {
     charge(bytes: number) {

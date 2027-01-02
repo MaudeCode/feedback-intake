@@ -7,12 +7,7 @@ import {
   resolveApp,
   resolveTestFlightConfig,
 } from "../lib/apps";
-import {
-  isEnvironmentAllowed,
-  parseKeyId,
-  verifyAssertion,
-  verifyAttestation,
-} from "../lib/appAttest";
+import { parseKeyId, verifyAttestation } from "../lib/appAttest";
 import { appAttestRoot } from "../lib/appAttestRoot";
 import { base64ToBytes, hmacSha256Hex, randomToken, sha256, sha256Hex } from "../lib/crypto";
 import {
@@ -33,7 +28,18 @@ import {
   parseAppleWebhookEvent,
   verifyAppleWebhookSignature,
 } from "../lib/testflight";
-import { bearer, feedbackGate, json, noStoreAction, pathParts, readJsonRequest } from "./shared";
+import { tokenChallengeDigest, tokenIssuers, verifyToken } from "../lib/tokens";
+import { authenticateAssertion } from "./attestation";
+import {
+  bearer,
+  feedbackGate,
+  json,
+  noStoreAction,
+  pathParts,
+  rateLimited,
+  readJsonRequest,
+} from "./shared";
+import { issueTokens } from "./tokens";
 
 const corsHeaders = {
   "access-control-allow-origin": "*",
@@ -106,33 +112,6 @@ function uploadRefusal(status: "unauthorized" | "expired"): Response {
     : json(401, { error: "unauthorized" });
 }
 
-async function authenticateAssertion(
-  ctx: ActionCtx,
-  app: AppDefinition,
-  request: Request,
-  rawBody: Uint8Array,
-): Promise<{ keyId: string; counter: number } | null | undefined> {
-  const keyId = request.headers.get("x-feedback-key-id");
-  const assertionHeader = request.headers.get("x-feedback-assertion")?.trim();
-  if (keyId === null && assertionHeader === undefined) return undefined;
-  if (!keyId || !assertionHeader || !parseKeyId(keyId)) return null;
-  const assertionBytes = base64ToBytes(assertionHeader);
-  if (!assertionBytes) return null;
-  const storedKey = await ctx.runQuery(internal.attest.key, { appSlug: app.appId, keyId });
-  if (!storedKey || !isEnvironmentAllowed(storedKey.environment, app.allowDevelopmentAttest))
-    return null;
-  const pathname = new URL(request.url).pathname;
-  const bodyHash = await sha256(rawBody);
-  const clientData = `POST\n${pathname}\n${bodyHash}`;
-  const counter = await verifyAssertion({
-    assertion: assertionBytes,
-    clientData,
-    publicKey: storedKey.publicKey,
-    appId: storedKey.appleAppId,
-  });
-  return counter === null ? null : { keyId, counter };
-}
-
 export const preflight = noStoreAction(async (_ctx, request) => {
   const parts = pathParts(request);
   if (parts.length === 4 && parts[3] === "feedback") {
@@ -163,6 +142,7 @@ export const postToApp = noStoreAction(async (ctx, request) => {
     return revokeFollow(ctx, request, app);
   if (parts.length === 5 && parts[3] === "attest" && parts[4] === "register")
     return registerKey(ctx, request, app);
+  if (parts.length === 4 && parts[3] === "tokens") return issueTokens(ctx, request, app);
   if (parts.length === 4 && parts[3] === "testflight") return receiveWebhook(ctx, request, app);
 
   return json(404, { error: "not_found" });
@@ -179,17 +159,6 @@ async function revokeFollow(ctx: ActionCtx, request: Request, app: AppDefinition
     verifier: await sha256(secret),
   });
   return json(200, { status: "revoked" });
-}
-
-function rateLimited(retryAfterMs: number, headers?: Record<string, string>) {
-  return json(
-    429,
-    { error: "rate_limited" },
-    {
-      ...headers,
-      "retry-after": String(Math.ceil(retryAfterMs / 1_000)),
-    },
-  );
 }
 
 async function issueChallenge(ctx: ActionCtx, request: Request, app: AppDefinition) {
@@ -250,6 +219,26 @@ async function registerKey(ctx: ActionCtx, request: Request, app: AppDefinition)
   return json(200, { status: "registered" });
 }
 
+/** A one-time token, or the assertion of clients that predate tokens. `null` when either is refused. */
+async function authenticateReport(
+  ctx: ActionCtx,
+  app: AppDefinition,
+  request: Request,
+  rawBody: Uint8Array,
+) {
+  const value = request.headers.get("x-feedback-token");
+  const attested = await authenticateAssertion(ctx, app, request, rawBody);
+  if (value === null) return attested && { attested };
+  // A key identifier beside a token would undo the token.
+  if (attested !== undefined) return null;
+  const token = await verifyToken(
+    value,
+    await tokenIssuers(app.appId),
+    await tokenChallengeDigest(app.appId),
+  );
+  return token && { token };
+}
+
 async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefinition) {
   const headers = corsHeaders;
   const body = await readJsonRequest(
@@ -276,20 +265,19 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
   const report = parseFeedbackReport(plain);
   if (!report) return json(400, { error: "invalid_feedback" }, headers);
 
-  const attested = await authenticateAssertion(ctx, app, request, raw);
+  const proof = await authenticateReport(ctx, app, request, raw);
   if (
-    attested === null ||
-    (split.diagnostics && !attested) ||
-    (follow && (!attested || report.client.platform !== "ios"))
+    proof === null ||
+    (split.diagnostics && !proof) ||
+    (follow && (!proof || report.client.platform !== "ios"))
   ) {
     return json(401, { error: "unauthorized" }, headers);
   }
 
-  const anonymous = isAnonymousReport(
-    app,
-    attested ? "verified" : "unverified",
-    report.client.platform,
-  );
+  // A token carries no identity, so its report keeps none, whatever the app's configuration.
+  const anonymous =
+    (proof !== undefined && "token" in proof) ||
+    isAnonymousReport(app, proof ? "verified" : "unverified", report.client.platform);
   if (!anonymous && !report.installId) {
     return json(400, { error: "invalid_feedback" }, headers);
   }
@@ -311,7 +299,7 @@ async function submitFeedback(ctx: ActionCtx, request: Request, app: AppDefiniti
       ? { legacyPayloadHash: await sha256(JSON.stringify(report) + diagnosticsText) }
       : {}),
     ...(anonymous ? {} : { installHash: await sha256(report.installId!) }),
-    ...(attested ? { attested } : await clientAddress(request)),
+    ...(proof ?? (await clientAddress(request))),
     uploadTokenHashes: await Promise.all(uploadTokens.map((token) => sha256Hex(token))),
     attachmentsDisabled: attachmentsDisabled(),
     now: Date.now(),

@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import FeedbackIntakeClient
 
-private final class InMemoryKeyStore: FeedbackKeyStore, @unchecked Sendable {
+final class InMemoryKeyStore: FeedbackKeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: String] = [:]
 
@@ -25,7 +25,7 @@ private final class InMemoryKeyStore: FeedbackKeyStore, @unchecked Sendable {
     }
 }
 
-private final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendable {
+final class FakeDeviceAttestation: DeviceAttestation, @unchecked Sendable {
     private let lock = NSLock()
     let isSupported: Bool
     var generatedKeys: [String] = []

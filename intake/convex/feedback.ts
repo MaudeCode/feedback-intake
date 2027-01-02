@@ -11,6 +11,7 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import releaseInfo from "./releaseInfo.json";
+import { assertionValidator, unreplayedKey } from "./attest";
 import { consumeBudget, type Budget } from "./lib/budget";
 import {
   addStoredBytes,
@@ -117,7 +118,8 @@ export const submit = internalMutation({
     uploadTokenHashes: v.array(v.string()),
     attachmentsDisabled: v.boolean(),
     now: v.number(),
-    attested: v.optional(v.object({ keyId: v.string(), counter: v.number() })),
+    token: v.optional(v.object({ issuerKeyId: v.string(), nonce: v.string() })),
+    attested: v.optional(assertionValidator),
   },
   returns: v.union(
     v.object({
@@ -132,24 +134,30 @@ export const submit = internalMutation({
     v.object({ status: v.literal("diagnostics_disabled") }),
   ),
   handler: async (ctx, args) => {
-    const { appSlug } = args;
+    const { appSlug, token } = args;
     if (args.attested) {
-      const key = await ctx.db
-        .query("attestKeys")
-        .withIndex("by_app_and_key_id", (query) =>
-          query.eq("appSlug", appSlug).eq("keyId", args.attested!.keyId),
-        )
-        .unique();
-      if (!key || args.attested.counter <= key.counter || args.follow?.publicKey === key.publicKey)
+      const key = await unreplayedKey(ctx, appSlug, args.attested);
+      if (!key || args.follow?.publicKey === key.publicKey)
         return { status: "unauthorized" as const };
       await ctx.db.patch(key._id, { counter: args.attested.counter });
     }
-    if (args.diagnosticReports && !args.attested) return { status: "unauthorized" as const };
+    const spent =
+      token &&
+      (await ctx.db
+        .query("spentTokens")
+        .withIndex("by_issuer_and_nonce", (q) =>
+          q.eq("issuerKeyId", token.issuerKeyId).eq("nonce", token.nonce),
+        )
+        .unique());
+    if (spent && spent.requestId !== args.report.requestId)
+      return { status: "unauthorized" as const };
+    const verified = Boolean(args.attested || token);
+    if (args.diagnosticReports && !verified) return { status: "unauthorized" as const };
     const { installHash } = args;
-    if (!args.attested && !installHash) return { status: "unauthorized" as const };
+    if (!verified && !installHash) return { status: "unauthorized" as const };
 
     const { follow } = args;
-    if (follow && (!args.attested || args.report.client.platform !== "ios"))
+    if (follow && (!verified || args.report.client.platform !== "ios"))
       return { status: "unauthorized" as const };
     const prior = await followFor(ctx, appSlug, args.report.requestId);
     const manifest = args.report.attachments;
@@ -185,6 +193,16 @@ export const submit = internalMutation({
         return { status: "idempotency_conflict" as const };
       return { status: "accepted" as const, reportId: prior.reportId, follow: "accepted" as const };
     }
+    // The report aged out, but its token still names it. Never file it again.
+    if (spent) {
+      if (spent.payloadHash !== args.payloadHash)
+        return { status: "idempotency_conflict" as const };
+      return {
+        status: "accepted" as const,
+        reportId: spent.reportId,
+        follow: follow ? ("withoutFollow" as const) : undefined,
+      };
+    }
     const enabled = follow && resolveApp(appSlug)?.allowFollowing;
     // Bound first admission, not authenticated recovery of an existing report.
     if (follow && (follow.issuedAt < args.now - day || follow.issuedAt > args.now + 5 * 60_000))
@@ -198,15 +216,24 @@ export const submit = internalMutation({
         return { status: "idempotency_conflict" as const };
     }
 
-    const tier = args.attested ? ("verified" as const) : ("unverified" as const);
+    const tier = verified ? ("verified" as const) : ("unverified" as const);
     const perAppGlobal: Budget = { key: `feedback:${appSlug}:global`, windowMs: day, limit: 500 };
     const globalAll: Budget = { key: "feedback:all:global", windowMs: day, limit: 2_000 };
     const budget = await consumeBudget(
       ctx,
       args.now,
-      args.attested
+      verified
         ? [
-            { key: `feedback:${appSlug}:key:${args.attested.keyId}`, windowMs: hour, limit: 10 },
+            // A token was already counted against its key when it was issued.
+            ...(args.attested
+              ? [
+                  {
+                    key: `feedback:${appSlug}:key:${args.attested.keyId}`,
+                    windowMs: hour,
+                    limit: 10,
+                  },
+                ]
+              : []),
             perAppGlobal,
             globalAll,
           ]
@@ -232,8 +259,13 @@ export const submit = internalMutation({
     if (diagnosticBytes && args.attachmentsDisabled)
       return { status: "diagnostics_disabled" as const };
     const media =
-      diagnosticBytes || (args.attested && manifest?.length && !args.attachmentsDisabled)
-        ? await openMediaBudget(ctx, args.now, appSlug, args.attested?.keyId)
+      diagnosticBytes || (verified && manifest?.length && !args.attachmentsDisabled)
+        ? await openMediaBudget(
+            ctx,
+            args.now,
+            appSlug,
+            token ? `token:${token.nonce}` : `key:${args.attested!.keyId}`,
+          )
         : null;
     if (diagnosticBytes && media) {
       const diagBudget = media.charge(diagnosticBytes);
@@ -274,6 +306,14 @@ export const submit = internalMutation({
       createdAt: args.now,
       queuedAt: args.now,
     });
+    if (token) {
+      await ctx.db.insert("spentTokens", {
+        ...token,
+        requestId: args.report.requestId,
+        payloadHash: args.payloadHash,
+        reportId,
+      });
+    }
 
     if (follow && enabled) {
       const bucket = await bucketKey(follow.publicKey);

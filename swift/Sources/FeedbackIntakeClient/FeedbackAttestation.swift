@@ -85,6 +85,20 @@ public struct KeychainFeedbackKeyStore: FeedbackKeyStore {
     }
 }
 
+extension FeedbackKeyStore {
+    /// A locked Keychain throws: it is not a missing value, so nothing may replace what it holds.
+    func loadUnlocked(_ key: String) throws -> String? {
+        if let keychain = self as? KeychainFeedbackKeyStore { return try keychain.load(key) }
+        return string(forKey: key)
+    }
+
+    /// `set` cannot report a failed write, so read the value back.
+    func setVerified(_ value: String, forKey key: String) throws {
+        set(value, forKey: key)
+        guard string(forKey: key) == value else { throw FeedbackRefusal.unavailable }
+    }
+}
+
 /// Explicit opt-in for clients still using `UserDefaults`.
 public final class UserDefaultsFeedbackKeyStore: FeedbackKeyStore, @unchecked Sendable {
     private let defaults: UserDefaults
@@ -142,7 +156,12 @@ actor SubmissionGate {
     }
 }
 
-/// Registers one App Attest key per `(origin, appId)` install and signs each feedback submission.
+/// Registers one App Attest key per `(origin, appId)` install and vouches for each feedback submission.
+///
+/// With a `tokenIssuer`, the key only signs requests for one-time tokens and each report spends one, so the
+/// intake cannot link two reports from one install. Call `refillTokens()` at launch. Without one, every
+/// report carries the key's identifier, which the intake accepts only until the date in
+/// `docs/one-time-tokens.md`.
 public final class FeedbackAttestor: Sendable {
     public struct UnsupportedError: Error, Equatable, Sendable {
         public init() {}
@@ -155,39 +174,76 @@ public final class FeedbackAttestor: Sendable {
     private let client: FeedbackClient
     private let keyStore: any FeedbackKeyStore
     private let storageKey: String
+    private let tokens: FeedbackTokenStock?
     private let submissions = SubmissionGate()
 
     public init(
         device: any DeviceAttestation = AppleDeviceAttestation(),
         client: FeedbackClient,
-        keyStore: any FeedbackKeyStore = KeychainFeedbackKeyStore()
+        keyStore: any FeedbackKeyStore = KeychainFeedbackKeyStore(),
+        tokenIssuer: FeedbackTokenIssuer? = nil
     ) {
         self.device = device
         self.client = client
         self.keyStore = keyStore
         let host = client.endpoint.origin.host ?? "default"
         self.storageKey = "feedbackAttestKey.\(client.endpoint.appId).\(host)"
+        self.tokens = tokenIssuer.map {
+            FeedbackTokenStock(issuer: $0, appId: client.endpoint.appId, keyStore: keyStore,
+                               storageKey: "feedbackTokens.\(client.endpoint.appId).\(host)")
+        }
     }
 
     public func headers(for body: Data) async throws -> [String: String] {
-        try await withAssertion(for: body) { $0 }
+        try await withCredential(for: body) { $0 }
+    }
+
+    /// Fetches a batch of tokens when few are left. Call it at launch, or at another moment that has nothing to
+    /// do with reporting: a fetch beside a report would let its time and address pair the two.
+    public func refillTokens() async throws {
+        try await tokens?.refill(using: issueTokens)
+    }
+
+    private func issueTokens(_ body: Data) async throws -> Data {
+        let path = client.endpoint.tokensPath
+        let headers = try await makeHeaders(for: body, path: path)
+        do {
+            return try await client.sendRequest("POST", path, body: body, headers: headers, expecting: 200).0
+        } catch FeedbackRefusal.unverified {
+            forget()
+            throw FeedbackRefusal.unverified
+        }
+    }
+
+    /// The intake refused this credential. A refused token says nothing about the attested key.
+    func discardCredential(for body: Data) async {
+        if tokens == nil { forget() } else { await releaseToken(for: body) }
+    }
+
+    /// The report is settled, so no retry needs its token again.
+    func releaseToken(for body: Data) async {
+        await tokens?.release(body)
     }
 
     // Keep registration, signing and the POST response in the same turn. Intake
     // rejects a lower assertion counter even if it belongs to a different report.
-    func withAssertion<T: Sendable>(
+    func withCredential<T: Sendable>(
         for body: Data, operation: @Sendable ([String: String]) async -> T
     ) async throws -> T {
-        try await submissions.run(for: storageKey) { _ in
-            let headers = try await self.makeHeaders(for: body)
+        if let tokens {
+            let token = try await tokens.token(for: body, using: issueTokens)
+            return await operation([FeedbackTokenStock.header: token.feedbackBase64URL])
+        }
+        return try await submissions.run(for: storageKey) { _ in
+            let headers = try await self.makeHeaders(for: body, path: client.endpoint.feedbackPath)
             return await operation(headers)
         }
     }
 
-    private func makeHeaders(for body: Data) async throws -> [String: String] {
+    private func makeHeaders(for body: Data, path: String) async throws -> [String: String] {
         guard device.isSupported else { throw UnsupportedError() }
         let keyId = try await registeredKey()
-        let clientData = ["POST", client.endpoint.feedbackPath, body.feedbackSHA256.feedbackBase64URL].joined(separator: "\n")
+        let clientData = ["POST", path, body.feedbackSHA256.feedbackBase64URL].joined(separator: "\n")
         do {
             let assertion = try await device.generateAssertion(keyId, clientDataHash: Data(clientData.utf8).feedbackSHA256)
             return [
@@ -212,14 +268,10 @@ public final class FeedbackAttestor: Sendable {
     }
 
     private func registeredKey() async throws -> String {
-        // A locked Keychain is not a missing key. Avoid registering a replacement.
-        let stored: String?
-        if let keychain = keyStore as? KeychainFeedbackKeyStore {
-            stored = try keychain.load(storageKey)
+        let stored = try keyStore.loadUnlocked(storageKey)
+        if keyStore is KeychainFeedbackKeyStore {
             // Discard the old backed-up identifier without importing it onto a restored device.
             UserDefaults.standard.removeObject(forKey: storageKey)
-        } else {
-            stored = keyStore.string(forKey: storageKey)
         }
         if let existing = stored, !existing.isEmpty {
             return existing
@@ -228,9 +280,8 @@ public final class FeedbackAttestor: Sendable {
         let challenge = try await client.challenge()
         let attestation = try await device.attestKey(keyId, clientDataHash: Data(challenge.utf8).feedbackSHA256)
         try await client.register(keyId: keyId, challenge: challenge, attestation: attestation)
-        keyStore.set(keyId, forKey: storageKey)
         // Do not submit a report if a retry would lose its signing identity.
-        guard keyStore.string(forKey: storageKey) == keyId else { throw FeedbackRefusal.unavailable }
+        try keyStore.setVerified(keyId, forKey: storageKey)
         return keyId
     }
 }

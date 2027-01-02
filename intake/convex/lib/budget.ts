@@ -13,9 +13,10 @@ export async function consumeBudget(
   ctx: MutationCtx,
   now: number,
   budgets: readonly Budget[],
+  cost = 1,
 ): Promise<{ ok: true } | { ok: false; retryAfterMs: number }> {
   const batch = await openBudget(ctx, now, budgets);
-  const result = batch.charge(1);
+  const result = batch.charge(cost);
   if (result.ok) await batch.commit();
   return result;
 }

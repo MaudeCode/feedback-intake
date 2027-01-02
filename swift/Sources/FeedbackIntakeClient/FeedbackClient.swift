@@ -53,6 +53,7 @@ public struct FeedbackEndpoint: Equatable, Sendable {
     public var challengePath: String { "\(appPath)/attest/challenge" }
     public var registerPath: String { "\(appPath)/attest/register" }
     public var feedbackPath: String { "\(appPath)/feedback" }
+    var tokensPath: String { "\(appPath)/tokens" }
 
     /// Keep the identifier in one path segment. An invalid index has no path.
     public func attachmentPath(reportId: String, index: Int) -> String {
@@ -227,12 +228,12 @@ public struct FeedbackClient: Sendable {
             // Only an attempted POST can introduce uncertainty or trigger a retry.
             let submission: Result<FeedbackAcceptedResponse, Error>
             do {
-                submission = try await attestor.withAssertion(for: body) { headers in
+                submission = try await attestor.withCredential(for: body) { headers in
                     do {
                         return .success(try await submit(body, headers: headers))
                     } catch {
                         // Invalidate before the next waiting submission reads the key.
-                        if error as? FeedbackRefusal == .unverified { attestor.forget() }
+                        if error as? FeedbackRefusal == .unverified { await attestor.discardCredential(for: body) }
                         return .failure(error)
                     }
                 }
@@ -260,6 +261,7 @@ public struct FeedbackClient: Sendable {
                 case .some(let supported):
                     status = supported ? (accepted.follow ?? .unsupported) : .unsupported
                 }
+                await attestor.releaseToken(for: body)
                 return .confirmed(FeedbackConfirmation(reportId: accepted.reportId, droppedAttachments: dropped, follow: status))
             } catch FeedbackRefusal.conflict {
                 return .conflict

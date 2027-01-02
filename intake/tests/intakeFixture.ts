@@ -34,6 +34,8 @@ beforeEach(async () => {
   vi.stubEnv("APP_ATTEST_ALLOW_DEVELOPMENT", undefined);
   trustAuthority(authority);
   vi.stubEnv("FEEDBACK_ATTACHMENTS_DISABLED", undefined);
+  vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_XENON", undefined);
+  vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_LEONIDA", undefined);
 });
 
 export function trustAuthority(issuer: Authority) {
@@ -109,24 +111,28 @@ export async function registerDevice(
     appId: appleAppId,
   });
   expect((await register()).status).toBe(200);
+  /** POST signed by the attested key, as clients that predate tokens also send their reports. */
+  async function post(route: string, payload: unknown, headers: Record<string, string> = {}) {
+    const body = JSON.stringify(payload);
+    const path = `/v1/apps/${appSlug}/${route}`;
+    const bodyHash = createHash("sha256").update(body).digest("base64url");
+    const assertion = await device.assert(`POST\n${path}\n${bodyHash}`, { appId: appleAppId });
+    return await backend.fetch(path, {
+      method: "POST",
+      headers: {
+        "x-feedback-key-id": device.keyId,
+        ...headers,
+        "content-type": "application/json",
+        "x-feedback-assertion": assertion,
+      },
+      body,
+    });
+  }
   return {
     device,
-    async submit(payload: unknown, headers: Record<string, string> = {}) {
-      const body = JSON.stringify(payload);
-      const path = `/v1/apps/${appSlug}/feedback`;
-      const bodyHash = createHash("sha256").update(body).digest("base64url");
-      const assertion = await device.assert(`POST\n${path}\n${bodyHash}`, { appId: appleAppId });
-      return await backend.fetch(path, {
-        method: "POST",
-        headers: {
-          "x-feedback-key-id": device.keyId,
-          ...headers,
-          "content-type": "application/json",
-          "x-feedback-assertion": assertion,
-        },
-        body,
-      });
-    },
+    post,
+    submit: (payload: unknown, headers?: Record<string, string>) =>
+      post("feedback", payload, headers),
   };
 }
 
