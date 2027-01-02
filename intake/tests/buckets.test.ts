@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { depthFor } from "../convex/lib/feed";
+import { depthFor } from "../publisher/contract";
 import { dummyFeedbackUpdate } from "../publisher/updates";
 import { createHash } from "node:crypto";
 import { internal } from "../convex/_generated/api";

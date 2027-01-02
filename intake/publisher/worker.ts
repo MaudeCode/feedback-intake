@@ -1,6 +1,15 @@
-import { createHash, createHmac, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  sign,
+  verify,
+  type KeyObject,
+} from "node:crypto";
 import {
   appIdPattern,
+  depthFor,
   keyIdPattern,
   maxCursorLength,
   maximumDepth,
@@ -32,6 +41,8 @@ export type Config = {
   feedbackToken: string;
   keyId: string;
   privatePem: string;
+  // Retired publisher points (base64, uncompressed) by key ID, whose signed depths stay valid.
+  previousKeys?: Record<string, string>;
   contributor?: { keyId: string; privatePem: string };
   relay: string;
   topic: string;
@@ -73,6 +84,34 @@ async function publisherKey(pem: string) {
       true,
       [],
     ),
+  };
+}
+
+// Signs with the key readers already pin. The message prefix keeps this use apart from HPKE.
+function depthSigner({ appSlug, keyId, privatePem, previousKeys = {} }: Config) {
+  const privateKey = createPrivateKey(privatePem);
+  const keys = new Map<string, KeyObject>();
+  for (const [id, pin] of Object.entries(previousKeys)) {
+    const point = Buffer.from(pin, "base64");
+    const [x, y] = [point.subarray(1, 33), point.subarray(33)].map((n) => n.toString("base64url"));
+    keys.set(id, createPublicKey({ key: { kty: "EC", crv: "P-256", x, y }, format: "jwk" }));
+  }
+  keys.set(keyId, createPublicKey(privateKey));
+  const dsaEncoding = "ieee-p1363";
+  const message = (generation: number, depth: number) =>
+    Buffer.from(`feedback-depth/v1:${appSlug}:${generation}:${depth}`);
+  return {
+    sign(generation: number, depth: number) {
+      const key = { key: privateKey, dsaEncoding } as const;
+      const signature = sign("sha256", message(generation, depth), key).toString("base64");
+      return { keyId, signature };
+    },
+    /** Whether this publisher signed it: intake only stores the signature, so never trust it. */
+    signed({ depth, generation, keyId: id, signature }: NonNullable<Scan["signedDepth"]>) {
+      const key = keys.get(id);
+      const bytes = Buffer.from(signature, "base64");
+      return !!key && verify("sha256", message(generation, depth), { key, dsaEncoding }, bytes);
+    },
   };
 }
 
@@ -180,42 +219,67 @@ export async function publish(
 
   const indexed = indexEvidence(evidence);
   const signer = contributorSigner(c);
-  const { depth } = head;
-  const wakes = new Set<string>();
-  let awaiting = 0;
-  // Keep just the work needed after fetching outcomes. Committed empty buckets
-  // contribute to wakes and awaiting, but need no further processing.
-  const outcomes = new Map<string, Outcome | null>();
-  async function collect(prefix: string) {
-    const bucket = depth ? await scan(prefix) : head;
-    if (bucket.depth !== depth || bucket.generation !== head.generation)
-      throw new Error("Feed changed during scan");
-    awaiting += bucket.awaiting;
-    if (bucket.alert) wakes.add(prefix);
-    if (bucket.committed && !bucket.receipts.length) return;
-    const receipts = bucket.receipts.map((receipt) => {
-      const { inbox, state } = receipt;
-      if (inbox.kanvilProjectId !== inboxId || !uuid.test(inbox.ticketId))
-        throw new Error("Unexpected inbox");
-      // Reuse an outcome only when every receipt of this report kept the same one.
-      const history = parseHistory(state);
-      const kept = history?.outcome?.reportId === inbox.ticketId ? history.outcome : undefined;
-      const prior = outcomes.get(inbox.ticketId);
-      const same = prior === undefined || JSON.stringify(prior) === JSON.stringify(kept);
-      outcomes.set(inbox.ticketId, kept && same ? kept : null);
-      return { ...receipt, history };
-    });
-    return { prefix, committed: bucket.committed, receipts };
+  const depths = depthSigner(c);
+  const vouched = head.signedDepth && depths.signed(head.signedDepth) ? head.signedDepth : null;
+  async function scanFeed(depth: number) {
+    // The next commit signs the depth unless the active key already has.
+    const unsigned = vouched?.depth !== depth || vouched.keyId !== c.keyId;
+    const wakes = new Set<string>();
+    // Distinct receipts that belong to their bucket, whatever intake says the population is.
+    const population = new Set<string>();
+    let awaiting = 0;
+    // Keep just the work needed after fetching outcomes. Committed empty buckets
+    // contribute to wakes and awaiting, but need no further processing once the depth is signed.
+    const outcomes = new Map<string, Outcome | null>();
+    async function collect(prefix: string) {
+      const bucket = depth ? await scan(prefix) : head;
+      if (bucket.depth !== depth || bucket.generation !== head.generation)
+        throw new Error("Feed changed during scan");
+      awaiting += bucket.awaiting;
+      if (bucket.alert) wakes.add(prefix);
+      for (const key of [...bucket.awaitingKeys, ...bucket.receipts.map((r) => r.publicKey)]) {
+        const digest = createHash("sha256").update(Buffer.from(key, "base64url")).digest();
+        const bits = digest.readUInt32BE().toString(2).padStart(32, "0");
+        if (bits.startsWith(prefix)) population.add(digest.toString("hex"));
+      }
+      if (bucket.committed && !bucket.receipts.length && !unsigned) return;
+      const receipts = bucket.receipts.map((receipt) => {
+        const { inbox, state } = receipt;
+        if (inbox.kanvilProjectId !== inboxId || !uuid.test(inbox.ticketId))
+          throw new Error("Unexpected inbox");
+        // Reuse an outcome only when every receipt of this report kept the same one.
+        const history = parseHistory(state);
+        const kept = history?.outcome?.reportId === inbox.ticketId ? history.outcome : undefined;
+        const prior = outcomes.get(inbox.ticketId);
+        const same = prior === undefined || JSON.stringify(prior) === JSON.stringify(kept);
+        outcomes.set(inbox.ticketId, kept && same ? kept : null);
+        return { ...receipt, history };
+      });
+      return { prefix, committed: bucket.committed, receipts };
+    }
+    const pending: NonNullable<Awaited<ReturnType<typeof collect>>>[] = [];
+    const count = 2 ** depth;
+    const batchSize = 256;
+    for (let start = 0; start < count; start += batchSize) {
+      const prefixes = Array.from({ length: Math.min(count - start, batchSize) }, (_, i) =>
+        depth ? (start + i).toString(2).padStart(depth, "0") : "",
+      );
+      for (const bucket of await pool(prefixes, collect)) if (bucket) pending.push(bucket);
+    }
+    // Depth never shrinks, so one this publisher already signed stays justified.
+    const justified = depthFor(population.size, vouched?.depth ?? 0);
+    return { depth, unsigned, wakes, awaiting, outcomes, pending, justified };
   }
-  type Bucket = NonNullable<Awaited<ReturnType<typeof collect>>>;
-  const pending: Bucket[] = [];
-  const count = 2 ** depth;
-  const batchSize = 256;
-  for (let start = 0; start < count; start += batchSize) {
-    const prefixes = Array.from({ length: Math.min(count - start, batchSize) }, (_, i) =>
-      depth ? (start + i).toString(2).padStart(depth, "0") : "",
-    );
-    for (const bucket of await pool(prefixes, collect)) if (bucket) pending.push(bucket);
+  let feed = await scanFeed(head.depth);
+  // Intake estimates the population. Grow only as deep as the receipts themselves justify.
+  if (feed.depth > feed.justified && feed.depth > head.readerDepth)
+    feed = await scanFeed(Math.max(feed.justified, head.readerDepth));
+  const { depth, wakes, awaiting, outcomes, pending } = feed;
+  let { unsigned } = feed;
+  if (unsigned && depth > feed.justified) {
+    // Readers that need no signature still get their updates.
+    console.warn("Feedback depth not signed; too few receipts justify it");
+    unsigned = false;
   }
   // A rejected credential invalidates the entire run, including the full-read fallback.
   const unauthorized = new Error("Lifecycle unavailable");
@@ -290,7 +354,7 @@ export async function publish(
     if (![403, 404].includes(res.status)) throw new Error("Lifecycle unavailable");
     return null;
   }
-  function reseal(receipts: Bucket["receipts"]) {
+  function reseal(receipts: (typeof pending)[number]["receipts"]) {
     let changes = false,
       renew = false,
       alert = false;
@@ -322,8 +386,10 @@ export async function publish(
     while (pending.length) {
       const { prefix, receipts, committed } = pending.pop()!;
       const { entries, alert, stale } = reseal(receipts);
-      if (!stale && committed) continue;
+      if (!stale && committed && !unsigned) continue;
       const revision = ++generation;
+      const depthSignature = unsigned ? depths.sign(revision, depth) : undefined;
+      unsigned = false;
       publisher ??= { keyId: c.keyId, key: await publisherKey(c.privatePem) };
       const sender = publisher;
       const [dummies, sealed] = await Promise.all([
@@ -349,6 +415,7 @@ export async function publish(
         generation: revision,
         observedAt,
         bucket: prefix,
+        depthSignature,
         changes: alert,
         dummies,
         entries: sealed,

@@ -76,25 +76,48 @@ public struct FeedbackBuckets: Sendable {
     /// its 256-entry read limit. That page is 1,092,147 JSON bytes: 256 envelopes of 4,265 bytes
     /// (a 32-character key ID) and a 24-bit bucket name. The default transport's bound adds 3.5 KiB.
     static let pageLimit = 1070 * 1024
-    public let depth: Int
+    public var depth: Int { head.depth }
+    fileprivate let head: SignedDepth
     fileprivate let tag: String?
     fileprivate typealias Page = (tag: String?, envelopes: [FeedbackUpdateReader.Envelope])
     fileprivate let pages: [String: Page]
 }
 
+/// The feed's depth, signed by the publisher at `generation`. A depth the receipts do not justify
+/// would make a bucket prefix name its receipt, so the intake's word alone is never enough.
+private struct SignedDepth: Decodable, Sendable {
+    let depth: Int
+    let generation: UInt32
+    let keyId: String
+    let signature: Data
+
+    func isValid(appId: String, publishers: [String: Data]) -> Bool {
+        guard (0...24).contains(depth), let pin = publishers[keyId],
+              let key = try? P256.Signing.PublicKey(x963Representation: pin),
+              let signature = try? P256.Signing.ECDSASignature(rawRepresentation: signature) else { return false }
+        return key.isValidSignature(signature, for: Data("feedback-depth/v1:\(appId):\(generation):\(depth)".utf8))
+    }
+}
+
 extension FeedbackClient {
     /// Fetches the depth, then only the buckets of `readers` at it. A bucket not yet committed
-    /// at a new depth (HTTP 409) is left out until the next refresh.
-    public func feedbackBuckets(for readers: [FeedbackUpdateReader], previous: FeedbackBuckets? = nil) async throws -> FeedbackBuckets {
-        struct Depth: Decodable { let depth: Int }
+    /// at a new depth (HTTP 409) is left out until the next refresh. `publishers` are the pins
+    /// `match` takes. Throws `.invalid` before any bucket request, leaving `previous` usable, when
+    /// none of them signed the depth for this app or the signature is older than `previous`.
+    public func feedbackBuckets(
+        for readers: [FeedbackUpdateReader], publishers: [String: Data], previous: FeedbackBuckets? = nil
+    ) async throws -> FeedbackBuckets {
         struct Page: Decodable {
             let bucket: String
             let envelopes: [FeedbackUpdateReader.Envelope]
         }
         let root = try endpoint.bucketsPath()
-        guard let head = try await feedGet(root, tag: previous?.tag, limit: 1024) else { throw FeedbackRefusal.unavailable }
-        let depth = try head.data.map { try JSONDecoder().decode(Depth.self, from: $0).depth } ?? previous!.depth
-        guard (0...24).contains(depth) else { throw FeedbackRefusal.invalid }
+        guard let answer = try await feedGet(root, tag: previous?.tag, limit: 1024) else { throw FeedbackRefusal.unavailable }
+        // A 304 reuses the previous answer, checked again in case its pin was withdrawn.
+        let served = if let data = answer.data { try? JSONDecoder().decode(SignedDepth.self, from: data) } else { previous?.head }
+        guard let head = served, head.isValid(appId: endpoint.appId, publishers: publishers),
+              head.generation >= previous?.head.generation ?? 0 else { throw FeedbackRefusal.invalid }
+        let depth = head.depth
         let prefixes = Set(readers.map { $0.bucketPrefix(depth: depth) })
         let pages = try await concurrentResults(Array(prefixes), limit: 6) { prefix -> (String, FeedbackBuckets.Page)? in
             let cached = previous?.depth == depth ? previous?.pages[prefix] : nil
@@ -106,7 +129,7 @@ extension FeedbackClient {
             guard page.bucket == prefix, (64...256).contains(page.envelopes.count) else { throw FeedbackRefusal.invalid }
             return (prefix, (reply.tag, page.envelopes))
         }
-        return FeedbackBuckets(depth: depth, tag: head.tag, pages: Dictionary(uniqueKeysWithValues: pages.compactMap { $0 }))
+        return FeedbackBuckets(head: head, tag: answer.tag, pages: Dictionary(uniqueKeysWithValues: pages.compactMap { $0 }))
     }
 
     /// An anonymous GET with no cookies or credentials. `data` is nil for 304, which only a

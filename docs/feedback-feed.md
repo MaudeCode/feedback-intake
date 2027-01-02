@@ -53,7 +53,9 @@ the service to apply a change.
   to the same variable, intake refuses publication for both.
   `feedbackToken` is the dedicated feedback-only reader key pinned to the
   inbox and destination. `privatePem` is the active P-256 publisher key and
-  `keyId` is its public pin name. `topic` and `signalKey` follow the
+  `keyId` is its public pin name. Optional `previousKeys` maps retired key IDs to
+  their public points (base64 of the 65-byte uncompressed point), so a depth
+  signed before a [rotation](#signed-depth) stays valid. `topic` and `signalKey` follow the
   [relay protocol](background-updates.md). `githubSecret` and `kanvilSecret`
   (at least 32 characters each) are the two webhook secrets. `evidence` is the
   HTTPS or `127.0.0.1` URL the service POSTs to for each run's evidence.
@@ -115,12 +117,56 @@ empty prefix `""`, which holds every receipt. Depth ranges from 0 to 24.
 The feed's depth only grows. Intake estimates the active population from the
 256 lowest bucket keys and grows the depth to `ceil(log2(n / 32))` once the
 mean bucket passes 40 receipts, so a bucket holds about 32. A smaller
-population never shrinks it.
+population never shrinks it. The publisher applies the same rule to the
+receipts it scans and grows the feed no deeper than they justify.
+
+### Signed depth
+
+A depth far above what the population justifies would make a bucket prefix name
+its receipt. Intake holds no publisher key, so the publisher vouches for the
+depth and readers check it before they derive a prefix. The signature is ECDSA
+over P-256 and SHA-256 with the publisher key readers already pin, as the
+64-byte `r || s` in standard padded Base64. The exact ASCII bytes signed are
+
+```text
+feedback-depth/v1:<appSlug>:<generation>:<depth>
+```
+
+with no whitespace or final newline. `generation` is the feed generation of the
+commit that carried the signature, and both numbers are plain decimal. The same
+key authenticates envelopes through HPKE, whose input starts with
+`feedback-update/v1`, so neither use can stand in for the other. The `depth`
+vector in the [synthetic fixture](../intake/tests/feed-v1.json) comes from the
+TypeScript publisher.
+
+The publisher counts the distinct receipts whose bucket key falls in the bucket
+they were scanned from, including those still waiting for the bridge. It signs
+a depth only if the growth rule gives that depth for that count, or if it
+already signed that depth for this feed. It checks the earlier signature itself,
+under its current key or one in `previousKeys`. When it cannot sign, it logs
+`Feedback depth not signed; too few receipts justify it` and keeps publishing,
+so readers that check no signature still get updates.
+
+The first commit at a new depth carries its signature, so readers never see a
+new depth unsigned. An unchanged depth keeps its signature. A feed whose depth
+is unsigned, or signed under a retired key, gets one commit for it on the next
+run, with no wake.
+
+An intake that invents receipts can still raise the count. To get a depth signed
+that way it needs more than 16 distinct made-up receipts per bucket on average.
+
+**Deprecation window.** `depth` keeps its meaning and the other fields are
+additions, so a client released before signed depths still gets updates. Such a
+client is supported until 2027-07-01. After that date the service may stop
+serving readers that ignore the signature. No feature turns off on that date by
+itself.
 
 ### Reading a bucket
 
-* GET `/v1/apps/{appSlug}/buckets` answers `{"depth": n}`, the depth readers
-  fetch at.
+* GET `/v1/apps/{appSlug}/buckets` answers
+  `{"depth": n, "generation": g, "keyId": "<id>", "signature": "<base64>"}`, the
+  depth readers fetch at and its [signature](#signed-depth). It answers
+  `{"depth": n}` alone while the publisher has not signed that depth.
 * GET `/v1/apps/{appSlug}/buckets/p{prefix}` answers
   `{"bucket": "<prefix>", "envelopes": [...]}` with exactly 64 envelopes: the
   bucket's live entries and dummies. At depth 0 the path is `/buckets/p`.
@@ -140,19 +186,26 @@ reveals its size. At a mean of 32 that is very rare.
 ### Publishing a bucket
 
 POST `/v1/publisher/{appSlug}/scan` with `{"bucket": "<prefix>"}` returns that
-bucket's receipts and `depth`, the depth to commit at. A prefix at any other
-depth returns no receipts; scan `{"bucket": ""}` first to learn the depth.
+bucket's receipts and its depth as `depth`. Scan `{"bucket": ""}` first: unless
+the feed stays at depth 0, it returns no receipts and the target depth, the
+deepest one to commit at. It also returns `readerDepth`, the depth readers fetch
+at now, and its `signedDepth`. A bucket can be scanned and committed at
+`readerDepth`, the target or any depth between them. At any other depth a scan
+returns no receipts.
 POST `commit` with the same `bucket`, the bucket's complete acknowledged set as
 `entries` and 64 fresh `dummies` (see `dummyFeedbackUpdate`), all under one
-`keyId`. Each commit is its own transaction, rewrites only that bucket, takes
-the next feed generation and must be at the current target depth. The first
+`keyId`. An optional `depthSignature` (`keyId` and `signature`) vouches for the
+bucket's depth at the commit's generation. Each commit is its own transaction,
+rewrites only that bucket and takes the next feed generation. The first
 commit at a deeper depth moves readers to it; commit every bucket at that
 depth before signalling. A bucket scan answers `committed: false` until then.
 
 Each run, the publisher scans every bucket at the depth, reads the outcomes
 that changed (see below), and commits only the buckets whose receipts changed,
 need resealing under a new key or with a new expiry, or are not yet committed at
-the depth, empty ones included. A commit with `changes` marks its bucket alerted
+the depth, empty ones included. It commits one unchanged bucket when only the
+depth's signature is missing. Deploy intake before the publisher: an older intake
+refuses a commit that carries a signature. A commit with `changes` marks its bucket alerted
 at the commit's generation, and a scan of that bucket answers `alert: true` until
 POST `signalled` carries that generation or a later one.
 
@@ -265,14 +318,18 @@ already downloaded cannot be recalled. Ciphertexts expire with their receipt. Au
 update timing and network addresses can still reveal activity.
 
 Load each local `updateReader(requestId:after:)`, call
-`feedbackBuckets(for:previous:)` once per refresh with all of them, and keep
-its result to pass as `previous` next time: the depth and every unchanged
-bucket then revalidate with `If-None-Match`, and only the readers' own buckets
-are fetched. `bucketPrefix(depth:)` on a reader with the result's `depth`
+`feedbackBuckets(for:publishers:previous:)` once per refresh with all of them and
+the independently provisioned pins, and keep its result to pass as `previous`
+next time: the depth and every unchanged bucket then revalidate with
+`If-None-Match`, and only the readers' own buckets are fetched. It throws
+`FeedbackRefusal.invalid` before any bucket request when no pinned key signed the
+depth for this app, or when the signature's generation is older than that of
+`previous`. Keep using `previous` then. Without a `previous` it accepts any depth
+the publisher signed for the app; an older one is shallower, so it names fewer
+receipts, not more. `bucketPrefix(depth:)` on a reader with the result's `depth`
 gives the prefix to register with the relay; register again when the depth
 grows. A bucket answering 409 is left out until the next refresh. Call
-`match(_:publishers:now:)` with the result off the main actor with
-independently provisioned pins. A match takes the envelope's authenticated
+`match(_:publishers:now:)` with the result and the same pins off the main actor. A match takes the envelope's authenticated
 revision, the generation its bucket was committed at. Persist a match and its
 revision atomically, replacing the prior window. The final event is
 authoritative. Ignore nil matches and discard replies for forgotten reports.
@@ -290,7 +347,10 @@ their 24-bit bucket prefixes and a third-generation snapshot: `resolved`, then
 a release without a note, then a rebuild with one.
 
 Distribute the next pin before rotating the key and key ID together. Retain
-the old pin until every receipt sealed under it has expired or been resealed. Never rewind the generation counter.
+the old pin until every receipt sealed under it has expired or been resealed, and
+the depth is signed under the new key. Put the old public point in `previousKeys`
+when you rotate: a feed that has lost receipts since its depth grew cannot be
+signed again without it. Leave out a key that was compromised. Never rewind the generation counter.
 Stop the service and remove its publisher token to disable writes. Disable
 following to stop origin reads and new enrollment. Keep revocation available.
 

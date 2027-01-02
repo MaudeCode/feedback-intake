@@ -42,7 +42,7 @@ export const readFeed = httpAction(async (ctx, request) => {
   const prefix = match[2];
   const condition = request.headers.get("if-none-match");
   if (prefix === undefined)
-    return feedResponse(condition, { depth: await ctx.runQuery(internal.feed.depth, { appSlug }) });
+    return feedResponse(condition, await ctx.runQuery(internal.feed.depth, { appSlug }));
   const args = { appSlug, bucket: prefix };
   if (condition) {
     const meta = await ctx.runQuery(internal.feed.bucketMeta, args);
