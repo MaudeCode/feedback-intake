@@ -21,6 +21,17 @@ export function json(
   });
 }
 
+export function rateLimited(retryAfterMs: number, headers?: Record<string, string>) {
+  return json(
+    429,
+    { error: "rate_limited" },
+    {
+      ...headers,
+      "retry-after": String(Math.ceil(retryAfterMs / 1_000)),
+    },
+  );
+}
+
 export function bearer(request: Request): string | null {
   const value = request.headers.get("authorization") ?? "";
   return value.startsWith("Bearer ") ? value.slice(7).trim() || null : null;

@@ -38,6 +38,16 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_app_and_key_id", ["appSlug", "keyId"]),
 
+  // ponytail: kept while the issuer key is accepted. Deleting a row makes its token spendable again,
+  // so clear a key's rows only after retiring it. Add a sweep if the table ever grows large.
+  spentTokens: defineTable({
+    issuerKeyId: v.string(),
+    nonce: v.string(),
+    requestId: v.string(),
+    payloadHash: v.string(),
+    reportId: v.id("feedbackReports"),
+  }).index("by_issuer_and_nonce", ["issuerKeyId", "nonce"]),
+
   testflightQueueCounts: defineTable({
     appSlug: v.string(),
     counts: v.record(v.string(), v.number()),

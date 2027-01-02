@@ -7,7 +7,7 @@ Centralized user feedback infrastructure for MaudeCode and kil.dev iOS and web a
 - **`intake/`** — Multi-app Convex Cloud backend gated by Apple App Attest for verified iOS submissions (attachments + MetricKit diagnostics) and rate-limited unverified submissions for static web support forms.
 - **`bridge/`** — Outbound-only multi-source Kanvil intake bridge and isolated no-egress media sanitizer (`sharp` + `ffmpeg`) packaged as `ghcr.io/maudecode/feedback-bridge`. Watches multiple Convex queues (shared multi-app intake plus legacy relays such as Talaria Relay) and creates quarantined tickets in cluster-internal Kanvil Inbox projects.
 - **`relay/`** — [Standalone APNs background update relay](docs/background-updates.md) packaged as `ghcr.io/maudecode/feedback-relay`. Sends generic wakes for signed changes to the feed buckets each device follows.
-- **`swift/` (`Package.swift`)** — Reusable Swift 6 `FeedbackIntakeClient` SwiftPM library covering Apple App Attest registration and assertion, idempotent report submission and retry, EXIF-free image preparation, attachment upload, and allowlisted MetricKit crash/hang collection.
+- **`swift/` (`Package.swift`)** — Reusable Swift 6 `FeedbackIntakeClient` SwiftPM library covering Apple App Attest registration, [one-time report tokens](docs/one-time-tokens.md), idempotent report submission and retry, EXIF-free image preparation, attachment upload, and allowlisted MetricKit crash/hang collection.
 
 ## Setup
 
@@ -48,6 +48,13 @@ remains disabled. Attested submissions omit the address digest entirely.
 Registration and signed feedback accept production keys by default, including TestFlight and App Store builds. Send the 32-byte key ID exactly as Apple returns it, in standard padded base64.
 
 For development builds, set `"allowDevelopmentAttest": true` on the individual app in `INTAKE_APPS_JSON`, or set `APP_ATTEST_ALLOW_DEVELOPMENT=1` for an entire development deployment. Removing both opt-ins also disables assertions from previously registered development keys.
+
+## One-time report tokens
+
+A client with a token issuer sends each verified report with a one-time token instead of its App Attest key ID, so
+the intake cannot link two reports from one install. Set `FEEDBACK_TOKEN_ISSUER_KEYS_<APP>` on the deployment to
+enable it for an app. Older clients can keep sending their key ID until 1 July 2027. See
+[One-time report tokens](docs/one-time-tokens.md) for the protocol, limits and key rotation.
 
 ## Anonymous verified reports
 

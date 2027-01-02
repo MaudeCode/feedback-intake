@@ -3,6 +3,7 @@ import { httpAction } from "../_generated/server";
 import { resolveApp } from "../lib/apps";
 import { feedEtag, validBucket } from "../lib/feed";
 import { json } from "./shared";
+import { publishTokenKeys } from "./tokens";
 
 /** Public, anonymous and shared by every reader: cacheable for at most 60 seconds. */
 function feedHeaders(etag: string) {
@@ -25,6 +26,8 @@ async function feedResponse(condition: string | null, body: unknown) {
 
 export const readFeed = httpAction(async (ctx, request) => {
   const url = new URL(request.url);
+  const tokens = /^\/v1\/apps\/([a-z0-9_-]+)\/tokens$/u.exec(url.pathname);
+  if (tokens) return publishTokenKeys(resolveApp(tokens[1]!));
   const match = /^\/v1\/apps\/([a-z0-9_-]+)\/buckets(?:\/p([^/]*))?$/u.exec(url.pathname);
   if (
     !match ||
