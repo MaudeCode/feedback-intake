@@ -120,8 +120,11 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform DER 2>/dev
 
 Pipe the saved value into `convex env set FEEDBACK_TOKEN_ISSUER_KEYS_<APP>`, with the slug in upper case and every
 other character replaced by `_`. Without the variable, the app's token routes answer HTTP 404 and older clients keep
-working. The key must be one line, because whitespace separates keys. Use it for nothing else, and never share one
-between apps.
+working. The key must be one line, because whitespace separates keys. Use it for nothing else.
+
+Never share a key between apps. Issuing cannot see which app a blinded message names, so one app's installs could
+get tokens for the other. The intake answers token requests with an error while two configured apps load the same key,
+which includes two app IDs that differ only in `-` and `_`.
 
 ### Rotation
 

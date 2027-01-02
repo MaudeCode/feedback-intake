@@ -1,4 +1,4 @@
-import { appEnvName } from "./apps";
+import { appEnvName, configuredApps } from "./apps";
 import {
   base64ToBytes,
   bytesEqual,
@@ -53,13 +53,24 @@ async function tokenIssuer(encoded: string): Promise<TokenIssuer> {
   };
 }
 
+function configuredKeys(appSlug: string): string[] {
+  const raw = process.env[appEnvName("FEEDBACK_TOKEN_ISSUER_KEYS", appSlug)]?.trim();
+  return raw ? raw.split(/\s+/u) : [];
+}
+
 /**
  * The app's issuer keys: base64 PKCS #8 keys separated by whitespace in `FEEDBACK_TOKEN_ISSUER_KEYS_<APP>`.
- * Each listed key issues and is accepted, so removing one ends both. A malformed key throws.
+ * Each listed key issues and is accepted, so removing one ends both. A malformed or shared key throws.
  */
 export async function tokenIssuers(appSlug: string): Promise<TokenIssuer[]> {
-  const raw = process.env[appEnvName("FEEDBACK_TOKEN_ISSUER_KEYS", appSlug)]?.trim();
-  return raw ? await Promise.all(raw.split(/\s+/u).map(tokenIssuer)) : [];
+  const keys = configuredKeys(appSlug);
+  // A blinded message hides which app it names, so a shared key would sign one app's installs tokens for the
+  // other. App IDs that differ only in `-` and `_` read the same variable and share its keys too.
+  for (const { appId } of configuredApps().values()) {
+    if (appId !== appSlug && configuredKeys(appId).some((key) => keys.includes(key)))
+      throw new Error("token_issuer_key_shared");
+  }
+  return await Promise.all(keys.map(tokenIssuer));
 }
 
 /** SHA-256 of the app's constant RFC 9577 TokenChallenge, which keeps one app's tokens out of another. */

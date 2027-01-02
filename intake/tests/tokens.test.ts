@@ -13,7 +13,6 @@ import {
   diagnostics,
   expectError,
   imageAttachment,
-  leonidaAppleId,
   makeReport,
   operatorToken,
   png,
@@ -349,18 +348,30 @@ describe("one-time tokens", () => {
       401,
       "unauthorized",
     );
-    vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_LEONIDA", rfc.issuerPrivateKey);
-    await registerDevice(backend, "leonida", leonidaAppleId);
-    await expectError(
-      await send(backend, token!, report(), { app: "leonida" }),
-      401,
-      "unauthorized",
-    );
+    // The blinded request hides that it names another app, so neither app may accept the token.
+    vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_LEONIDA", otherIssuer());
+    const batch = await blindedTokens(1, "leonida");
+    const [foreign] = await batch.finalize(await xenon.post("tokens", batch.request));
+    for (const app of ["xenon", "leonida"])
+      await expectError(await send(backend, foreign!, report(), { app }), 401, "unauthorized");
     vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_XENON", otherIssuer());
     await expectError(await send(backend, token!, report()), 401, "unauthorized");
     expect(await rows(backend)).not.toContainEqual(expect.objectContaining({ tier: "verified" }));
     vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_XENON", rfc.issuerPrivateKey);
     expect((await send(backend, token!, report())).status).toBe(202);
+  });
+
+  it("refuses an issuer key that another app also loads", async () => {
+    const { backend, tokens } = await setup(1);
+    vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_LEONIDA", `${otherIssuer()} ${rfc.issuerPrivateKey}`);
+    const shared = "token_issuer_key_shared";
+    await expect(backend.fetch("/v1/apps/xenon/tokens")).rejects.toThrow(shared);
+    await expect(send(backend, tokens[0]!, report())).rejects.toThrow(shared);
+
+    // These two IDs map to one variable name.
+    vi.stubEnv("INTAKE_APPS_JSON", JSON.stringify([{ appId: "foo-bar" }, { appId: "foo_bar" }]));
+    vi.stubEnv("FEEDBACK_TOKEN_ISSUER_KEYS_FOO_BAR", otherIssuer());
+    await expect(backend.fetch("/v1/apps/foo-bar/tokens")).rejects.toThrow(shared);
   });
 
   it("publishes every issuer key and honors both during a rotation", async () => {
