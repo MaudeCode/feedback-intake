@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { depthFor } from "../../publisher/contract";
 import { base64ToBytes, sha256, sha256Bytes } from "./crypto";
 
 // Every bucket page carries exactly this many envelopes, real and dummy.
@@ -31,6 +32,14 @@ export const bucketPublication = v.object({
   validUntil: v.number(),
   envelope,
 });
+// The publisher's ECDSA signature over a feed's depth at `generation`. Readers verify it; intake
+// cannot, because it holds no publisher pin.
+export const depthSignature = v.object({ keyId: v.string(), signature: v.string() });
+export const signedDepth = v.object({
+  depth: v.number(),
+  generation: v.number(),
+  ...depthSignature.fields,
+});
 // A bucket is named by the leading bits of its receipts' bucket key, as `0`/`1` text.
 export const bucket = v.string();
 
@@ -43,18 +52,14 @@ export function validEnvelope(e: { keyId: string; enc: string; ciphertext: strin
   );
 }
 
+export const validDepthSignature = (signature: string) => /^[A-Za-z0-9+/]{86}==$/u.test(signature);
+
 export const validBucket = (prefix: string) =>
   prefix.length <= maximumDepth && /^[01]*$/u.test(prefix);
 
 /** First 32 bits of SHA-256 over the receipt's raw public key; a bucket is a prefix of it. */
 export async function bucketKey(publicKey: string) {
   return new DataView((await sha256Bytes(base64ToBytes(publicKey)!)).buffer).getUint32(0);
-}
-
-/** Grows the depth once the mean bucket passes 40 receipts, back to about 32. Never shrinks. */
-export function depthFor(population: number, current: number) {
-  if (population <= 40 * 2 ** current) return current;
-  return Math.min(maximumDepth, Math.ceil(Math.log2(population / 32)));
 }
 
 /** Estimates the active population from the lowest bucket keys, so the read stays bounded. */

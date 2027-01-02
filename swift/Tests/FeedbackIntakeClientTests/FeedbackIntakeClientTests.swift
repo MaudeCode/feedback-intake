@@ -126,6 +126,18 @@ private final class RecordedTransport: @unchecked Sendable {
     }
 }
 
+/// Depth answers as a disposable publisher signs them, and the pin that verifies them.
+private enum DepthPublisher {
+    private static let key = P256.Signing.PrivateKey()
+    static let pins = ["depth": key.publicKey.x963Representation]
+
+    static func answer(_ depth: Int, generation: UInt32 = 1, appId: String = "xenon") throws -> Data {
+        let signature = try key.signature(for: Data("feedback-depth/v1:\(appId):\(generation):\(depth)".utf8))
+        let encoded = signature.rawRepresentation.base64EncodedString()
+        return Data(#"{"depth":\#(depth),"generation":\#(generation),"keyId":"depth","signature":"\#(encoded)"}"#.utf8)
+    }
+}
+
 final class FeedbackIntakeClientTests: XCTestCase {
     func testUserMessagesExplainHowToRecover() {
         let wait = Duration.seconds(120).formatted(.units(allowed: [.minutes], width: .wide))
@@ -186,11 +198,11 @@ final class FeedbackIntakeClientTests: XCTestCase {
             let label = "\(value) \(appId)"
             let endpoint = FeedbackEndpoint(origin: try XCTUnwrap(URL(string: value)), appId: appId)
             XCTAssertEqual(FeedbackEndpoint.parse(origin: value, appId: appId), valid ? endpoint : nil, label)
-            let transport = RecordedTransport([{ _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }])
+            let transport = RecordedTransport([{ _ in (try DepthPublisher.answer(0, appId: appId), 200, [:]) }])
             let client = FeedbackClient(endpoint: endpoint, transport: transport.call)
             let store = ReceiptVault()
             do {
-                let buckets = try await client.feedbackBuckets(for: [])
+                let buckets = try await client.feedbackBuckets(for: [], publishers: DepthPublisher.pins)
                 XCTAssertTrue(valid, "Fetched buckets for \(label)")
                 XCTAssertEqual(buckets.depth, 0)
             } catch let error as FeedbackRefusal {
@@ -1138,6 +1150,10 @@ extension FeedbackIntakeClientTests {
             let pin: Data
         }
         let reward: Reward
+        struct Depth: Decodable {
+            let publisher: Data
+        }
+        let depth: Depth
     }
 
     private func feedFixture(reward: Bool = false) throws -> (FeedVector, [[String: Any]]) {
@@ -1189,10 +1205,10 @@ extension FeedbackIntakeClientTests {
                         "https://intake.example.com/v1/apps/Xenon/buckets", expected + "?extra"] {
             let client = FeedbackClient(endpoint: endpoint) { _ in
                 let response = HTTPURLResponse(url: URL(string: address)!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-                return (Data(#"{"depth":4}"#.utf8), response)
+                return (try DepthPublisher.answer(4), response)
             }
             do {
-                let buckets = try await client.feedbackBuckets(for: [])
+                let buckets = try await client.feedbackBuckets(for: [], publishers: DepthPublisher.pins)
                 XCTAssertEqual(address, expected)
                 XCTAssertEqual(buckets.depth, 4)
             } catch let error as FeedbackRefusal {
@@ -1208,7 +1224,7 @@ extension FeedbackIntakeClientTests {
         func check(_ transport: RecordedTransport, expecting refusal: FeedbackRefusal?) async throws {
             let (client, _) = makeClient(transport: transport)
             do {
-                let buckets = try await client.feedbackBuckets(for: [reader])
+                let buckets = try await client.feedbackBuckets(for: [reader], publishers: DepthPublisher.pins)
                 XCTAssertNil(refusal)
                 XCTAssertEqual(buckets.depth, 24)
             } catch let error as FeedbackRefusal {
@@ -1217,7 +1233,7 @@ extension FeedbackIntakeClientTests {
         }
         for depth in [-1, 25] {
             try await check(RecordedTransport([
-                { _ in (Data(#"{"depth":\#(depth)}"#.utf8), 200, [:]) },
+                { _ in (try DepthPublisher.answer(depth), 200, [:]) },
             ]), expecting: .invalid)
         }
         for status in [304, 503] {
@@ -1228,10 +1244,76 @@ extension FeedbackIntakeClientTests {
             // Even the over-count page must clear the independent byte limit.
             XCTAssertLessThanOrEqual(page.count, FeedbackBuckets.pageLimit)
             try await check(RecordedTransport([
-                { _ in (Data(#"{"depth":24}"#.utf8), 200, [:]) },
+                { _ in (try DepthPublisher.answer(24), 200, [:]) },
                 { _ in (page, 200, [:]) },
             ]), expecting: count == 256 ? nil : .invalid)
         }
+    }
+
+    /// Bucket requests sent after a refused depth answer, or nil when the depth was accepted.
+    private func bucketRequestsAfterRefusal(
+        _ answer: Data, status: Int = 200, appId: String = "xenon", pins: [String: Data], previous: FeedbackBuckets? = nil
+    ) async throws -> Int? {
+        let transport = RecordedTransport([{ _ in (answer, status, ["ETag": #""d""#]) }, { _ in (Data(), 409, [:]) }])
+        let endpoint = FeedbackEndpoint(origin: URL(string: "https://intake.example.com")!, appId: appId)
+        let reader = try FeedbackUpdateReader(privateKey: feedFixture().0.keys[0], appId: appId, after: 0)
+        do {
+            _ = try await FeedbackClient(endpoint: endpoint, transport: transport.call)
+                .feedbackBuckets(for: [reader], publishers: pins, previous: previous)
+            XCTAssertEqual(transport.requests.last?.url?.lastPathComponent, "p100")
+            return nil
+        } catch let error as FeedbackRefusal {
+            XCTAssertEqual(error, .invalid)
+            return transport.requests.count - 1
+        }
+    }
+
+    func testDepthThePublisherDidNotSignSendsNoBucketRequest() async throws {
+        let (vector, _) = try feedFixture()
+        let pins = ["first": vector.depth.publisher]
+        let fixture = try Data(contentsOf: repositoryRoot.appending(path: "intake/tests/feed-v1.json"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? [String: Any])
+        let signed = try XCTUnwrap((object["depth"] as? [String: Any])?["answer"] as? [String: Any])
+        func changing(_ field: String, to value: Any?) -> [String: Any] {
+            var answer = signed
+            answer[field] = value
+            return answer
+        }
+        // The TypeScript publisher's own signature is accepted, and only as it was signed.
+        let genuine = try JSONSerialization.data(withJSONObject: signed)
+        let accepted = try await bucketRequestsAfterRefusal(genuine, pins: pins)
+        XCTAssertNil(accepted)
+        for (label, answer) in [
+            ("unsigned", ["depth": 3]),
+            ("no signature", changing("signature", to: nil)),
+            ("inflated depth", changing("depth", to: 24)),
+            ("another generation", changing("generation", to: 2)),
+            ("unpinned key", changing("keyId", to: "next")),
+            ("malformed signature", changing("signature", to: "AAAA")),
+        ] {
+            let sent = try await bucketRequestsAfterRefusal(JSONSerialization.data(withJSONObject: answer), pins: pins)
+            XCTAssertEqual(sent, 0, label)
+        }
+        let wrongKey = try await bucketRequestsAfterRefusal(genuine, pins: ["first": vector.pin])
+        XCTAssertEqual(wrongKey, 0)
+        let otherApp = try await bucketRequestsAfterRefusal(genuine, appId: "other", pins: pins)
+        XCTAssertEqual(otherApp, 0)
+    }
+
+    func testReplayedDepthOrWithdrawnPinSendsNoBucketRequest() async throws {
+        let (client, _) = makeClient(transport: RecordedTransport([
+            { _ in (try DepthPublisher.answer(3, generation: 5), 200, ["ETag": #""d""#]) },
+        ]))
+        let previous = try await client.feedbackBuckets(for: [], publishers: DepthPublisher.pins)
+        for (generation, expected) in [(4, 0), (5, nil)] as [(UInt32, Int?)] {
+            let replayed = try await bucketRequestsAfterRefusal(
+                DepthPublisher.answer(3, generation: generation), pins: DepthPublisher.pins, previous: previous)
+            XCTAssertEqual(replayed, expected, "generation \(generation)")
+        }
+        let revalidated = try await bucketRequestsAfterRefusal(Data(), status: 304, pins: DepthPublisher.pins, previous: previous)
+        XCTAssertNil(revalidated)
+        let withdrawn = try await bucketRequestsAfterRefusal(Data(), status: 304, pins: [:], previous: previous)
+        XCTAssertEqual(withdrawn, 0)
     }
 
     func testDistinctBucketsOverlap() async throws {
@@ -1243,10 +1325,10 @@ extension FeedbackIntakeClientTests {
             return (Data(), 409, [:])
         }
         let transport = RecordedTransport([
-            { _ in (Data(#"{"depth":4}"#.utf8), 200, [:]) }, uncommitted, uncommitted,
+            { _ in (try DepthPublisher.answer(4), 200, [:]) }, uncommitted, uncommitted,
         ])
         let (client, _) = makeClient(transport: transport)
-        _ = try await client.feedbackBuckets(for: readers + readers)
+        _ = try await client.feedbackBuckets(for: readers + readers, publishers: DepthPublisher.pins)
         let overlapped = await pair.overlapped
         XCTAssertTrue(overlapped, "Both buckets must start before either returns")
         XCTAssertEqual(transport.requests.dropFirst().compactMap { $0.url?.lastPathComponent }.sorted(), ["p1000", "p1001"])
@@ -1282,13 +1364,13 @@ extension FeedbackIntakeClientTests {
         }
         let transport = RecordedTransport([
             // Depth 1: both receipts share bucket 1, fetched once.
-            { _ in (Data(#"{"depth":1}"#.utf8), 200, ["ETag": #""d1""#]) },
+            { _ in (try DepthPublisher.answer(1), 200, ["ETag": #""d1""#]) },
             { _ in try page("1", envelopes, tag: #""b1""#) },
             // Unchanged: both revalidate with 304.
             { _ in (Data(), 304, ["ETag": #""d1""#]) },
             { _ in (Data(), 304, ["ETag": #""b1""#]) },
             // Depth grows to 4 while followed; bucket 1001 is not committed yet.
-            { _ in (Data(#"{"depth":4}"#.utf8), 200, ["ETag": #""d4""#]) },
+            { _ in (try DepthPublisher.answer(4, generation: 2), 200, ["ETag": #""d4""#]) },
             growing, growing,
             // Next refresh: 1000 unchanged, 1001 committed.
             { _ in (Data(), 304, ["ETag": #""d4""#]) },
@@ -1296,7 +1378,7 @@ extension FeedbackIntakeClientTests {
         ])
         let (client, _) = makeClient(transport: transport)
         var matched = readers
-        let first = try await client.feedbackBuckets(for: readers)
+        let first = try await client.feedbackBuckets(for: readers, publishers: DepthPublisher.pins)
         XCTAssertEqual(first.depth, 1)
         for index in matched.indices {
             // The snapshot expires an hour before this; an expired match changes nothing.
@@ -1310,17 +1392,17 @@ extension FeedbackIntakeClientTests {
         var stranger = try FeedbackUpdateReader(privateKey: P256.KeyAgreement.PrivateKey().rawRepresentation, appId: "xenon", after: 0)
         XCTAssertNil(stranger.match(first, publishers: pins, now: now))
 
-        let unchanged = try await client.feedbackBuckets(for: readers, previous: first)
+        let unchanged = try await client.feedbackBuckets(for: readers, publishers: DepthPublisher.pins, previous: first)
         for index in matched.indices { XCTAssertNil(matched[index].match(unchanged, publishers: pins, now: now)) }
         var fresh = readers[0]
         XCTAssertNotNil(fresh.match(unchanged, publishers: pins, now: now), "A 304 reuses the cached bucket")
 
-        let grown = try await client.feedbackBuckets(for: readers, previous: unchanged)
+        let grown = try await client.feedbackBuckets(for: readers, publishers: DepthPublisher.pins, previous: unchanged)
         XCTAssertEqual(grown.depth, 4)
         var a = readers[0], b = readers[1]
         XCTAssertEqual(try XCTUnwrap(a.match(grown, publishers: pins, now: now)).count, 4)
         XCTAssertNil(b.match(grown, publishers: pins, now: now), "An uncommitted bucket waits for the next refresh")
-        let settled = try await client.feedbackBuckets(for: readers, previous: grown)
+        let settled = try await client.feedbackBuckets(for: readers, publishers: DepthPublisher.pins, previous: grown)
         let events = await b.matchAsync(settled, publishers: pins, now: now)
         XCTAssertEqual(try XCTUnwrap(events).count, 4)
         XCTAssertEqual(b.revision, 3)
@@ -1370,9 +1452,9 @@ extension FeedbackIntakeClientTests {
     private func singleBucket(_ envelope: [String: Any], reader: FeedbackUpdateReader) async throws -> FeedbackBuckets {
         let page = try bucketPage("", envelopes: Array(repeating: envelope, count: 64))
         let (client, _) = makeClient(transport: RecordedTransport([
-            { _ in (Data(#"{"depth":0}"#.utf8), 200, [:]) }, { _ in (page, 200, [:]) },
+            { _ in (try DepthPublisher.answer(0), 200, [:]) }, { _ in (page, 200, [:]) },
         ]))
-        return try await client.feedbackBuckets(for: [reader])
+        return try await client.feedbackBuckets(for: [reader], publishers: DepthPublisher.pins)
     }
 
     func testContributorSnapshotRemainsReadableWithoutRewardSupport() async throws {

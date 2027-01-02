@@ -1,5 +1,5 @@
 import { attestedKeyValidator } from "./lib/appAttest";
-import { bucketPublication, envelope } from "./lib/feed";
+import { bucketPublication, envelope, signedDepth } from "./lib/feed";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
@@ -111,6 +111,8 @@ export default defineSchema({
     generation: v.number(),
     // Bucket depth readers fetch at; set by the first commit at a new depth.
     depth: v.optional(v.number()),
+    // The publisher's signature for `depth`; absent while it has not vouched for it.
+    signedDepth: v.optional(signedDepth),
     // Every bucket alert at or below this generation has reached the relay.
     signalled: v.optional(v.number()),
     observedAt: v.number(),
