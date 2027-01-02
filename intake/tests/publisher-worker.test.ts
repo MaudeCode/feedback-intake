@@ -2,11 +2,21 @@ import { reconcile, type Evidence, type Outcome } from "../publisher/milestones"
 import * as updates from "../publisher/updates";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
-import { createHash, generateKeyPairSync, randomUUID, verify, type ECDH } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  verify,
+  type ECDH,
+} from "node:crypto";
 import { internal } from "../convex/_generated/api";
+import { bucketKey } from "../convex/lib/feed";
 import { makeReport, now } from "./intakeFixture";
-import { followRequest, day } from "./followFixture";
+import { followRequest, day, root } from "./followFixture";
 import { publisherSetup } from "./publisherFixture";
+import feedV1 from "./feed-v1.json";
 import signalV2 from "./signal-v2.json";
 
 type SealedUpdate = { keyId: string; enc: string; ciphertext: string };
@@ -425,6 +435,123 @@ describe("publisher worker", () => {
     await expect(run()).rejects.toThrow("Lifecycle unavailable");
     expect(await page()).toEqual(first);
     expect(signals).toEqual(Array(2).fill(wakeAll(1)));
+  });
+
+  type Feed = Awaited<ReturnType<typeof publisherSetup>>;
+  type DepthAnswer = { depth: number; generation: number; keyId: string; signature: string };
+  const depthAnswer = async ({ backend }: Feed): Promise<DepthAnswer> =>
+    (await backend.fetch(root + "/buckets")).json();
+  /** Checks a depth answer the way a reader does, against its pinned publisher point. */
+  function signedBy(pin: string, { depth, generation, signature }: DepthAnswer) {
+    const point = Buffer.from(pin, "base64");
+    const [x, y] = [point.subarray(1, 33), point.subarray(33)].map((n) => n.toString("base64url"));
+    const key = createPublicKey({ key: { kty: "EC", crv: "P-256", x, y }, format: "jwk" });
+    return verify(
+      "sha256",
+      Buffer.from(`feedback-depth/v1:xenon:${generation}:${depth}`),
+      { key, dsaEncoding: "ieee-p1363" },
+      Buffer.from(signature ?? "", "base64"),
+    );
+  }
+
+  it("signs the depth in the shared reader vector", () => {
+    expect(signedBy(feedV1.depth.publisher, feedV1.depth.answer)).toBe(true);
+  });
+
+  it.each([0, 1])(
+    "signs an existing feed's unchanged depth once, with %i receipts and no wake",
+    async (count) => {
+      const feed = await publisherSetup(count);
+      const { run, backend, signals, pin } = feed;
+      await run();
+      // A feed published before depths were signed.
+      await backend.run(async ({ db }) => {
+        const {
+          _id,
+          _creationTime,
+          signedDepth: _,
+          ...head
+        } = (await db.query("feedbackFeeds").unique())!;
+        await db.replace(_id, head);
+      });
+      const woken = signals.length;
+      expect(await depthAnswer(feed)).toEqual({ depth: 0 });
+      await run();
+      const answer = await depthAnswer(feed);
+      expect(answer).toMatchObject({ depth: 0, generation: 2, keyId: "first" });
+      expect(signedBy(pin, answer)).toBe(true);
+      await run();
+      expect(await depthAnswer(feed)).toEqual(answer);
+      expect(signals).toHaveLength(woken);
+    },
+  );
+
+  it("publishes at an inflated depth without signing it, even beside a relabelled signature", async () => {
+    const feed = await publisherSetup(2);
+    const { run, backend } = feed;
+    await run();
+    const honest = await depthAnswer(feed);
+    await backend.run(async ({ db }) => {
+      const head = await db.query("feedbackFeeds").unique();
+      await db.patch(head!._id, { depth: 3, signedDepth: { ...honest, depth: 3 } });
+    });
+    const proofs: unknown[] = [];
+    await run(async (input, init) => {
+      if (String(input).endsWith("/commit"))
+        proofs.push(JSON.parse(String(init?.body)).depthSignature);
+      return feed.send(input, init);
+    });
+    expect(proofs).toEqual(Array(8).fill(undefined));
+  });
+
+  it("grows the depth only as far as its scanned receipts justify, signed from the first commit", async () => {
+    const feed = await publisherSetup(1);
+    const { run, backend, control, pin } = feed;
+    // 300 live receipts crowd the lowest bucket keys, so intake estimates over 1,000.
+    const keys: { publicKey: string; bucket: number }[] = [];
+    for (let high = 0; keys.length < 299;) {
+      const publicKey = randomBytes(65).toString("base64url");
+      const bucket = await bucketKey(publicKey);
+      if (bucket < 2 ** 30 || high++ < 41) keys.push({ publicKey, bucket });
+    }
+    await backend.run(async ({ db }) => {
+      const {
+        _id,
+        _creationTime,
+        inbox: _,
+        ...follow
+      } = (await db.query("feedbackFollows").unique())!;
+      for (const key of keys) await db.insert("feedbackFollows", { ...follow, ...key });
+    });
+    const scan = await backend.query(internal.feed.scan, { appSlug: "xenon", bucket: "" });
+    expect(scan.depth).toBeGreaterThan(4);
+    const served: DepthAnswer[] = [];
+    control.beforeCommit = async () => void served.push(await depthAnswer(feed));
+    await run();
+    served.push(await depthAnswer(feed));
+    expect(served.map((a) => a.depth)).toEqual([0, ...Array(16).fill(4)]);
+    for (const answer of served.slice(1)) expect(signedBy(pin, answer)).toBe(true);
+  });
+
+  it("keeps a signed depth after receipts leave, and across a key rotation that pins the old key", async () => {
+    const feed = await publisherSetup(41);
+    const { run, config, devices, revoke, pin } = feed;
+    await run();
+    const grown = await depthAnswer(feed);
+    expect(grown.depth).toBe(1);
+    expect((await revoke(devices[0].secret)).status).toBe(200);
+    await run();
+    expect(await depthAnswer(feed)).toEqual(grown);
+
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    config.keyId = "next";
+    config.privatePem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await run();
+    // The new key cannot vouch for a depth it has no proof of; the old signature stays.
+    expect(await depthAnswer(feed)).toEqual(grown);
+    Object.assign(config, { previousKeys: { first: pin } });
+    await run();
+    expect(await depthAnswer(feed)).toMatchObject({ depth: 1, keyId: "next" });
   });
 
   async function pendingWake(depth: number, alertCount: number) {

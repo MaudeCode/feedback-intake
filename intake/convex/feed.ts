@@ -5,15 +5,18 @@ import {
   bucket,
   bucketBody,
   bucketFollows,
+  depthSignature,
   envelope,
   feedEtag,
   feedHead,
   maxCursorLength,
   neverExpires,
+  signedDepth,
   slots,
   storedBucket,
   targetDepth,
   validBucket,
+  validDepthSignature,
   validEnvelope,
 } from "./lib/feed";
 import { inboxValidator } from "./lib/feedback";
@@ -28,10 +31,15 @@ const snapshot = v.object({
   committed: v.boolean(),
   // Whether a commit alerted this bucket's devices after the last signal reached the relay.
   alert: v.boolean(),
-  // The depth to commit buckets at; a bucket scan at any other depth returns no receipts.
+  // The scanned bucket's depth, or else the target: the deepest one to commit at.
   depth: v.number(),
+  // The depth readers fetch at now, and the publisher's own signature for it.
+  readerDepth: v.number(),
+  signedDepth: v.optional(signedDepth),
   // Follows the bridge has not yet mapped to an inbox; the publisher re-runs until they are.
   awaiting: v.number(),
+  // Their receipt keys: they share the bucket, so they count toward the depth.
+  awaitingKeys: v.array(v.string()),
   receipts: v.array(
     v.object({
       ...identity,
@@ -43,19 +51,21 @@ const snapshot = v.object({
   ),
 });
 
-/** One bucket's receipts, if `bucket` is at the current target depth. */
+/** One bucket's receipts, if `bucket` is at a depth the next commit may use. */
 export const scan = internalQuery({
   args: { appSlug: v.string(), bucket },
   returns: snapshot,
   handler: async (ctx, { appSlug, bucket: prefix }) => {
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
-    const currentDepth = head?.depth ?? 0;
-    const depth =
-      prefix && prefix.length === currentDepth
-        ? currentDepth
-        : await targetDepth(ctx, appSlug, now, currentDepth);
-    const current = validBucket(prefix) && prefix.length === depth;
+    const readerDepth = head?.depth ?? 0;
+    const target =
+      prefix && prefix.length === readerDepth
+        ? readerDepth
+        : await targetDepth(ctx, appSlug, now, readerDepth);
+    // The publisher may grow less than the estimate asks, never past it.
+    const between = prefix.length > readerDepth && prefix.length < target;
+    const current = validBucket(prefix) && (prefix.length === target || between);
     const rows = current ? await bucketFollows(ctx, appSlug, prefix, now) : [];
     const stored = current ? await storedBucket(ctx, appSlug, prefix) : null;
     return {
@@ -64,8 +74,11 @@ export const scan = internalQuery({
       ...(head?.outcomeCursor !== undefined && { cursor: head.outcomeCursor }),
       committed: !!stored,
       alert: (stored?.alerted ?? 0) > (head?.signalled ?? 0),
-      depth,
+      depth: current ? prefix.length : target,
+      readerDepth,
+      ...(head?.signedDepth && { signedDepth: head.signedDepth }),
       awaiting: rows.filter((r) => !r.inbox).length,
+      awaitingKeys: rows.flatMap((r) => (r.inbox ? [] : [r.publicKey])),
       receipts: rows.flatMap(
         ({ _creationTime, publicKey, inbox, expiresAt, bucketPublication: p }) =>
           inbox
@@ -86,8 +99,9 @@ export const scan = internalQuery({
 });
 
 /**
- * Replaces one bucket at the current target depth and its `slots` dummies; the first commit
- * at a new depth moves readers to it. `changes` marks the bucket for a wake until `signalled`.
+ * Replaces one bucket at the readers' depth, or a deeper one up to the target, and its `slots`
+ * dummies; the first commit at a new depth moves readers to it. `depthSignature` vouches for
+ * that depth at this commit's generation. `changes` marks the bucket for a wake until `signalled`.
  * An entry's `expiresAt` is the one scanned; its `validUntil` becomes the receipt's expiry.
  */
 export const commit = internalMutation({
@@ -97,6 +111,7 @@ export const commit = internalMutation({
     observedAt: v.number(),
     changes: v.boolean(),
     bucket,
+    depthSignature: v.optional(depthSignature),
     dummies: v.array(envelope),
     entries: v.array(
       v.object({ ...identity, state: v.string(), validUntil: v.number(), envelope }),
@@ -105,7 +120,16 @@ export const commit = internalMutation({
   returns: v.boolean(),
   handler: async (
     ctx,
-    { appSlug, generation, observedAt, changes, bucket: prefix, dummies, entries },
+    {
+      appSlug,
+      generation,
+      observedAt,
+      changes,
+      bucket: prefix,
+      depthSignature: proof,
+      dummies,
+      entries,
+    },
   ) => {
     const now = Date.now();
     const head = await feedHead(ctx, appSlug);
@@ -118,7 +142,8 @@ export const commit = internalMutation({
       !validObservedAt(observedAt, head?.observedAt ?? 0, now) ||
       !validBucket(prefix) ||
       depth < currentDepth ||
-      (depth > currentDepth && depth !== (await targetDepth(ctx, appSlug, now, currentDepth))) ||
+      (depth > currentDepth && depth > (await targetDepth(ctx, appSlug, now, currentDepth))) ||
+      (proof && (proof.keyId !== keyId || !validDepthSignature(proof.signature))) ||
       dummies.length !== slots ||
       !dummies.every((d) => d.keyId === keyId && validEnvelope(d)) ||
       !entries.every((e) => e.envelope.keyId === keyId)
@@ -182,11 +207,18 @@ export const commit = internalMutation({
       if (typeof stale.dummies === "string") await ctx.db.delete(stale.dummies);
       await ctx.db.delete(stale._id);
     }
+    // A signature covers one depth: keep it while that depth is served.
+    const signed = proof
+      ? { depth, generation, ...proof }
+      : head?.signedDepth?.depth === depth
+        ? head.signedDepth
+        : undefined;
     const next = {
       appSlug,
       generation,
       observedAt,
       depth,
+      ...(signed && { signedDepth: signed }),
       ...(head?.signalled !== undefined && { signalled: head.signalled }),
       ...(head?.outcomeCursor !== undefined && { outcomeCursor: head.outcomeCursor }),
     };
@@ -227,10 +259,14 @@ export const signalled = internalMutation({
   },
 });
 
+/** The depth readers fetch at, with the publisher's signature once it has vouched for it. */
 export const depth = internalQuery({
   args: { appSlug: v.string() },
-  returns: v.number(),
-  handler: async (ctx, { appSlug }) => (await feedHead(ctx, appSlug))?.depth ?? 0,
+  returns: v.union(signedDepth, v.object({ depth: v.number() })),
+  handler: async (ctx, { appSlug }) => {
+    const head = await feedHead(ctx, appSlug);
+    return head?.signedDepth ?? { depth: head?.depth ?? 0 };
+  },
 });
 
 /** Return the validator and its deadline together so the HTTP action checks freshness at use. */

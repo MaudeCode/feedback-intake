@@ -5,6 +5,15 @@
     "SIypAc7gyHpBZPYdNTA2GpEtbJrvijKKCPf1ZsOIYM0="
   ],
   "prefixes": ["100011010001001101010010", "100101000000101101001011"],
+  "depth": {
+    "publisher": "BKmeNKnojQ85qo2VanOwL2awH3tAojk+ujwecOnJ4Pdi+ozH9sQOJo1y/82u8v0K3SrInYwTmkuscm+lnHTEMqk=",
+    "answer": {
+      "depth": 3,
+      "generation": 1,
+      "keyId": "first",
+      "signature": "d2miXMwelv7Si2WPsO9iJGlOd/3bk+xiUwUBW8cZFH2CYqWd4Gv3FtI4vm4xlS/+rmbKchUy0MTYXoqdWghhDw=="
+    }
+  },
   "reward": {
     "publisher": "BGSeulPvouVa4/gZ0JbW/ZCxKuEmcZLfZdeTii2JijyKTNatftsTNY4Fei/hIrrceNe9JHW6MEwWr5KUsSqohrE=",
     "pin": "Pf1MrHb0w55HitkFoYHsTNEkeEsknjdCwrcZEcPnRws=",
